@@ -36,7 +36,8 @@
 
   function open() {
     const q = new URLSearchParams(location.search);
-    if (q.get('launcher') !== '1' && (navigator.webdriver || q.has('env') || q.has('go') || q.has('nolauncher') || q.has('level'))) return null;
+    // Off by default (OWNER 2026-12-04): the page boots straight into the game's own menus, like RE-NFSU and FCE. ?launcher=1 opens it.
+    if (q.get('launcher') !== '1') return null;
 
     const LEVELS = L.LEVELS || [], OPTIONS = [...(L.OPTIONS || []), ...MPControls.init()];
     const STORY = LEVELS.filter(l => l.id !== 'tutorial');
@@ -328,7 +329,7 @@
         lines: [ui.progress && ui.progress.current === d.level ? 'Your last game' : isReached(d.level) ? 'Played' : 'Not played yet'], body: ui.narrText[d.level] || '', miles: true };
       if (d.save) return { pic: d.save.thumb ? d.save.thumb() : ui.covers[d.save.level], photo: true, kick: 'Saved game', title: d.save.level ? titleOf(d.save.level) : d.label, lines: [whereOf(d.save.level), d.save.date] };
       if (d.kind === 'option') return { kick: d.label, title: optVal(d.opt).label, body: d.disabled ? 'Set by the URL' : d.opt.hint };
-      if (d.kind === 'toggle') return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint, lines: ['In game: º god mode, F skip ahead'] };
+      if (d.kind === 'toggle') return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint, lines: ['In game: key left of 1 = god mode, key right of 0 = all weapons, F skip ahead'] };
       if (d.to === 'controls' || d.to === 'keys' || /^keys\d+$/.test(d.to || '')) return { kick: 'Controls', title: d.label, body: 'Sensitivity, invert and four bindings per action, saved when the game starts. Esc and the function keys keep their use; F and N are kept for skipping ahead.' };
       switch (d.id) {
         case 'continuar': return { pic: nw?.thumb ? nw.thumb() : ui.covers[nw?.level], photo: true, kick: 'Where you left off', title: nw?.level ? titleOf(nw.level) : 'Last game', lines: [[whereOf(nw?.level), ago(nw?.when)].filter(Boolean).join(' · ')], ticks: true };

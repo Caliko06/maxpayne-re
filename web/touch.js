@@ -5,6 +5,12 @@
 const TK = { W: 0x11, A: 0x1e, S: 0x1f, D: 0x20, R: 0x13, SPACE: 0x39, C: 0x2e, E: 0x12, TAB: 0x0f, Q: 0x10, LSHIFT: 0x2a, ESC: 0x01 };   // rea/map/input.md 2
 const LOOK = 2.5;       // mouse counts per CSS px of drag: a phone is narrower than a mouse's reach
 const STICK = 56, DEAD = 12, MIN_PRESS = 70;
+// Touch FSM states (single writer: dispatchTouch).
+const T_IDLE = 0;
+const T_STICK = 1;
+const T_LOOK = 2;
+const T_BUTTON = 3;
+const T_TAP = 4;
 
 function startTouch(input, canvas) {
   const forced = new URLSearchParams(location.search).has('touch');
@@ -92,25 +98,180 @@ function startTouch(input, canvas) {
   const edge = (side, n) => `${side}: ${px(n)} + env(safe-area-inset-${side}, 0px))`;
   const ring = deg => { const a = deg * Math.PI / 180; return [['right', FX - RING * Math.cos(a) - SAT / 2], ['bottom', FY + RING * Math.sin(a) - SAT / 2]]; };
   const key = k => [() => input.key(k, true), () => input.key(k, false)];
-  const owned = new Map();       // pointerId -> what that finger does: {move(e), up()}
-  const fingerLook = () => { let x, y; return { start(e) { x = e.clientX; y = e.clientY; },
-    move(e) { input.move((e.clientX - x) * LOOK, (e.clientY - y) * LOOK); x = e.clientX; y = e.clientY; }, up() {} }; };
+  // Explicit touch FSM state: all pointer transitions, stick WASD, button release timers, menu tap cancellation,
+  // wake lock, and UI mode sync live here and transition through dispatchTouch().
+  const touch = {
+    state: T_IDLE,
+    pointers: new Map(),   // pointerId -> { state: T_STICK|T_LOOK|T_BUTTON|T_TAP, ... }
+    stickId: null,         // pointerId currently owning T_STICK
+    wasd: 0,               // active WASD bitmask for T_STICK
+    upTimers: new Map(),   // button el -> { id, up } for MIN_PRESS delayed release
+    tapGen: 0,             // generation counter for clean tap() cancellation
+    tapActive: false,      // true while an async menu tap() is in flight
+    tapBtnDown: false,     // true while tap() holds mouse button 0 down
+    wakeLock: null,        // Screen Wake Lock sentinel
+    modeTimer: 0,          // periodic menu/play HUD visibility sync timer
+  };
+  function syncTouchState() {
+    if (touch.tapActive) { touch.state = T_TAP; return; }
+    let next = T_IDLE;
+    for (const rec of touch.pointers.values()) next = rec.state;
+    touch.state = next;
+  }
+  function setWasd(next) {
+    [[1, TK.W], [2, TK.S], [4, TK.A], [8, TK.D]].forEach(([bit, k]) => { if ((next ^ touch.wasd) & bit) input.key(k, !!(next & bit)); });
+    touch.wasd = next;
+  }
+  function updateStick(rec, e) {
+    let dx = e.clientX - rec.ox, dy = e.clientY - rec.oy;
+    const n = Math.hypot(dx, dy);
+    if (n > STICK) { dx *= STICK / n; dy *= STICK / n; }
+    nub.style.transform = `translate(${dx}px, ${dy}px)`;
+    if (n < DEAD) return setWasd(0);
+    const a = Math.atan2(dy, dx) / Math.PI * 8;     // eight ways: each key holds 3/8 of the circle
+    setWasd((a > -7 && a < -1 ? 1 : 0) | (a > 1 && a < 7 ? 2 : 0) | (Math.abs(a) > 5 ? 4 : 0) | (Math.abs(a) < 3 ? 8 : 0));
+  }
+  function moveLook(rec, e) {
+    input.move((e.clientX - rec.x) * LOOK, (e.clientY - rec.y) * LOOK);
+    rec.x = e.clientX; rec.y = e.clientY;
+  }
+  // A tap on a menu is a click at that place. The game keeps its cursor to itself, clamped to 640x480 at 1.25 units per
+  // count (0x6313e0, rea/map/input.md 4): slam it into the corner, move to the tap, then click. Each step waits 2 real game
+  // frames (RN_PACE.shown, 120 ms cap) so slow phone frames never merge the corner slam with the move.
+  const gameFrames = (n = 2, maxMs = 120) => new Promise(r => {
+    const pace = window.RN_PACE;
+    if (!pace) { setTimeout(r, maxMs); return; }
+    const target = pace.shown + n, t0 = performance.now();
+    const poll = () => {
+      if (pace.shown >= target || performance.now() - t0 >= maxMs) return r();
+      requestAnimationFrame(poll);
+    };
+    requestAnimationFrame(poll);
+  });
+  function cancelTap() {
+    touch.tapGen++;
+    if (touch.tapBtnDown) { touch.tapBtnDown = false; input.button(0, false); }
+    touch.tapActive = false;
+    syncTouchState();
+  }
+  async function runTap(cx, cy) {
+    cancelTap();
+    const gen = touch.tapGen;
+    touch.tapActive = true;
+    syncTouchState();
+    try {
+      const r = canvas.getBoundingClientRect(), s = Math.min(r.width / canvas.width, r.height / canvas.height);
+      const w = canvas.width * s, h = canvas.height * s;
+      const portrait = r.height > r.width;       // object-position in the page: top when upright, centred when sideways
+      const w43 = Math.min(w, h * 4 / 3);        // the 640x480 menus stay centered 4:3 on a wide buffer
+      const x = (cx - r.left - (r.width - w43) / 2) / w43 * 640, y = (cy - r.top - (portrait ? 0 : (r.height - h) / 2)) / h * 480;
+      input.move(-4000, -4000);
+      await gameFrames(2);
+      if (gen !== touch.tapGen) return;
+      input.move(Math.max(0, Math.min(640, x)) / 1.25, Math.max(0, Math.min(480, y)) / 1.25);
+      await gameFrames(2);
+      if (gen !== touch.tapGen) return;
+      touch.tapBtnDown = true;
+      input.button(0, true);
+      await gameFrames(2);
+      if (gen !== touch.tapGen) return;
+      touch.tapBtnDown = false;
+      input.button(0, false);
+    } finally {
+      if (gen === touch.tapGen) { touch.tapActive = false; syncTouchState(); }
+    }
+  }
+  // Single-writer transition/dispatch helper for the touch FSM.
+  function dispatchTouch(action, id, e, extra) {
+    if (action === 'reset') {
+      for (const pid of [...touch.pointers.keys()]) dispatchTouch('cancel', pid);
+      for (const [el, t] of touch.upTimers) { clearTimeout(t.id); touch.upTimers.delete(el); t.up(); }
+      cancelTap();
+      return;
+    }
+    if (action === 'down') {
+      switch (extra.state) {
+        case T_STICK: {
+          if (touch.stickId !== null) return;
+          touch.stickId = id;
+          const rec = { state: T_STICK, ox: e.clientX, oy: e.clientY };
+          stick.style.display = 'block'; stick.style.left = rec.ox + 'px'; stick.style.top = rec.oy + 'px';
+          touch.pointers.set(id, rec);
+          updateStick(rec, e);
+          break;
+        }
+        case T_LOOK:
+          touch.pointers.set(id, { state: T_LOOK, x: e.clientX, y: e.clientY });
+          break;
+        case T_BUTTON: {
+          const btn = extra.btn;
+          const pending = touch.upTimers.get(btn.el);
+          if (pending) { clearTimeout(pending.id); touch.upTimers.delete(btn.el); }
+          btn.el.classList.add('on');
+          btn.down();
+          touch.pointers.set(id, { state: T_BUTTON, btn, x: e.clientX, y: e.clientY, t0: performance.now() });
+          break;
+        }
+        case T_TAP:
+          touch.pointers.set(id, { state: T_TAP, kind: extra.kind, key: extra.key, sx: e.clientX, sy: e.clientY });
+          break;
+      }
+      syncTouchState();
+      return;
+    }
+    const rec = touch.pointers.get(id);
+    if (!rec) return false;
+    if (action === 'move') {
+      switch (rec.state) {
+        case T_STICK: updateStick(rec, e); break;
+        case T_LOOK: moveLook(rec, e); break;
+        case T_BUTTON: if (rec.btn.look) moveLook(rec, e); break;
+        case T_TAP: break;
+      }
+      return true;
+    }
+    if (action === 'up' || action === 'cancel') {
+      touch.pointers.delete(id);
+      switch (rec.state) {
+        case T_STICK:
+          if (touch.stickId === id) { touch.stickId = null; setWasd(0); stick.style.display = 'none'; nub.style.transform = ''; }
+          break;
+        case T_LOOK:
+          break;
+        case T_BUTTON: {
+          const btn = rec.btn;
+          btn.el.classList.remove('on');
+          // The game reads keys once a frame and acts on the change: a very short tap must still span a game frame.
+          if (btn.up) {
+            const rem = action === 'cancel' ? 0 : Math.max(0, MIN_PRESS - (performance.now() - rec.t0));
+            if (rem > 0) {
+              const tid = setTimeout(() => { touch.upTimers.delete(btn.el); btn.up(); }, rem);
+              touch.upTimers.set(btn.el, { id: tid, up: btn.up });
+            } else {
+              btn.up();
+            }
+          }
+          btn.after?.();
+          break;
+        }
+        case T_TAP:
+          if (action === 'up') {
+            if (rec.kind === 'novel') { input.key(rec.key, true); gameFrames(2).then(() => input.key(rec.key, false)); }
+            else runTap(rec.sx, rec.sy);
+          }
+          break;
+      }
+      syncTouchState();
+    }
+  }
   // One control: a button that holds its key while the finger is down. look: dragging it also aims. after: runs on release.
   const make = (name, icon, cls, [down, up], look, after) => {
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'b ' + cls; b.setAttribute('aria-label', name); b.innerHTML = svg(ICON[icon]);
-    let upTimer = 0;
+    const btn = { el: b, down, up, look, after };
     b.addEventListener('pointerdown', e => {
-      e.preventDefault(); b.setPointerCapture(e.pointerId); b.classList.add('on');
-      if (upTimer) { clearTimeout(upTimer); upTimer = 0; }
-      down();
-      const l = look ? fingerLook() : null, t0 = performance.now(); l?.start(e);
-      // The game reads keys once a frame and acts on the change: a very short tap must still span a few frames.
-      owned.set(e.pointerId, { move: ev => l?.move(ev), up() {
-        b.classList.remove('on');
-        if (up) upTimer = setTimeout(() => { upTimer = 0; up(); }, Math.max(0, MIN_PRESS - (performance.now() - t0)));
-        after?.();
-      } });
+      e.preventDefault(); b.setPointerCapture(e.pointerId);
+      dispatchTouch('down', e.pointerId, e, { state: T_BUTTON, btn });
     });
     return b;
   };
@@ -141,85 +302,26 @@ function startTouch(input, canvas) {
     make('Quick save', 'save', 'tray play', key(0x3f), false, close)];
   const menu = bar('menu-bar', 40, [['left', 16], ['top', 12]], [make('Pause', 'pause', '', key(TK.ESC), false, close), make('More', 'more', 'play', toggle), ...tray]);
 
-  // The stick: W A S D, pressed past the dead zone, as the keyboard does (the game has no analog move).
-  let wasd = 0, stickId = null;
-  function press(next) {
-    [[1, TK.W], [2, TK.S], [4, TK.A], [8, TK.D]].forEach(([bit, k]) => { if ((next ^ wasd) & bit) input.key(k, !!(next & bit)); });
-    wasd = next;
-  }
-  const fingerStick = e => {
-    stickId = e.pointerId;
-    const ox = e.clientX, oy = e.clientY;
-    stick.style.display = 'block'; stick.style.left = ox + 'px'; stick.style.top = oy + 'px';
-    return { move(ev) {
-      let dx = ev.clientX - ox, dy = ev.clientY - oy;
-      const n = Math.hypot(dx, dy);
-      if (n > STICK) { dx *= STICK / n; dy *= STICK / n; }
-      nub.style.transform = `translate(${dx}px, ${dy}px)`;
-      if (n < DEAD) return press(0);
-      const a = Math.atan2(dy, dx) / Math.PI * 8;     // eight ways: each key holds 3/8 of the circle
-      press((a > -7 && a < -1 ? 1 : 0) | (a > 1 && a < 7 ? 2 : 0) | (Math.abs(a) > 5 ? 4 : 0) | (Math.abs(a) < 3 ? 8 : 0));
-    }, up() { if (stickId === e.pointerId) { stickId = null; press(0); stick.style.display = 'none'; nub.style.transform = ''; } } };
-  };
-
-  // A tap on a menu is a click at that place. The game keeps its cursor to itself, clamped to 640x480 at 1.25 units per
-  // count (0x6313e0, rea/map/input.md 4): slam it into the corner, then move from there. The game reads the summed counts
-  // once a frame, so each step waits for real game frames (RN_PACE.shown) rather than display rAFs (120 Hz phones at 30 fps).
-  const gameFrames = (n = 2, maxMs = 120) => new Promise(r => {
-    const pace = window.RN_PACE;
-    if (!pace) { setTimeout(r, maxMs); return; }
-    const target = pace.shown + n, t0 = performance.now();
-    const poll = () => {
-      if (pace.shown >= target || performance.now() - t0 >= maxMs) return r();
-      requestAnimationFrame(poll);
-    };
-    requestAnimationFrame(poll);
-  });
-  let tapping = false;
-  async function tap(cx, cy) {
-    if (tapping) return;
-    tapping = true;
-    try {
-      const r = canvas.getBoundingClientRect(), s = Math.min(r.width / canvas.width, r.height / canvas.height);
-      const w = canvas.width * s, h = canvas.height * s;
-      const portrait = r.height > r.width;       // object-position in the page: top when upright, centred when sideways
-      const w43 = Math.min(w, h * 4 / 3);        // the 640x480 menus stay centered 4:3 on a wide buffer
-      const x = (cx - r.left - (r.width - w43) / 2) / w43 * 640, y = (cy - r.top - (portrait ? 0 : (r.height - h) / 2)) / h * 480;
-      input.move(-4000, -4000);
-      await gameFrames(2);
-      input.move(Math.max(0, Math.min(640, x)) / 1.25, Math.max(0, Math.min(480, y)) / 1.25);
-      await gameFrames(2);
-      input.button(0, true);
-      await gameFrames(2);
-      input.button(0, false);
-    } finally {
-      tapping = false;
-    }
-  }
-
   canvas.addEventListener('pointerdown', e => {
     if (e.pointerType !== 'touch' && !forced) return;
     canvas.setPointerCapture(e.pointerId);
-    const play = input.mode() === 3;
+    const mode = input.mode();
     // Graphic novel: its cursor speed depends on the frame time (0x49b6d0), so a tap cannot aim at its small buttons. Its keys
     // do the same work: right half next page, left half previous; ESC stops, then leaves (rea/map/graphicnovel.md 3).
-    if (input.mode() === 2) {
-      const k = e.clientX < innerWidth / 2 ? TK.A : TK.D;
-      owned.set(e.pointerId, { move() {}, up() { input.key(k, true); gameFrames(2).then(() => input.key(k, false)); }, cancel() {} });
+    if (mode === 2) {
+      dispatchTouch('down', e.pointerId, e, { state: T_TAP, kind: 'novel', key: e.clientX < innerWidth / 2 ? TK.A : TK.D });
       return;
     }
-    if (!play) { const sx = e.clientX, sy = e.clientY; owned.set(e.pointerId, { move() {}, up() { tap(sx, sy); }, cancel() {} }); return; }
-    if (e.clientX < innerWidth / 2) {
-      if (stickId !== null) return;
-      owned.set(e.pointerId, fingerStick(e)); owned.get(e.pointerId).move(e); return;
+    if (mode !== 3) {
+      dispatchTouch('down', e.pointerId, e, { state: T_TAP, kind: 'menu' });
+      return;
     }
-    const l = fingerLook(); l.start(e); owned.set(e.pointerId, l);
+    dispatchTouch('down', e.pointerId, e, { state: e.clientX < innerWidth / 2 ? T_STICK : T_LOOK });
   });
-  addEventListener('pointermove', e => { const o = owned.get(e.pointerId); if (o) { e.preventDefault(); o.move(e); } }, { passive: false });
-  const end = e => { const o = owned.get(e.pointerId); if (o) { owned.delete(e.pointerId); o.up(); } };
-  addEventListener('pointerup', end);
+  addEventListener('pointermove', e => { if (dispatchTouch('move', e.pointerId, e)) e.preventDefault(); }, { passive: false });
+  addEventListener('pointerup', e => dispatchTouch('up', e.pointerId, e));
   // A cancelled touch is the phone's own gesture: it lets go of what it held, and a cancelled tap is no click.
-  addEventListener('pointercancel', e => { const o = owned.get(e.pointerId); if (o) { owned.delete(e.pointerId); o.cancel ? o.cancel() : o.up(); } });
+  addEventListener('pointercancel', e => dispatchTouch('cancel', e.pointerId, e));
 
   // Fullscreen and landscape where the browser allows it (an iPhone does not: Add to Home Screen, manifest.json).
   // The screen stays on while the game runs.
@@ -231,11 +333,10 @@ function startTouch(input, canvas) {
     document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
   }
   if (canFullscreen) addEventListener('pointerup', e => { if (e.pointerType === 'touch') fullscreenOnce(); }, true);
-  let lock = null;
-  const wake = () => { if (document.visibilityState === 'visible' && !lock) navigator.wakeLock?.request('screen').then(l => { lock = l; l.addEventListener('release', () => { lock = null; }); }).catch(() => {}); };
+  const wake = () => { if (document.visibilityState === 'visible' && !touch.wakeLock) navigator.wakeLock?.request('screen').then(l => { touch.wakeLock = l; l.addEventListener('release', () => { touch.wakeLock = null; }); }).catch(() => {}); };
   document.addEventListener('visibilitychange', () => {
     wake();
-    if (document.visibilityState !== 'visible') { for (const [id, o] of owned) { owned.delete(id); o.cancel ? o.cancel() : o.up(); } }   // no finger stays pressed across an app switch
+    if (document.visibilityState !== 'visible') dispatchTouch('reset');   // no finger or tap stays pressed across an app switch
   });
   wake();
 
@@ -243,5 +344,10 @@ function startTouch(input, canvas) {
   const place = () => { canvas.style.objectPosition = portrait.matches ? '50% 0' : ''; };
   portrait.addEventListener('change', place);
   place();
-  setInterval(() => { if (root.classList.toggle('menu', input.mode() !== 3)) close(); }, 250);
+  function syncMode() {
+    const inMenu = input.mode() !== 3;
+    if (root.classList.toggle('menu', inMenu)) close();
+    else if (touch.tapActive) cancelTap();
+  }
+  touch.modeTimer = setInterval(syncMode, 250);
 }

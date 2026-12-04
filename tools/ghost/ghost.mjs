@@ -927,7 +927,7 @@ function parseTelemetry(file) {
   for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
     if (!l.trim()) continue;
     let o; try { o = JSON.parse(l); } catch { continue; }
-    if (o.rows) rows.push(...o.rows); else if (o.kind === 'session') Object.assign(head, o); else events.push(o);
+    if (o.rows) { for (const r of o.rows) rows.push(r); } else if (o.kind === 'session') Object.assign(head, o); else events.push(o);
   }
   const C = Object.fromEntries(head.cols.map((x, i) => [x, i])), col = (r, x) => (C[x] === undefined ? 0 : r[C[x]]);
   const frames = []; let lastT = null, after = false;
@@ -998,9 +998,13 @@ function gate50Row(row, tel, c) {
     while (win[j].t <= win[i].t - 1000) j++;
     if (win[i].t - t0 >= 1000) minFps = Math.min(minFps, i - j + 1);
   }
-  const over = win.filter(f => f.dt > 33.4), max = Math.max(...win.map(f => f.dt));
-  return { minFps1s: minFps === Infinity ? null : minFps, max50: +max.toFixed(1), over33all: over.length,
-    gate50: over.length === 0 && minFps >= 50 };
+  let max = 0, over = 0;
+  for (const f of win) {
+    if (f.dt > 33.4) over++;
+    if (f.dt > max) max = f.dt;
+  }
+  return { minFps1s: minFps === Infinity ? null : minFps, max50: +max.toFixed(1), over33all: over,
+    gate50: over === 0 && minFps >= 50 };
 }
 async function gate60Runs() {
   const c = await page.evaluate(() => performance.now()) - (Date.now() - T0), tel = parseTelemetry(TEL);

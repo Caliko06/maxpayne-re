@@ -391,9 +391,18 @@ void gamestate_frame(Ctx *c) {
     // 0x6313e0 (+0x188, +0x18c); zero size (+0x144, +0x148) draws nothing and leaves the position the buttons test.
     static int nocursor = -1;
     if (nocursor < 0) nocursor = getenv("RN_NOCURSOR") != NULL;
-    if (nocursor && ms) {
-        uint32_t cur = rd(c, ms + 0x19), sprite = cur && rd(c, cur) == 0x7d4670 ? rd(c, cur + 0x9e) : 0;
-        if (sprite) { st(c, sprite + 0x144, 0, 4); st(c, sprite + 0x148, 0, 4); }
+    if (ms) {
+        // The menu is mode_of() 1 (the current mode is the slot ms+0x7c). Its vtable at run time is 0x7cc500 (read 2026-12-04 on :5186),
+        // not 0x7d4670, so the old vtable test never matched and RN_NOCURSOR never hid the arrow.
+        uint32_t cur = rd(c, ms + 0x19), sprite = gs.mode == 1 && cur ? rd(c, cur + 0x9e) : 0;
+        if (sprite && nocursor) { st(c, sprite + 0x144, 0, 4); st(c, sprite + 0x148, 0, 4); }
+        // The mouse in the menu: 0x6313e0 reads the cursor from sprite +0x188/+0x18c (floats, 640x480), adds the motion and hit-tests
+        // there. The page's absolute pointer (host/input.c input_menu_abs) is written in place, so the game's arrow sits under the mouse.
+        float mx, my;
+        if (sprite && ok(c, sprite + 0x188, 8) && input_menu_abs(&mx, &my)) {
+            mx = fminf(fmaxf(mx, 0.f), 640.f); my = fminf(fmaxf(my, 0.f), 480.f);   // clamp 0x7ce990 / 0x7ce98c
+            memcpy(c->mem + sprite + 0x188, &mx, 4); memcpy(c->mem + sprite + 0x18c, &my, 4);
+        }
     }
     if (ok(c, gm, 0x1300)) {
         gs.pending = rd(c, gm + 0xb4);

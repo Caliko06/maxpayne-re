@@ -91,7 +91,9 @@ GpuU *gpu_uni(uint32_t *off);                   // one zeroed uniform block
 uint8_t *gpu_blob(uint32_t n, uint32_t *off);   // room for n blob bytes, 4 aligned
 int gpu_full(void);                             // an arena is past its soft limit: hand the packet off now
 void gpu_submit(int present);                   // publish the packet; present: it holds a GPU_PRESENT
+int gpu_queued(void);                           // runtime Present limit, bounded by GPU_QUEUED
 int gpu_screen_free(void);                      // the screen can take one more Present without gpu_wait blocking on vsync
+void gpu_wait_slot(void);                       // until the next packet slot can be written (without the GIL, no vsync wait)
 double gpu_wait(void);                          // until the next packet can be written (call without the GIL); returns
                                                 // the ms of it spent waiting for the screen to take a frame (vsync)
 void gpu_read(uint32_t id, uint32_t level, uint32_t w, uint32_t h, void *dst);  // records a GPU_READ

@@ -20,7 +20,9 @@ GAME = os.path.abspath(sys.argv[1])
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5181
 # The OWNER's saves (port 5181) live in save/; every test port gets its own save-<port>/, so a slice run never rewrites them.
 SAVE = os.path.join(os.path.dirname(GAME), "save" if PORT == 5181 else f"save-{PORT}")
-os.makedirs(SAVE, exist_ok=True)
+SWEEP = os.environ.get("RN_SWEEP_DIR")
+if SWEEP and PORT not in range(5190, 5200):
+    raise ValueError("sweep requires port 5190–5199")
 # Extra game files the OWNER's install does not hold (read-only): a_cheats.ras = x_data's menu.txt with a Cheats page (tools/ras.py).
 # It sorts before x_data.ras, so the game's *.RAS glob (host/files.c) searches it first. Served as /game/a_cheats.ras, listed in
 # /game-files.json and, for the page's OPFS copy (web/opfs.js), in /extra-files.json.
@@ -30,7 +32,7 @@ import launcher_assets
 GAMEFILES = launcher_assets.GameFiles(GAME)
 if os.path.isfile(os.path.join(GAME, "x_data.ras")):
     import ras
-    EXTRA["a_cheats.ras"] = os.path.join(ROOT, "build", "extra", "a_cheats.ras")
+    EXTRA["a_cheats.ras"] = os.path.join(SWEEP or os.path.join(ROOT, "build", "extra"), "a_cheats.ras")
     os.makedirs(os.path.dirname(EXTRA["a_cheats.ras"]), exist_ok=True)
     with open(EXTRA["a_cheats.ras"], "wb") as f:
         f.write(ras.cheats_archive(GAME))
@@ -52,9 +54,14 @@ def gz_copy(path, st):
     with gz_lock:
         if not os.path.exists(out):
             os.makedirs(GZ_DIR, exist_ok=True)
-            with open(path, "rb") as f, gzip.open(out + ".tmp", "wb", compresslevel=6) as g:
-                shutil.copyfileobj(f, g, 1 << 20)
-            os.replace(out + ".tmp", out)
+            tmp = f"{out}.{os.getpid()}.tmp"  # independent server processes share the cache
+            try:
+                with open(path, "rb") as f, gzip.open(tmp, "wb", compresslevel=6) as g:
+                    shutil.copyfileobj(f, g, 1 << 20)
+                os.replace(tmp, out)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     return out
 
 
@@ -147,9 +154,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         wc = "webcheck" if PORT < 5200 else f"webcheck-{PORT}"   # fleet players (tools/fleet.sh, ports 5200+) run side by side
         name, ext = {"/log": (wc if head else "web", ".log"),
                      "/telemetry": (wc + ".telemetry" if head else "telemetry", ".ndjson")}[route]
-        log = os.path.join(ROOT, "build", name + ext)
+        log_dir = SWEEP or os.path.join(ROOT, "build")
+        log = os.path.join(log_dir, name + ext)
         if self.path.endswith("?new") and os.path.exists(log):
-            os.replace(log, os.path.join(ROOT, "build", name + ".prev" + ext))
+            os.replace(log, os.path.join(log_dir, name + ".prev" + ext))
         os.makedirs(os.path.dirname(log), exist_ok=True)
         with open(log, "wb" if self.path.endswith("?new") else "ab") as f:
             f.write(body)
@@ -381,4 +389,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 
 Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml"}
-http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+    if SWEEP and os.path.lexists(SAVE):
+        if os.path.islink(SAVE):
+            os.unlink(SAVE)
+        else:
+            shutil.rmtree(SAVE)
+    os.makedirs(SAVE, exist_ok=True)
+    if SWEEP:
+        print("sweep ready", flush=True)
+    server.serve_forever()

@@ -16,10 +16,10 @@ enum { T_NEW, T_RUNNING, T_PARKED, T_DONE };
 typedef struct Thread {
     Ctx ctx;
     uint32_t id, handle, start, param, exit_code;
-    int state, suspended, is_timer;     // state: T_*; suspended: the SuspendThread count
+    int state, suspended, is_timer, refs;     // state: T_*; suspended: the SuspendThread count; refs: open H_THREAD handles
     pthread_t pt;
     uint32_t timer_ms, timer_flags, timer_user, timer_id, killed;   // winmm timers
-    uint32_t stack_top;
+    uint32_t stack_base, stack_size, stack_top, teb;
 } Thread;
 static Thread *threads[64];
 static int nthreads;
@@ -200,22 +200,66 @@ static Thread *thread_of(uint32_t h) {
     return x && x->kind == H_THREAD ? x->thread : NULL;
 }
 
+static uint32_t next_tid = 0x10;
+static uint32_t alloc_tid(void) {
+    for (;;) {
+        uint32_t id = next_tid;
+        next_tid += 4;
+        if (next_tid < 0x10) next_tid = 0x10;
+        if (id == 0xc) continue;
+        int used = 0;
+        for (int k = 0; k < nthreads; k++) if (threads[k] && threads[k]->id == id) { used = 1; break; }
+        if (!used) return id;
+    }
+}
+
 static Thread *new_thread(Ctx *c, uint32_t size) {
-    if (nthreads == 64) { rn_halt(c, "too many threads"); return NULL; }
-    Thread *t = calloc(1, sizeof *t);
     uint32_t reserve = size > 0x100000 ? size : 0x100000;
-    uint32_t stack = virtual_reserve(c, reserve), teb = guest_alloc(0x1000);
-    if (!stack || !teb) { set_error(c, 8); free(t); return NULL; }
+    Thread *t = NULL;
+    for (int k = 0; k < nthreads; k++) {
+        Thread *cand = threads[k];
+        if (!cand->is_timer && cand->state == T_DONE && cand->refs == 0 && cand->stack_size >= reserve) {
+            t = cand;
+            break;
+        }
+    }
+    if (t) {
+        uint32_t stack_base = t->stack_base, stack_size = t->stack_size, teb = t->teb;
+        memset(t, 0, sizeof *t);
+        t->stack_base = stack_base; t->stack_size = stack_size; t->teb = teb;
+        memset(G(teb), 0, 0x1000);
+        memset(G(stack_base), 0, stack_size);
+    } else {
+        for (int k = 0; k < nthreads; k++) {
+            Thread *cand = threads[k];
+            if (!cand->is_timer && cand->state == T_DONE && cand->refs == 0) { t = cand; break; }
+        }
+        if (t) {
+            uint32_t stack = virtual_reserve(c, reserve);
+            if (!stack) { set_error(c, 8); return NULL; }
+            uint32_t teb = t->teb;
+            memset(t, 0, sizeof *t);
+            t->stack_base = stack; t->stack_size = reserve; t->teb = teb;
+            memset(G(teb), 0, 0x1000);
+        } else {
+            if (nthreads == 64) { rn_halt(c, "too many threads"); return NULL; }
+            t = calloc(1, sizeof *t);
+            if (!t) { set_error(c, 8); return NULL; }
+            uint32_t stack = virtual_reserve(c, reserve), teb = guest_alloc(0x1000);
+            if (!stack || !teb) { set_error(c, 8); free(t); return NULL; }
+            t->stack_base = stack; t->stack_size = reserve; t->teb = teb;
+            threads[nthreads++] = t;
+        }
+    }
     t->ctx = *c;                      // same memory; fresh registers below
     memset(t->ctx.r, 0, sizeof t->ctx.r);
     t->ctx.halt = t->ctx.uw = t->ctx.skipped = 0; t->ctx.cf = t->ctx.zf = t->ctx.sf = t->ctx.of = t->ctx.pf = t->ctx.df = t->ctx.af = 0;
     finit(&t->ctx);
     t->ctx.fcw = 0x27f;
-    t->id = 0x10 + 4u * nthreads;
-    teb_init(&t->ctx, teb, stack, stack + reserve, t->id);
-    t->stack_top = stack + reserve - 16;
+    t->id = alloc_tid();
+    teb_init(&t->ctx, t->teb, t->stack_base, t->stack_base + t->stack_size, t->id);
+    t->stack_top = t->stack_base + t->stack_size - 16;
     t->ctx.r[ESP] = t->stack_top;
-    threads[nthreads++] = t;
     return t;
 }
 // A new timer takes a parked timer thread (its stack and TEB too); timeSetEvent_ wakes it.
@@ -239,7 +283,9 @@ static uint32_t CreateThread_(Ctx *c) {
     if (!t) return 0;
     t->start = entry; t->param = param;
     t->handle = new_handle(H_THREAD);
+    if (!t->handle) { t->state = T_DONE; set_error(c, 8); return 0; }
     get_handle(t->handle)->thread = t;
+    t->refs = 1;
     if (out) st(c, out, t->id, 4);
     rn_log("CreateThread %08x(%08x) -> thread %x%s", entry, param, t->id, (flags & 4) ? " suspended" : "");
     if (flags & 4) t->suspended = 1;
@@ -319,9 +365,10 @@ static uint32_t DuplicateHandle_(Ctx *c) {
         return 0;
     }
     uint32_t h = new_handle(H_THREAD);
+    if (!h) { set_error(c, 8); return 0; }
     if (src == 0xfffffffeu)
         for (int k = 0; k < nthreads; k++)
-            if (threads[k]->id == tid(c)) get_handle(h)->thread = threads[k];
+            if (threads[k]->id == tid(c)) { get_handle(h)->thread = threads[k]; threads[k]->refs++; break; }
     if (out) st(c, out, h, 4);
     return 1;
 }
@@ -411,6 +458,12 @@ static uint32_t ResetEvent_(Ctx *c) {
 // Named mutexes live in this process only: the first CreateMutexA of a name creates it.
 static struct { char name[128]; uint32_t h; } named[16];
 void threads_close_handle(uint32_t h) {
+    Handle *x = get_handle(h);
+    if (x && x->kind == H_THREAD && x->thread) {
+        if (x->thread->refs > 0) x->thread->refs--;
+        x->thread = NULL;
+        return;
+    }
     for (int k = 0; k < 16; k++)
         if (named[k].h == h) { named[k].h = 0; named[k].name[0] = 0; }
 }

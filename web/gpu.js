@@ -38,6 +38,9 @@ async function gpuAdapter(canvas = document.getElementById('screen')) {
 async function startGpu(M, canvas, report, onFirst, onPacket) {
   const video = window.MP_VIDEO;
   const nonDesktop = window.MP_DEVICE !== 'desktop';
+  // On phones/tablets, always output at native DPR with a lightweight single-pass RCAS sharpen (POLISH/FXAA stays off)
+  // even when window.MP_VIDEO is undefined.
+  const outVideo = video || (nonDesktop ? { up: 'rcas', sharp: 0.35, aniso: 8, fps: 30, gamma: 1, hidpi: true } : null);
   // Phones and tablets always pace at 30 fps (light version, OWNER 2026-11-20; RE-NFSU's phones do the same):
   // the game waits on box.shown, so the guest also runs half the frames and a slow phone stays steady.
   const frameMs = nonDesktop ? 1000 / 30 : video ? (video.fps === 0 ? 0 : 1000 / (video.fps === 30 ? 30 : video.fps === 120 ? 120 : 60)) : FRAME_MS;
@@ -67,8 +70,37 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   // display skips every other one). The screen taking a frame is what releases the game's Present (box.shown): on Windows
   // that wait is D3D's, PresentationInterval 1 in the CreateDevice of the census.
   const RN_PACE = globalThis.RN_PACE = { shown: 0, dropped: 0 };
-  const shownQ = [], freeQ = [];
+  const PACE_STAGE = Object.freeze({ IDLE: 'idle', ACTIVE: 'active', HIDDEN: 'hidden' });
+  const paceState = {
+    stage: PACE_STAGE.IDLE,
+    shownQ: [],
+    freeQ: [],
+    lastRaf: 0,
+    nextShow: 0,
+    firstFrame: !!onFirst,
+    hiddenTimer: 0,
+  };
   const shown = () => { Atomics.add(M.HEAP32, box + B_SHOWN, 1); Atomics.notify(M.HEAP32, box + B_SHOWN); };
+  function paceSetStage(next) { paceState.stage = next; }
+  function paceEnqueue(q) { paceState.shownQ.push(q); }
+  function paceOnRaf(t) { paceState.lastRaf = t; paceSetStage(PACE_STAGE.ACTIVE); }
+  function pacePopReady(t) {
+    if (!paceState.shownQ.length || t < paceState.nextShow - 2) return null;
+    paceState.nextShow = Math.max(paceState.nextShow + frameMs, t + frameMs / 2);
+    return paceState.shownQ.shift();
+  }
+  function paceMarkShown() {
+    RN_PACE.shown++;
+    if (paceState.firstFrame) { paceState.firstFrame = false; onFirst(); }
+  }
+  function paceRecycle(q) { paceState.freeQ.push(q); shown(); }
+  function paceDropHidden(now) {
+    if (now - paceState.lastRaf <= 250) return;
+    paceSetStage(PACE_STAGE.HIDDEN);
+    if (!paceState.shownQ.length) return;
+    RN_PACE.dropped++;
+    paceRecycle(paceState.shownQ.shift());
+  }
   const screenMod = device.createShaderModule({ code: `
     @group(0) @binding(0) var src: texture_2d<f32>;
     @group(0) @binding(1) var lut: texture_2d<f32>;
@@ -103,7 +135,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       let t = select(textureSampleLevel(src, smp, p.xy / vec2f(textureDimensions(src)), 0.0).rgb, fxaa(p.xy), POLISH);
       let c = vec3i(t * 255.0 + 0.5);
       var o = vec3f(textureLoad(lut, vec2i(c.x, 0), 0).r, textureLoad(lut, vec2i(c.y, 0), 0).g, textureLoad(lut, vec2i(c.z, 0), 0).b);
-      ${video ? `o = pow(o, vec3f(${Math.min(1.2, Math.max(0.8, Number.isFinite(video.gamma) ? video.gamma : 1)).toFixed(6)}));` : ''}
+      ${outVideo && Number.isFinite(outVideo.gamma) && outVideo.gamma !== 1 ? `o = pow(o, vec3f(${Math.min(1.2, Math.max(0.8, outVideo.gamma)).toFixed(6)}));` : ''}
       // A slight contrast curve and colour lift: more depth in the noir, same art. After the game's gamma ramp.
       if (POLISH) { o = mix(o, o * o * (3.0 - 2.0 * o), 0.18); o = clamp(mix(vec3f(luma(o)), o, 1.10), vec3f(0.0), vec3f(1.0)); }
       return vec4f(o, 1.0);
@@ -116,12 +148,12 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   for (let i = 0; i < 256; i++) lutData.set([i, i, i, 255], 4 * i);
   device.queue.writeTexture({ texture: lut }, lutData, { bytesPerRow: 1024 }, [256, 1]);
   const screenNear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  // Only opt-in output uses display pixels; the guest resolution still owns input coordinates.
+  // Display-pixel output (desktop opt-in via MP_VIDEO, mobile default via outVideo); guest resolution still owns input coordinates.
   let canvasW = 0, canvasH = 0;
   const updateCanvasRect = () => { const r = canvas.getBoundingClientRect(); canvasW = r.width; canvasH = r.height; };
   const resizeScreen = () => {
     if (!canvasW || !canvasH) return;
-    const dpr = video.hidpi ? window.devicePixelRatio || 1 : 1;
+    const dpr = outVideo.hidpi ? window.devicePixelRatio || 1 : 1;
     const limit = device.limits.maxTextureDimension2D;
     // The buffer keeps the game's aspect (object-fit letterboxes it, web/input.js and touch.js map the mouse from it).
     const k = canvas.gameW ? Math.min(canvasW / canvas.gameW, canvasH / canvas.gameH) * dpr : dpr;
@@ -131,7 +163,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     if (canvas.height !== h) canvas.height = h;
   };
   let image = null, enlarged = null, blitPipe, easuPipe, rcasPipe, outputSampler, outputSize;
-  if (video) {
+  if (outVideo) {
     const common = `
       @group(0) @binding(0) var input: texture_2d<f32>;
       @group(0) @binding(1) var sam: sampler;
@@ -144,12 +176,15 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       return device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
         fragment: { module, entryPoint: 'fs', targets: [{ format: screenFormat }] }, primitive: { topology: 'triangle-list' } });
     };
-    outputSampler = device.createSampler({ magFilter: video.up === 'nearest' ? 'nearest' : 'linear',
-      minFilter: video.up === 'nearest' ? 'nearest' : 'linear' });
+    outputSampler = device.createSampler({ magFilter: outVideo.up === 'nearest' ? 'nearest' : 'linear',
+      minFilter: outVideo.up === 'nearest' ? 'nearest' : 'linear' });
     outputSize = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    if (video.up === 'fsr') {
-      const shaders = fsrShaders(Math.min(1, Math.max(0, Number.isFinite(video.sharp) ? video.sharp : 0.5)));
-      easuPipe = makePipe(shaders.easu); rcasPipe = makePipe(shaders.rcas);
+    if (outVideo.up === 'fsr') {
+      const sh = fsrShaders(Math.min(1, Math.max(0, Number.isFinite(outVideo.sharp) ? outVideo.sharp : 0.5)));
+      easuPipe = makePipe(sh.easu); rcasPipe = makePipe(sh.rcas);
+    } else if (outVideo.up === 'rcas') {
+      const sh = fsrShaders(Math.min(1, Math.max(0, Number.isFinite(outVideo.sharp) ? outVideo.sharp : 0.35)));
+      rcasPipe = makePipe(sh.rcas);
     } else blitPipe = makePipe(`@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
       return textureSampleLevel(input, sam, p.xy / outputSize.xy, 0.0);
     }`);
@@ -182,34 +217,32 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     p.setPipeline(pipe); p.setBindGroup(0, bind); p.draw(3); p.end();
   }
   const queueTex = (w, h) => {
-    for (let k = freeQ.length - 1; k >= 0; k--)    // a new resolution retires the old ones
-      if (freeQ[k].w !== w || freeQ[k].h !== h) freeQ.splice(k, 1)[0].tex.destroy();
-    if (freeQ.length) return freeQ.pop();
+    for (let k = paceState.freeQ.length - 1; k >= 0; k--)    // a new resolution retires the old ones
+      if (paceState.freeQ[k].w !== w || paceState.freeQ[k].h !== h) paceState.freeQ.splice(k, 1)[0].tex.destroy();
+    if (paceState.freeQ.length) return paceState.freeQ.pop();
     const tex = device.createTexture({ size: [w, h], format: COLOR, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     return { w, h, tex, bind: device.createBindGroup({ layout: screenPipe.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: tex.createView() }, { binding: 1, resource: lut.createView() }, { binding: 2, resource: screenNear }] }) };
   };
-  let lastRaf = 0, nextShow = 0, firstFrame = !!onFirst;
   // What one packet did (web/telemetry.js columns); cleared after each packet.
   const pk = { present: 0, draws: 0, passes: 0, clears: 0, kb: 0, texKb: 0, pipes: 0, shaders: 0, targets: 0, reads: 0 };
   function showQueued(t) {
     requestAnimationFrame(showQueued);
-    lastRaf = t;
-    if (video) resizeScreen();
-    if (!shownQ.length || t < nextShow - 2) return;
-    nextShow = Math.max(nextShow + frameMs, t + frameMs / 2);
-    const q = shownQ.shift();
+    paceOnRaf(t);
+    if (outVideo) resizeScreen();
+    const q = pacePopReady(t);
+    if (!q) return;
     try {
       const e = device.createCommandEncoder();
       const view = ctx.getCurrentTexture().createView();
-      if (video) image = outputTex(image, q.w, q.h);
+      if (outVideo) image = outputTex(image, q.w, q.h);
       // Pass 1: the game's FXAA, ramp and grade stay at the guest resolution.
-      const p = e.beginRenderPass({ colorAttachments: [{ view: video ? image.view : view, loadOp: 'clear', storeOp: 'store' }] });
+      const p = e.beginRenderPass({ colorAttachments: [{ view: outVideo ? image.view : view, loadOp: 'clear', storeOp: 'store' }] });
       p.setPipeline(screenPipe); p.setBindGroup(0, q.bind); p.draw(3); p.end();
-      if (video) {
+      if (outVideo) {
         device.queue.writeBuffer(outputSize, 0, new Float32Array([canvas.width, canvas.height, 0, 0]));
         let src = image;
-        // Pass 2: EASU only enlarges; RCAS also handles equal-size and smaller output.
+        // Pass 2: EASU only enlarges; RCAS also handles equal-size, smaller, and direct mobile upscale output.
         if (easuPipe && (canvas.width > q.w || canvas.height > q.h)) {
           enlarged = outputTex(enlarged, canvas.width, canvas.height);
           outputPass(e, easuPipe, image, enlarged.view); src = enlarged;
@@ -219,18 +252,14 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       }
       device.queue.submit([e.finish()]);
       if (capture) window.RN_SCREEN_FRAME = { t: performance.now(), ...q.frame };
-      RN_PACE.shown++;
-      if (firstFrame) { firstFrame = false; onFirst(); }
+      paceMarkShown();
     } finally {
-      freeQ.push(q);
-      shown();
+      paceRecycle(q);
     }
   }
   requestAnimationFrame(showQueued);
   // A hidden page has no animation frames: the game goes on, a frame every tick of this timer.
-  setInterval(() => {
-    if (shownQ.length && performance.now() - lastRaf > 250) { freeQ.push(shownQ.shift()); RN_PACE.dropped++; shown(); }
-  }, 100);
+  paceState.hiddenTimer = setInterval(() => paceDropHidden(performance.now()), 100);
 
   // ---- clears ---------------------------------------------------------------------------------------
   // A clear of a whole target with no draws before it in the pass folds into the next pass's load op. The rest, like the
@@ -297,11 +326,12 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       mipmapFilter: mip ? 'linear' : 'nearest' };     // sharper textures at a distance than the game asked for
     if (!d.addressModeU || !d.addressModeV) fail(`texture address ${w[t + T_AU]}/${w[t + T_AV]}`);
     if (!mip) d.lodMaxClamp = 0;            // D3DTEXF_NONE: level 0 only
-    if (min >= 2 && mag >= 2 && mip) d.maxAnisotropy = Math.min(video && [1, 2, 4, 8, 16].includes(video.aniso) ? video.aniso : 16, window.MP_DEVICE !== 'desktop' ? 8 : 16);
+    if (min >= 2 && mag >= 2 && mip) d.maxAnisotropy = Math.min(outVideo && [1, 2, 4, 8, 16].includes(outVideo.aniso) ? outVideo.aniso : 16, nonDesktop ? 8 : 16);
     samplers.set(key, s = device.createSampler(d));
     return s;
   }
-  const bindCache = new Map();              // stages' textures and samplers -> group 1; emptied when a texture goes
+  const bindCache = new Map();              // stages' textures and samplers -> group 1; selectively invalidated via texBinds
+  const texBinds = new Map();               // texture id -> Set of bindCache keys using it (O(uses) invalidation on free)
   function texBind(w, a, mask) {
     let key = mask, sk = ['', '', '', ''];
     for (let k = 0; k < GPU_STAGES; k++) if (mask >> k & 1) {
@@ -313,9 +343,12 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     if (!b) {
       const entries = [];
       for (let k = 0; k < GPU_STAGES; k++) if (mask >> k & 1) {
-        const t = a + D_TEX + D_TEXN * k, r = res.get(w[t + T_ID]);
+        const t = a + D_TEX + D_TEXN * k, tid = w[t + T_ID], r = res.get(tid);
         entries.push({ binding: 2 * k, resource: sampler(sk[k], w, t) });
         entries.push({ binding: 2 * k + 1, resource: r ? r.view : dummyView });
+        let ks = texBinds.get(tid);
+        if (!ks) texBinds.set(tid, ks = new Set());
+        ks.add(key);
       }
       bindCache.set(key, b = device.createBindGroup({ layout: texBgl(mask), entries }));
     }
@@ -381,27 +414,62 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
 
   // ---- encoder and passes -----------------------------------------------------------------------------
   // writeTexture runs at queue time, before the commands of the encoder still being recorded: a texture changed after a
-  // draw that used it ends the encoder first (encN stamps which one used it).
-  let enc = null, encN = 1, pass = null, passRt = null, passDs = null, passDraws = 0;
-  let curPipe = null, curVp = '', curTex = null, clearN = 0;
+  // draw that used it ends the encoder first (passState.encN stamps which one used it).
+  const PASS_STAGE = Object.freeze({ IDLE: 'idle', ENCODING: 'encoding', IN_PASS: 'in_pass' });
+  const passState = {
+    stage: PASS_STAGE.IDLE,
+    enc: null,
+    encN: 1,
+    pass: null,
+    rt: null,
+    ds: null,
+    draws: 0,
+    clearN: 0,
+    curPipe: null,
+    curVp: '',
+    curTex: null,
+  };
   let vbuf = null, ibuf = null, ubuf = null, ubind = null, vcap = 0, icap = 0, ucap = 0;
-  const encoder = () => enc || (enc = device.createCommandEncoder());
-  function endPass() { if (pass) { pass.end(); pass = null; } }
+  function ensureEncoder() {
+    if (!passState.enc) {
+      passState.enc = device.createCommandEncoder();
+      passState.stage = PASS_STAGE.ENCODING;
+    }
+    return passState.enc;
+  }
+  function endPass() {
+    if (passState.stage !== PASS_STAGE.IN_PASS) return;
+    passState.pass.end();
+    passState.pass = null;
+    passState.rt = null;
+    passState.ds = null;
+    passState.draws = 0;
+    passState.curPipe = null;
+    passState.curVp = '';
+    passState.curTex = null;
+    passState.stage = passState.enc ? PASS_STAGE.ENCODING : PASS_STAGE.IDLE;
+  }
   function flushEnc() {
     endPass();
-    if (enc) { device.queue.submit([enc.finish()]); enc = null; encN++; clearN = 0; }
+    if (passState.stage === PASS_STAGE.IDLE) return;
+    device.queue.submit([passState.enc.finish()]);
+    passState.enc = null;
+    passState.encN++;
+    passState.clearN = 0;
+    passState.stage = PASS_STAGE.IDLE;
   }
   function openPass(rt, ds) {
     endPass();
     const c = rt.clear, z = ds ? ds.clear : undefined;
-    pass = encoder().beginRenderPass({
+    passState.pass = ensureEncoder().beginRenderPass({
       colorAttachments: [{ view: rt.view, loadOp: c ? 'clear' : 'load', clearValue: c, storeOp: 'store' }],
       depthStencilAttachment: ds ? { view: ds.view, depthLoadOp: z !== undefined ? 'clear' : 'load', depthClearValue: z, depthStoreOp: 'store' } : undefined });
     rt.clear = undefined;
     if (ds) ds.clear = undefined;
-    passRt = rt; passDs = ds; passDraws = 0;
-    curPipe = null; curVp = ''; curTex = null;
-    pass.setIndexBuffer(ibuf, 'uint32');
+    passState.rt = rt; passState.ds = ds; passState.draws = 0;
+    passState.curPipe = null; passState.curVp = ''; passState.curTex = null;
+    passState.stage = PASS_STAGE.IN_PASS;
+    passState.pass.setIndexBuffer(ibuf, 'uint32');
     pk.passes++;
   }
   function clear(h, f32, a) {
@@ -410,24 +478,25 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     pk.clears++;
     if (!(flags & 3)) return;                // stencil only: no target keeps stencil here
     const full = x0 === 0 && y0 === 0 && x1 === rt.w && y1 === rt.h;
-    const inPass = pass && rt === passRt && ds === passDs;
-    if (full && (!inPass || passDraws === 0)) {
+    const inPass = passState.stage === PASS_STAGE.IN_PASS && rt === passState.rt && ds === passState.ds;
+    if (full && (!inPass || passState.draws === 0)) {
       endPass();
       if (flags & 1) rt.clear = argb(h[a + 3]);
       if (flags & 2) ds.clear = f32[a + 4];
       return;
     }
     if (!inPass) openPass(rt, ds);
-    if (clearN === CLEAR_RING) { flushEnc(); openPass(rt, ds); }
-    const off = 256 * clearN++, c = argb(h[a + 3]);
+    if (passState.clearN === CLEAR_RING) { flushEnc(); openPass(rt, ds); }
+    const off = 256 * passState.clearN++, c = argb(h[a + 3]);
     device.queue.writeBuffer(clearRing, off, new Float32Array([c.r, c.g, c.b, c.a, f32[a + 4]]));
-    pass.setPipeline(clearPipe(true, !!passDs, flags)); curPipe = null;
+    const pass = passState.pass;
+    pass.setPipeline(clearPipe(true, !!passState.ds, flags)); passState.curPipe = null;
     pass.setBindGroup(0, clearBind, [off]);
-    pass.setViewport(0, 0, passRt.w, passRt.h, 0, 1); curVp = '';
+    pass.setViewport(0, 0, passState.rt.w, passState.rt.h, 0, 1); passState.curVp = '';
     pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
     pass.draw(3);
-    pass.setScissorRect(0, 0, passRt.w, passRt.h);
-    passDraws++;
+    pass.setScissorRect(0, 0, passState.rt.w, passState.rt.h);
+    passState.draws++;
   }
   function draw(h, f32, a) {
     const rt = res.get(h[a + D_RT]), ds = h[a + D_DS] ? res.get(h[a + D_DS]) : null;
@@ -436,19 +505,20 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     const ps = shaders.get(h[a + D_PS]), mask = ps ? ps.texMask : 0;
     for (let k = 0; k < GPU_STAGES; k++) if (mask >> k & 1) {
       const t = res.get(h[a + D_TEX + D_TEXN * k + T_ID]);
-      if (t) { t.used = encN; if (t.clear) settle(t); }    // a target cleared and now read
+      if (t) { t.used = passState.encN; if (t.clear) settle(t); }    // a target cleared and now read
     }
-    if (!pass || rt !== passRt || ds !== passDs) openPass(rt, ds);
-    if (p !== curPipe) { pass.setPipeline(p); curPipe = p; }
+    if (passState.stage !== PASS_STAGE.IN_PASS || rt !== passState.rt || ds !== passState.ds) openPass(rt, ds);
+    const pass = passState.pass;
+    if (p !== passState.curPipe) { pass.setPipeline(p); passState.curPipe = p; }
     const vp = `${h[a + D_VP]},${h[a + D_VP + 1]},${h[a + D_VP + 2]},${h[a + D_VP + 3]},${h[a + D_VP + 4]},${h[a + D_VP + 5]}`;
-    if (vp !== curVp) { pass.setViewport(h[a + D_VP], h[a + D_VP + 1], h[a + D_VP + 2], h[a + D_VP + 3], f32[a + D_VP + 4], f32[a + D_VP + 5]); curVp = vp; }
+    if (vp !== passState.curVp) { pass.setViewport(h[a + D_VP], h[a + D_VP + 1], h[a + D_VP + 2], h[a + D_VP + 3], f32[a + D_VP + 4], f32[a + D_VP + 5]); passState.curVp = vp; }
     pass.setBindGroup(0, ubind, [h[a + D_UOFF]]);
     const b = texBind(h, a, mask);
-    if (b !== curTex) { pass.setBindGroup(1, b); curTex = b; }
+    if (b !== passState.curTex) { pass.setBindGroup(1, b); passState.curTex = b; }
     pass.setVertexBuffer(0, vbuf, h[a + D_VOFF], h[a + D_NVERT] * h[a + D_STRIDE]);
     if (h[a + D_NIDX]) pass.drawIndexed(h[a + D_NIDX], 1, h[a + D_IOFF] >>> 2, 0, 0);
     else pass.draw(h[a + D_NVERT]);
-    passDraws++;
+    passState.draws++;
     pk.draws++;
     if (capture) captureDraws++;
   }
@@ -489,7 +559,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       case GPU_TEXDATA: {
         const t = res.get(h[a]);
         if (!t) fail(`data for texture ${h[a]}`);
-        if (t.used === encN) flushEnc();
+        if (t.used === passState.encN) flushEnc();
         const w = h[a + 2], th = h[a + 3], p = blob + h[a + 4];
         pk.texKb += (4 * w * th) >> 10;
         device.queue.writeTexture({ texture: t.tex, mipLevel: h[a + 1] }, u8.subarray(p, p + 4 * w * th), { bytesPerRow: 4 * w, rowsPerImage: th }, [w, th]);
@@ -538,7 +608,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
         const rt = res.get(h[a]), w = h[a + 1], th = h[a + 2];
         if (rt.clear) settle(rt);
         endPass();
-        if (!video && (canvas.width !== w || canvas.height !== th)) { canvas.width = w; canvas.height = th; }
+        if (!outVideo && (canvas.width !== w || canvas.height !== th)) { canvas.width = w; canvas.height = th; }
         canvas.gameW = w; canvas.gameH = th;     // the game's frame size: resizeScreen keeps the buffer at this aspect (input.js maps from canvas.width/height)
         const q = queueTex(w, th);
         if (capture) {
@@ -546,9 +616,9 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
           q.frame = { mode: h[gs + 3], flags: h[gs + 4], draws: captureDraws };
           captureDraws = 0;
         }
-        encoder().copyTextureToTexture({ texture: rt.tex }, { texture: q.tex }, [w, th]);
+        ensureEncoder().copyTextureToTexture({ texture: rt.tex }, { texture: q.tex }, [w, th]);
         flushEnc();
-        shownQ.push(q);      // at most GPU_QUEUED long: the game waits on box.shown
+        paceEnqueue(q);      // at most GPU_QUEUED long: the game waits on box.shown
         pk.present = 1;
         break;
       }
@@ -561,10 +631,14 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   function free(id) {
     const t = res.get(id);
     if (!t) return;
-    if (t.used === encN || t === passRt || t === passDs) flushEnc();
+    if (t.used === passState.encN || t === passState.rt || t === passState.ds) flushEnc();
     t.tex.destroy();
     res.delete(id);
-    bindCache.clear();
+    const ks = texBinds.get(id);
+    if (ks) {
+      for (const key of ks) bindCache.delete(key);
+      texBinds.delete(id);
+    }
   }
   // The rows reach the guest when the GPU has drawn them; the game thread waits on box.reads.
   function read(h, a) {
@@ -574,7 +648,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     const row = (4 * w + 255) & ~255;
     pk.reads++;
     const buf = device.createBuffer({ size: row * th, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    encoder().copyTextureToBuffer({ texture: t.tex, mipLevel: level }, { buffer: buf, bytesPerRow: row }, [w, th]);
+    ensureEncoder().copyTextureToBuffer({ texture: t.tex, mipLevel: level }, { buffer: buf, bytesPerRow: row }, [w, th]);
     flushEnc();
     buf.mapAsync(GPUMapMode.READ).then(() => {
       const src = new Uint8Array(buf.getMappedRange());

@@ -186,7 +186,13 @@
     if (!ctx) return; const k = opts.fast ? 0.25 : 1;
     setGain(bus.amb, dbv(-6), 0.5 * k);
     load('thunder').then(buf => { if (buf) sfx('thunder', { db: -16, peak: true, pan: 0.2, offset: buf.loud, dur: 2.6, delay: Math.max(0, 0.9 * k - 0.02), bus: 'sfx' }); note('thunder', 'reveal'); });
-    setTimeout(() => { if (!ctx) return; trackGain.theme.gain.value = 1; curve(bus.music, bus.music.gain.value, 1, 2400 * k); }, 1100 * k);
+    // A fast pick can switch to the comic mood inside these 1.1 s: its crossfade owns the theme gain then. Writing .value over a
+    // running setValueCurveAtTime throws NotSupportedError in Chrome (sweep 2026-12-04, launcher-audio.js:189).
+    setTimeout(() => {
+      if (!ctx) return;
+      if (mood_ !== 'comic') { const g = trackGain.theme.gain; g.cancelScheduledValues(ctx.currentTime); g.setValueAtTime(1, ctx.currentTime); }
+      curve(bus.music, bus.music.gain.value, 1, 2400 * k);
+    }, 1100 * k);
     ['gust', 'car', 'siren', 'hum', 'ember', 'cut1', 'cut2', 'heartbeat'].forEach((n, i) => setTimeout(() => load(n), 2500 + i * 400));   // warm the cache, one at a time
   }
   function mood(name, o = {}) {                         // 'main' | 'comic' | 'options' | 'cheats'

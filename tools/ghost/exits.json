@@ -384,7 +384,7 @@
   ]
  },
  "part1_level3b": {
-  "why": "The map ends on ::rails::train::end_trigger, a DYNAMIC OBJECT armed by the train FSM (do_enablecollisions(true) @25649012; the camera7 block @25543652 starts its move animation). Its DO_CharacterCollides table (@24214363) holds three strings: two do_enablecollisions(false) (@24214524, @24214656) and maxpayne_gamemode->gm_init(part1_level4) @24214718; the second is another handler, not part of the same line list. The player fires it by jumping from the roof edge onto the following train (walkthroughs, out/bec/s1104/S_result.md); standing still it never fires, on native either (Q_result.md). ::rails::old kills the player on collision @24212125, so the tp ::rails::w3 is the protection. The jump is real play (WORKLIST #7), so the route injects that DO's own two lines verbatim, 30 s after jump_trigger (cutscene ~6 s + the armed train pass ~25 s): the level's own exit actions at the moment the level would run them, not a skip of its content. 7 native jump tries (out/q3b/chela_t1..t7) did not land the collision.",
+  "why": "Camera7 starts the train FSM @25544107, which arms the train collision @25649012. The collision normally follows a jump onto the moving train. The route waits for the scene and train pass, then sends the collision handler's own two actions @24214656 and @24214718. The 1800 ticks alone take 30 seconds, so this batch needs more than the default mailbox timeout.",
   "steps": [
    {
     "t": "::rails::jump_trigger.TRIGGER",
@@ -394,6 +394,7 @@
   ],
   "exit": [],
   "next": "part1_level4",
+  "sendMs": 90000,
   "send": [
    "player->c_teleport(::rails::w_max);",
    "@w:1800",
@@ -597,11 +598,14 @@
    },
    {
     "name": "La fábrica de carne",
-    "t": "::outside1::meat_place1_mobsters_trigger.TRIGGER",
+    "send": [
+     "::outside1::meat_place1_mobsters_trigger.DO->do_enablecollisions(false);",
+     "::meat_place1::script->fsm_Send(chase_max);"
+    ],
     "kill": [
      "::meat_place1"
     ],
-    "why": "rea/map/inject_part23.tsv:11: the chase comes from ::outside1::meat_place1_mobsters_trigger @29095628 -> @29095931; ::meat_place1::switch @29029728 only plays subway_tunnel_switch @29029743",
+    "why": "1_Part2_Level1.ldb @29095628: the DO collision handler disables its collision @29095856 and starts chase_max @29095931",
     "tp": "::outside1::w3"
    },
    {
@@ -755,8 +759,15 @@
    {
     "name": "El almacén",
     "tp": "::storage::w1",
-    "t": "::storage::combat_start_trigger.TRIGGER",
-    "why": "the fight is ::storage::combat_script @23267184, started by ::storage::combat_start_trigger @23267977: it kills ::storage::e1/e2 itself (@23267508/@23267541) and wakes ::A1::e1 @23267360, so a kill on ::storage is one the player never performs; ::storage::dialog_trigger @23269424 only plays P2L3a_Max_02"
+    "send": [
+     "::storage::combat_start_trigger.DO->do_enablecollisions(false);",
+     "::sewer1::script->fsm_Send(start);",
+     "::R1::fire_dummy1->fsm_Send(stop);",
+     "::storage::rat_controller1->FSM_Send(stop);",
+     "::sewer1::rat_controller2->Fsm_Send(start);",
+     "maxpayne_gamemode->gm_changefog(0x15301a, 15, 50, 0);"
+    ],
+    "why": "1_Part2_Level3.ldb @23268170: replay the storage DO's character collision actions @23268195..@23268427 to start the sewer wave."
    },
    {
     "name": "Las cloacas",
@@ -1326,12 +1337,10 @@
  "part3_level7": {
   "why": "Exit-only route (2026-11-02, scratchpad tools/exitscan.py over the .ldb): the record that sends gm_init(next) and its sender. 'send' lines are copied verbatim from the .ldb (a receiver the level lacks closes the game).",
   "steps": [],
-  "exit": [
-   "::End_Credits::Credits_Start.TRIGGER"
-  ],
+  "exit": [],
   "next": "menu",
   "send": [
-   "::End_Credits::Camera_01.DO->DO_Animate(0);"
+   "::End_Credits::Credits_Start->FSM_Send(start_credits);"
   ],
   "spare": {
    "names": [
@@ -1464,11 +1473,15 @@
    {
     "name": "El final",
     "send": [
+     "!::Outside::horn1::piece1->FSM_Send(break);",
+     "@w:30",
+     "!::Outside::horn2::piece1->FSM_Send(break);",
+     "@w:30",
      "!::Outside::explosion_detector1->FSM_Send(make_breakable);",
      "!::Outside::explosion_detector1->FSM_Send(break);"
     ],
     "control": false,
-    "why": "cable_counter 3 -> all_cables_broken @22877748 -> ::Outside::cam_rotator::e_cam1 @22876563 and ::Outside::cam_dummy::e_cam15 @22878189 -> e_cam15::timer.DO @24608945 -> End_Credits. horn1/horn2::piece1 are make_unbreakable @22876892/@22876948, so their FSM_Send(break) was a dead message and is dropped; the working pair is explosion_detector1 make_breakable then break"
+    "why": "cable_counter needs three cable_broken: horn1::piece1 @22925102, horn2::piece1 @22927354 (breakable once killersuit_counter reaches 4 @22943168) and explosion_detector1 @22911565; the third add sends all_cables_broken @22877748 -> ::Outside::cam_rotator::e_cam1 @22876563 and ::Outside::cam_dummy::e_cam15 @22878189 -> e_cam15::timer.DO @24608945 -> final graphic novel @24611592 and End_Credits (Camera_01 anim 2, 218 s, s_modeswitch(menu) @24014928). With detector1 alone (4dda88b dropped the horn lines as dead messages) counter_timer expires: ::Outside::game_over_cam1 starts @24677278, game_over_cam7 ends in s_loadlastsavedgame @24829685 and the level reloads from the opening autosave (run 2026-12-04T05-52-47: game over at 213 s, reload at 249 s, god mode lost, death 257 s)"
    }
   ],
   "ffEnd": true

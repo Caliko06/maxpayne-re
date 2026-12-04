@@ -1,0 +1,25 @@
+{
+ "functions": 5,
+ "functions_finished": 5,
+ "crashed": {},
+ "cases": {
+  "match": 20
+ },
+ "reference_inexact_funcs": [],
+ "never_compared": {},
+ "never_compared_by_kind": {},
+ "compared_stop_kinds": {
+  "mem": 16,
+  "ret": 4
+ },
+ "functions_compared": 5,
+ "functions_all_match": 5,
+ "all_match_by_seed": {
+  "call": 5
+ },
+ "functions_with_mismatch": 0,
+ "mismatch_funcs": [],
+ "mismatches": [],
+ "known_reference_deviations": {},
+ "gate": "pass"
+}

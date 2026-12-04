@@ -1,15 +1,15 @@
-# HANDOFF maxpayne (2026-11-20, scope: faster downloads, then SEO; main). Replaced at close.
-DONE: phone layout, HUD, light version live (af6b28e, 1f14525); public GitHub copy github.com/Caliko06/maxpayne-re (~/maxpayne-re-public). NOT VERIFIED: real phones.
-DOWNLOADS (40e671a, live 2026-11-20 with OWNER go: assets+page+engine, edge purged; live desktop level playing at ~18 s): 4 helper threads fetch the chosen level's pieces (web/level_hint.tsv) while the
-  engine boots, retries on failed reads; part1_level1 at 80 ms + 50 Mbit: desktop 94 -> 37 s, phone 75 -> 50 s (rea/map/web-devices.md,
-  out/load1120). Only part1_level1 has a hint (tools/level_hint.py makes the others); Safari not measured. Upload = engine + page + level_hint.tsv.
-Open finding: Cloudflare Browser Cache TTL gave max-age=14400 on no-cache page files (docs/hosting.md); zone setting, OWNER's call.
+# HANDOFF maxpayne (2026-12-04, scope: autonomous whole-game sweep + the fixes it forced; main). Replaced at close.
+DONE: tools/sweep.mjs (per level: boot, comic, control, route, game exit, deaths, fps, shots; --launcher --saveload --device --gpu --baseline)
+  and tools/sweep_all.sh (Mini odd levels + Mac Air even levels over ssh id_air, merged out/sweep_all/<stamp>/report.html, rc = FAILs). Air runner: ~/mp/{node,repo,game} on angel1@100.123.252.86; sweep_all.sh rsyncs tools/ web/ before each run.
+  Fixes it found: route receivers that do not exist crashed the game (ExitProcess) in part2_level1, part2_level3, credits (6b14ed0);
+  part1_level3b train exit timeout; part3_level7 needs all 3 cables (6211edd); launcher chapter pick sent gm_init into the live backdrop
+  and the batch was cancelled -> now reloads (ed16097); comic skip on pick at once (1f5d045 + adversary 360a2e7); launcher audio
+  NotSupportedError (3d897ca). ?debug=1 panel (web/debug.js, docs/debug.md).
+CHECKED: sweep_all 20261204-003040 = 25/25 PASS, every exit asked by the game, 0 deaths, p50 59-60.5 (WebGPU, desktop; compare fps only with --jobs 1).
+  Phone profile 24/24 PASS at 30 fps (Air). WebGL2 5/5 PASS (part3_level6 53.5 fps p50). Launcher + F5 save, reload, load: PASS part1_level2.
+UPLOADED 2026-12-04 15:07 UTC (OWNER go "Dale"): page + engine (RN_BR=11, 14.7 MB br) to maxpayne.cc; checks: 3 headers, wasm br, Range 206,
+  headless part1_level2 from the domain (out/public_20261204). Safari 5186: level in 15 s, 60 fps at 2560x1440, audio mixed (out/safari_20261204). NOT VERIFIED: real phones, sound by ear, Safari on iPhone, a full Safari playthrough.
 DROPPED by the OWNER. Nobody builds, polishes or reopens these without the OWNER's go; every worker brief carries this block.
-- Launcher 3D scene and generated art: removed in d9dd67b (2026-11-10). Logo in art2/private stays.
-- #7-#10, #12-#14 ghost and RE fidelity: parked 2026-11-05. Coverage and naming passes: 2026-11-02. Claude subagents as slice leaders (2026-11-09; cdx and bec lead). Free FOV slider (look_move.md:50).
-- Phone HUD as loose discs on an arc (ee94c32, b2f0c5d): OWNER 2026-11-20, too spread out, not a current game.
-VERSION FIX (8432e06, live): returning browsers mixed an old maxpayne.js with the new wasm ('import function a:I must be callable');
-  the page now asks for both with ?v=<wasm hash> (tools/build_public.py). A browser holding the old index.html heals within 4 h.
-OWNER open: takedown address; his phone test of the light version; go for the downloads upload.
-Next block (OWNER 2026-11-20): SEO like RE-NFSU (8b41246, 7d7ba10, 4cc2ce0, 26ccabc, 90fd853): search base, player guides, devlog with
-  real code and REA output, GitHub SEO; EN + ES; a "How it's made" section inside the launcher with gallery and code.
+- Launcher 3D scene and generated art (d9dd67b). #7-#10, #12-#14 ghost and RE fidelity (2026-11-05). Coverage and naming passes. Free FOV slider.
+- Phone HUD as loose discs on an arc (OWNER 2026-11-20).
+Next: a patch the OWNER names after playing maxpayne.cc (browsers may hold the old page up to 4 h: Browser Cache TTL).

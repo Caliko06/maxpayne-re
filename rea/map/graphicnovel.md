@@ -35,6 +35,14 @@ Names are mine. Input DIKs: 01 Esc, 39 Space, 3b F1. Do not confuse: the "mode" 
   Esc (DIK 01) or F1 (DIK 3b) = Stop when playing, Exit to game when stopped; PAUSE action (P / Pause, 0x4cc930, edge) toggles pause
   (vtable +0x5c / +0x64; while paused the page time does not run; text GNID_PAUSE appears after a delay). Keys act on RELEASE like the mouse.
   Binding is through the action table (rea/map/input.md), so user rebinding changes them.
+- Chapter picks explicitly queue `@skipcomic` in `host/jump.c`. In steady comic mode, the host waits for both F1 and Esc to be armed
+  (bytes +0x114/+0x115, writes at 0x49ba2d/0x49ba58). It presses Esc with the keyboard latch (+0x9b) clear (8), releases when the
+  game latches Stop (5) or Exit (6), and leaves each release to clear the latch (0x49be8e, 0x49c0bf). The game handles both actions.
+  Native `part1_level2`, one run per build: first Esc 241 → 0 frames after steady comic mode, and `gm_init` to stable player
+  input (the game-mode control bit) 1,059 → 792 frames. The baseline used the same pending lines to exercise its timed skip.
+  Pages queue `!@skipcomic`: the level is never steady (mode 3, fade done) before its comic (native part1_level1/2: comic at fade 2),
+  so the forced line still skips it and ends at the first steady frame; the '!' lines after it (GOD, x4 speed) then run under the opening
+  camera (part1_level2 speed line frame 1940 -> 617; part1_level1 opening camera = 2,720 frames to control, mostly not sped up by x4).
 - Auto advance (PLAY on): each frame 0x4a8b50(dt) adds dt to page time +0x6f. 0x4a8f60 = "page still running" = time < animation length
   (vtbl +0x78 of the page scene +0x2b) + PageFadeOutTime 0.5 (global 0x8a8078). When it turns false: if a next page exists (0x49c220) then
   0x49c1f0 + 0x4a8f40 (next page, its OnInit voice starts, time = 0); else 0x49c910 = leave the mode.

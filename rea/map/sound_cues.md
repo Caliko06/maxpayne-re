@@ -45,6 +45,51 @@ Web build passed (`build_final.log`, RN_BR=0 RN_JOBS=2). Two headless muted runs
 UNKNOWN: actual three-cue output during browser gameplay, listening quality, Safari, real scale-0.2 frequency output.
 No third game run was attempted. Assets and fixtures remain private, ignored under out/sound_1109/.
 
+## Historical host replay (2026-12-03)
+
+With the mixer already 2048 frames ahead and a newly started voice that has mixed zero frames,
+`f9bad7b` subtracts the entire device lead from that voice's zero cursor. The tick at
+`0x10302e78` then asks `0x1030a140` to refill most of the ring, overwriting the cue onset
+with the file tail and unsigned PCM silence. The existing fix (`ec1a00e`, following `0d3564a`)
+reports zero in that situation and keeps source progress monotonic across frequency changes.
+
+An isolated replay, using the three original PCM files from `x_data.ras`, called the real
+host cursor and mixer and simulated the first refill. The peak covers the first 6144 output
+frames (139 ms), enough to include the 67 ms of silence at the start of `metal_hit_01`.
+
+| Cue | First cursor, historical / current (bytes) | First peak, historical / current |
+|---|---:|---:|
+| default_hit_01 | 20002 / 0 | 0 / 0.773438 |
+| metal_hit_01 | 14513 / 0 | 0 / 1.032401 |
+| shell_ricochet_01 | 20002 / 0 | 0 / 0.242188 |
+
+The replay logs are in `out/sound-cues/probe-{historical,baseline}.log`.
+
+Run the regression against the original 8-bit mono WAVs extracted from `x_data.ras`:
+
+```sh
+clang -O1 -Ihost -Wl,-dead_strip tools/recomp/difftest_dsound.c -o out/difftest-dsound
+out/difftest-dsound /path/to/{default_hit_01,metal_hit_01,shell_ricochet_01}.wav
+```
+
+## Native game sound path (2026-12-03)
+
+Built with `.venv/bin/python tools/recomp/build.py native`. The cold build used `-O0` for
+lifted translation units to meet the test deadline. The native host retained its normal flags.
+A test-only input hook in `out/sound-cues/jump-bench.c` constructed the original 8-bit WAVs
+with `S_Sound::S_Sound` (`0x10308d60`) and called `S_Sound::play` (`0x1030b8d0`) on
+the active menu listener. The original sound-engine tick serviced and ended all three voices.
+
+| Cue | Mixed output frames | Output peak before clipping |
+|---|---:|---:|
+| default_hit_01 | 26192 | 0.773438 |
+| metal_hit_01 | 24625 | 1.032401 |
+| shell_ricochet_01 | 24625 | 0.242188 |
+
+`out/sound-cues/bench2.log` and `bench2.wav` record the same 30-second headless run.
+The WAV has 1,084,978 stereo frames at 44.1 kHz. The level run reached part1_level1 but
+hit its time bound before the scripted shots. Browser gameplay and listening checks remain open.
+
 ## Pitch: no game patch
 
 FACT: S_Sound::setFrequency 0x1030a7c0 stores +0x128, clamps negative values to zero, and sets the dirty byte +0x13d.

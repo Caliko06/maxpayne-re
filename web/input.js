@@ -17,9 +17,21 @@ const DIK = {
   Home: 0xc7, ArrowUp: 0xc8, PageUp: 0xc9, ArrowLeft: 0xcb, ArrowRight: 0xcd, End: 0xcf, ArrowDown: 0xd0,
   PageDown: 0xd1, Insert: 0xd2, Delete: 0xd3, MetaLeft: 0xdb, MetaRight: 0xdc, ContextMenu: 0xdd,
 };
-// God mode on one key without fn: the key left of 1 (º on a Spanish Mac, ` elsewhere; Chrome on Mac ISO reports it as IntlBackslash)
-// sends F3, which host/cheats.c toggles in a running level. The game binds neither key by default.
+// Cheats on one key without fn (a Mac keyboard sends F3/F4/F6 to Mission Control, Spotlight and Focus, never to the page):
+// the key left of 1 (º on a Spanish Mac, ` elsewhere; Chrome on Mac ISO reports it as IntlBackslash) sends F3 = god mode,
+// the key right of 0 (' on Spanish, - on US) sends F4 = all weapons, the next one (¡ / =) sends F6 = noclip; host/cheats.c
+// toggles them in a running level. The game binds none of these keys by default (web/launcher-controls.js seeds 0x4cb0b3..0x4cb2e9).
 DIK.IntlBackslash = DIK.Backquote = DIK.F3;
+DIK.Minus = DIK.F4;
+DIK.Equal = DIK.F6;
+
+// Pointer-lock / Esc FSM states (single writer: setLockState).
+const LOCK_FREE = 0;           // pointer unlocked, no synthetic Esc pending
+const LOCK_ACTIVE = 1;         // canvas holds pointer lock
+const LOCK_DROPPING = 2;       // page initiated exitPointerLock; suppress synthetic Esc
+const LOCK_SYNTH_PENDING = 3;  // browser unlocked while exclusive+focused; waiting to see if real Esc arrives
+const SYNTH_ESC_MS = 60;
+const ESC_DEDUP_MS = 300;
 
 // Ring (u32 words): [0] head (here), [1] tail (game), [2..4] mouse dx, dy, wheel, [5] exclusive mouse (game), [8..8+1024) events:
 // bit 31 = mouse button, bit 9 = auto-repeat of a held key, bit 8 = down, low byte = DIK or button. The game thread reads it at its input calls.
@@ -32,18 +44,57 @@ function startInput(M, canvas, steerLog) {
     h[base + 8 + (head % RING)] = e;
     Atomics.store(h, base, head + 1);
   }
-  const held = new Set();
-  let escAt = -1e9;                                     // last real Esc keydown (the pointerlockchange fallback below checks it)
+  const state = {
+    lock: LOCK_FREE,
+    synthTimer: 0,
+    escAt: -1e9,                 // last real Esc keydown (cancels/dedupes synthetic Esc)
+    pollTimer: 0,
+    held: new Set(),             // DIK codes currently held down
+    buttons: new Set(),          // mouse buttons currently held down
+  };
+  // Single writer for the pointer-lock / Esc FSM. Always clears any pending synthetic Esc timer on transition.
+  function setLockState(next) {
+    const prev = state.lock;
+    if (state.synthTimer) { clearTimeout(state.synthTimer); state.synthTimer = 0; }
+    state.lock = next;
+    switch (next) {
+      case LOCK_FREE:
+        break;
+      case LOCK_ACTIVE:
+        if (prev !== LOCK_ACTIVE) steerLog?.('pointer locked');
+        break;
+      case LOCK_DROPPING:
+        if (document.pointerLockElement === canvas) document.exitPointerLock();
+        else state.lock = LOCK_FREE;
+        break;
+      case LOCK_SYNTH_PENDING: {
+        // Chrome keeps Esc for itself while locked (no keydown); Safari delivers real Esc too (#17).
+        // If a real Esc arrives or lock state changes before the timer fires, setLockState cancels this timer.
+        const t0 = performance.now();
+        state.synthTimer = setTimeout(() => {
+          state.synthTimer = 0;
+          if (state.lock !== LOCK_SYNTH_PENDING) return;
+          setLockState(LOCK_FREE);
+          if (state.escAt < t0 - ESC_DEDUP_MS) { push(0x100 | 0x01); push(0x01); }
+        }, SYNTH_ESC_MS);
+        break;
+      }
+    }
+  }
+  function noteRealEsc() {
+    state.escAt = performance.now();
+    if (state.lock === LOCK_SYNTH_PENDING) setLockState(LOCK_FREE);
+  }
   function key(ev, down) {
     const d = DIK[ev.code];
     if (d === undefined) return;
     ev.preventDefault();
-    if (down === held.has(d)) {                         // auto-repeat: DirectInput reports changes only, but Windows hands a repeated
+    if (down === state.held.has(d)) {                   // auto-repeat: DirectInput reports changes only, but Windows hands a repeated
       if (down) push(0x200 | d);                        // WM_KEYDOWN to the typed-key ring (menus scroll and slide while a key is held)
       return;
     }
-    down ? held.add(d) : held.delete(d);
-    if (d === 1 && down) escAt = performance.now();
+    down ? state.held.add(d) : state.held.delete(d);
+    if (d === 0x01 && down) noteRealEsc();
     steerLog?.(`page key ${d.toString(16)} ${down ? 'down' : 'up'} t ${ev.timeStamp.toFixed(1)}`);
     push((down ? 0x100 : 0) | d);
   }
@@ -53,16 +104,16 @@ function startInput(M, canvas, steerLog) {
   canvas.addEventListener('keyup', e => key(e, false));
   // Buttons the game sees down. A blur releases them like the keys (the mouseup goes to another window); the late mouseup
   // or gamepad release then finds nothing to release.
-  const buttons = new Set();
   function button(b, down) {
-    if (down) buttons.add(b);
-    else if (!buttons.delete(b)) return;
+    if (down) state.buttons.add(b);
+    else if (!state.buttons.delete(b)) return;
     push(down ? 0x80000100 | b : 0x80000000 | b);
   }
   canvas.addEventListener('blur', () => {
-    for (const d of held) push(d);
-    held.clear();
-    for (const b of [...buttons]) { button(b, false); steerLog?.(`page button ${b} up at blur`); }
+    for (const d of state.held) push(d);
+    state.held.clear();
+    for (const b of [...state.buttons]) { button(b, false); steerLog?.(`page button ${b} up at blur`); }
+    if (state.lock === LOCK_SYNTH_PENDING) setLockState(LOCK_FREE);
   });
   // Mouse: relative motion while the pointer is over the canvas; buttons 0 left, 1 right, 2 middle.
   const btn = [0, 2, 1, 3, 4];
@@ -78,36 +129,49 @@ function startInput(M, canvas, steerLog) {
   // While the game holds an exclusive mouse (host/dinput8.c), Windows shows no cursor of its own and keeps the
   // mouse in the window: hide ours and lock it at the first click, so the game's cursor is the only one.
   const exclusive = () => Atomics.load(H(), base + 5) !== 0;
-  function lockPointer() {
-    if (!exclusive() || document.pointerLockElement === canvas) return;
+  // Menus (host/gamestate.c word 3 = 1) are played with a free pointer: the page writes where it is (ring [6], [7]) and the
+  // host sets the game's arrow there (host/gamestate.c, 0x6313e0), so the game's cursor is exactly under the mouse. Play locks.
+  const gameMode = () => { const g = M._rn_gamestate_addr ? M._rn_gamestate_addr() >>> 2 : 0; return g ? M.HEAPU32[g + 3] : 0; };
+  const inMenu = () => gameMode() === 1;
+  function lockPointer(quiet) {
+    if (!exclusive() || inMenu() || document.pointerLockElement === canvas) return;
     Promise.resolve(canvas.requestPointerLock({ unadjustedMovement: true }))
-      .catch(() => { console.warn('pointer lock: no unadjustedMovement, macOS acceleration applies'); return canvas.requestPointerLock()?.catch?.(() => {}); });
+      .catch(() => { if (quiet) return; console.warn('pointer lock: no unadjustedMovement, macOS acceleration applies'); return canvas.requestPointerLock()?.catch?.(() => {}); });
   }
-  function mouseMode() {
-    const ex = exclusive();
+  let lastClick = -1e9;
+  function syncMouseMode() {
+    const ex = exclusive(), menu = inMenu();
     canvas.style.cursor = ex ? 'none' : '';
-    if (!ex && document.pointerLockElement === canvas) { lockDropped = true; document.exitPointerLock(); }
+    if ((!ex || menu) && document.pointerLockElement === canvas) setLockState(LOCK_DROPPING);
+    else if ((!ex || menu) && state.lock === LOCK_SYNTH_PENDING) setLockState(LOCK_FREE);
+    // Resume from the menu: the click that left it still counts as a gesture for a few seconds, so play locks again on its own.
+    else if (ex && !menu && document.pointerLockElement !== canvas && state.lock === LOCK_FREE && performance.now() - lastClick < 4000) lockPointer(true);
   }
-  setInterval(mouseMode, 250);
-  // Chrome keeps Esc for itself while the pointer is locked: it unlocks and the page gets no keydown. The game's Esc (menu,
-  // pause) is the same press, so an unlock while the page has focus is sent to the game as Esc down + up.
+  state.pollTimer = setInterval(syncMouseMode, 100);
   document.addEventListener('pointerlockchange', () => {
-    const dropped = lockDropped;
-    lockDropped = false;
-    if (document.pointerLockElement === canvas) { steerLog?.('pointer locked'); return; }
+    if (document.pointerLockElement === canvas) { setLockState(LOCK_ACTIVE); return; }
+    const prev = state.lock;
     steerLog?.('pointer unlocked');
-    // Safari delivers the Esc keydown too (Chrome does not): send the synthetic press only if no real one came within 300 ms.
-    const t0 = performance.now();
-    if (exclusive() && document.hasFocus() && !dropped)
-      setTimeout(() => { if (escAt < t0 - 300) { push(0x100 | 0x01); push(0x01); } }, 60);
+    if (prev === LOCK_DROPPING) { setLockState(LOCK_FREE); return; }
+    if (exclusive() && document.hasFocus() && performance.now() - state.escAt >= ESC_DEDUP_MS)
+      setLockState(LOCK_SYNTH_PENDING);
+    else
+      setLockState(LOCK_FREE);
   });
-  let lockDropped = false;                          // set when the page itself drops the lock (mouseMode)
   canvas.addEventListener('mousemove', e => {
     const r = canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
     const locked = document.pointerLockElement === canvas;
     // The 640x480 menus stay centered 4:3 inside the fitted buffer of any shape.
     const fit = Math.min(r.width / canvas.width, r.height / canvas.height), sh = canvas.height * fit, sw = Math.min(canvas.width * fit, sh * 4 / 3);
+    if (!locked && inMenu()) {                          // absolute: the pointer's place in the centered 4:3 box, 640x480 units
+      const x = (e.clientX - r.left - (r.width - sw) / 2) / sw * 640, y = (e.clientY - r.top - (r.height - sh) / 2) / sh * 480;
+      if (!(sw > 0 && sh > 0)) return;
+      Atomics.store(H(), base + 7, Math.round(Math.min(480, Math.max(0, y)) * 16));
+      Atomics.store(H(), base + 6, 1 + Math.round(Math.min(640, Math.max(0, x)) * 16));
+      remX = remY = 0;
+      return;
+    }
     const mx = Number.isFinite(e.movementX) ? e.movementX : 0, my = Number.isFinite(e.movementY) ? e.movementY : 0;
     const sx = locked ? MOUSE : (sw > 0 ? 512 / sw : 0), sy = locked ? MOUSE : (sh > 0 ? 384 / sh : 0);
     remX += mx * sx;
@@ -119,6 +183,7 @@ function startInput(M, canvas, steerLog) {
   });
   canvas.addEventListener('mousedown', e => {
     canvas.focus();
+    lastClick = performance.now();
     // The game counts raw device motion (DirectInput, no OS acceleration): ask for unadjusted movement, which Chrome
     // gives in device units, not CSS pixels scaled by devicePixelRatio; the plain lock is the fallback (accelerated, CSS px).
     lockPointer();
@@ -132,8 +197,14 @@ function startInput(M, canvas, steerLog) {
   // web/touch.js and web/gamepad.js press the same keys and move the same mouse as a keyboard player.
   return {
     lock() { lockPointer(); },
-    dropLock() { if (document.pointerLockElement === canvas) { lockDropped = true; document.exitPointerLock(); return true; } return false; },   // web/ffwd.js: a cursor without the Esc
-    key(d, down) { if (down !== held.has(d)) { down ? held.add(d) : held.delete(d); push((down ? 0x100 : 0) | d); } },
+    dropLock() { if (document.pointerLockElement === canvas) { setLockState(LOCK_DROPPING); return true; } return false; },   // web/ffwd.js: a cursor without the Esc
+    key(d, down) {
+      if (down !== state.held.has(d)) {
+        down ? state.held.add(d) : state.held.delete(d);
+        if (d === 0x01 && down) noteRealEsc();
+        push((down ? 0x100 : 0) | d);
+      }
+    },
     button,
     move(dx, dy) {
       if (Number.isFinite(dx)) remX += dx;

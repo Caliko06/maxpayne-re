@@ -10,12 +10,16 @@ and cheats in the game's own menu. Game data hosted by us, same shape as nfsu.cc
 :5181 are the bench and the oracle; the public address is the product. Spanish last, only if the OWNER provides the files.
 The page detects the device: on a phone the launcher and the game are a mobile game's layout (landscape, fullscreen,
 big touch controls), and every UI change is made for both (OWNER 2026-11-19, default principle). A phone always plays the
-light version: the original 2001 textures (no HD pack), low memory, 30 fps (OWNER 2026-11-20, default principle).
+light version: the original 2001 textures (no HD pack), low memory, 30 fps (OWNER 2026-11-20, default principle). Never
+bias work to a single exe or version: complement PC v1.05 with other official Max Payne releases and platforms (Max Payne
+Mobile iOS/Android, Xbox, PS2, Mac OS X, PC v1.00/Mod Tools, localized builds) for RE/symbols, mobile UX/controls/auto-aim,
+light-version budgets/assets, and engine cross-checks (OWNER 2026-11-21, default principle).
 Out: Firefox, LAN play, installer, mods. Nothing is uploaded or published without the OWNER's explicit go for that
 upload (direction reopened 2026-11-19).
 MaxPayne.exe and its DLLs are statically recompiled x86 -> C (tools/recomp) -> WebAssembly; host/ and web/ stand in for
 Windows/D3D8/DInput/DSound.
-Truth = the original binaries and the OWNER's game data. Unicorn, djpeg, gdb are oracles; they never ship.
+Truth = the original binaries (PC v1.05 base, complemented by other official releases/platforms) and the OWNER's game data.
+Unicorn, djpeg, gdb are oracles; they never ship.
 Current state, dropped directions and the next patch: HANDOFF.md. The OWNER's open items: WORKLIST.md.
 
 ## How we work
@@ -23,7 +27,7 @@ Current state, dropped directions and the next patch: HANDOFF.md. The OWNER's op
   judges by playing; a run driven by teleports, god mode or `send` lines shows that a map loads, not that it can be played.
 - RE serves the fix in hand and lands with it in rea/map/<subsystem>.md (addresses + decisions). No coverage or naming passes.
 - A change to game code or data is one entry in tools/recomp/patches.py with its why, backed by two independent sources
-  (Ghidra + capstone/difftrace, or REA + a runtime oracle). Host and web code need one. Delete the path a new one replaces.
+  (Ghidra + capstone/difftrace, REA + a runtime oracle, or cross-check against another official release/platform). Host and web code need one. Delete the path a new one replaces.
 - Workers are Codex (`cdx`) and Becarios (`bec`), each in ~/maxpayne-re-wt/<slice> (branch mp-<slice>); the orchestrator
   decides what to delegate, merges to main, and reads the cited line before accepting a finding. Briefs carry HANDOFF's DROPPED block.
 - HANDOFF.md stays <=15 lines and is replaced when a window closes; "Next" names a patch.

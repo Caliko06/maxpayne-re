@@ -9,7 +9,17 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-180.png">
-<title>Max Payne</title>
+<title>Max Payne in Your Browser (Static x86-to-WebAssembly Recompilation) | MaxPayne.cc</title>
+<meta name="description" content="Max Payne (2001 PC) statically recompiled from x86 to WebAssembly by Angel Miranda (Caliko06): 68,234 lifted functions across 10 PE binaries, D3D8 to WebGPU/WebGL 2, AudioWorklet, and Hor+ widescreen in a browser tab.">
+<meta name="author" content="Angel Miranda (Caliko06)">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<link rel="canonical" href="https://maxpayne.cc/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="MaxPayne.cc">
+<meta property="og:url" content="https://maxpayne.cc/">
+<meta property="og:title" content="Max Payne in Your Browser | MaxPayne.cc">
+<meta property="og:description" content="Max Payne (2001 PC) statically recompiled from x86 to WebAssembly by Angel Miranda (Caliko06). No emulator.">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://angelmiranda.dev/#person","name":"Angel Miranda","alternateName":["Caliko06","@Caliko06"],"url":"https://angelmiranda.dev/","sameAs":["https://github.com/Caliko06","https://pequalnp.com/a/Caliko06"]},{"@type":"WebSite","@id":"https://maxpayne.cc/#website","name":"MaxPayne.cc","url":"https://maxpayne.cc/","author":{"@id":"https://angelmiranda.dev/#person"}},{"@type":["VideoGame","WebApplication"],"@id":"https://maxpayne.cc/#game","name":"Max Payne in Your Browser","url":"https://maxpayne.cc/","description":"Static x86-to-WebAssembly recompilation of Max Payne (2001 PC) with Direct3D 8 to WebGPU/WebGL 2, DirectSound to AudioWorklet, and Hor+ widescreen. Fan project.","applicationCategory":"GameApplication","operatingSystem":"Windows, macOS, Linux, Android, iOS","browserRequirements":"Requires WebAssembly, SharedArrayBuffer, and WebGPU or WebGL 2","author":{"@id":"https://angelmiranda.dev/#person"},"publisher":{"@id":"https://angelmiranda.dev/#person"},"isPartOf":{"@id":"https://maxpayne.cc/#website"}}]}</script>
 <script>
 // The device picks the layout (OWNER 2026-11-19, AGENTS.md Goal): a touch screen whose short side is under 600 CSS px is a phone
 // (landscape only, the launcher's phone layout, touch controls), any other touch screen a tablet (touch controls), the rest a
@@ -48,7 +58,7 @@ document.documentElement.dataset.device = MP_DEVICE;
 <b>Turn your phone sideways</b><span>Max Payne plays in landscape</span></div>
 <div id="boot" role="status" aria-live="polite"><img class="bootlogo" src="launcher/art2/private/logo.webp" alt="" onerror="this.parentNode.classList.add('nologo')"><div class="bootword">Max Payne</div>
 <span id="bootmsg">loading the engine…</span><div class="bootbar"><i id="bootbar"></i></div>
-<span class="bootnote">when it is ready, click the picture to start; F2 opens the log</span>
+<span class="bootnote">the game opens in its own menu; F2 opens the log</span>
 <a class="bootnotice" href="/notice.html" target="_blank" rel="noopener">Fan project. Not affiliated with the rights holders.</a></div>
 <div id="panel">
 <header><b>Max Payne</b><span class="dim">MaxPayne.exe and its DLLs in WebAssembly; F2 closes the log</span><span id="status">loading…</span></header>
@@ -72,28 +82,59 @@ document.documentElement.dataset.device = MP_DEVICE;
 const log = document.getElementById('log'), status = document.getElementById('status');
 const t0 = performance.now(), secs = () => ((performance.now() - t0) / 1000).toFixed(2);
 let pending = [], allLog = [];       // allLog: the whole session, for the F10 download (telemetry.js)
-const flush = () => { if (!pending.length) return; const body = pending.join('\n') + '\n'; pending = []; fetch('/log', { method: 'POST', body, keepalive: true }).catch(() => {}); };
-fetch('/log?new', { method: 'POST', body: `page ${location.href} ${new Date().toISOString()}\n` }).catch(() => {});
-setInterval(flush, 1000);
-addEventListener('pagehide', flush);
+const isLoopback = location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.hostname === '[::1]';
+const flush = () => { if (!isLoopback || !pending.length) { pending = []; return; } const body = pending.join('\n') + '\n'; pending = []; fetch('/log', { method: 'POST', body, keepalive: true }).catch(() => {}); };
+if (isLoopback) {
+  fetch('/log?new', { method: 'POST', body: `page ${location.href} ${new Date().toISOString()}\n` }).catch(() => {});
+  setInterval(flush, 1000);
+  addEventListener('pagehide', flush);
+}
 addEventListener('keydown', e => { if (e.code === 'F2') { document.body.classList.toggle('dbg'); e.preventDefault(); e.stopPropagation(); } }, true);
 addEventListener('error', e => line('JS error: ' + e.message + ' at ' + e.filename + ':' + e.lineno, 'stop'));
 addEventListener('unhandledrejection', e => line('JS rejection: ' + (e.reason && e.reason.stack || e.reason), 'stop'));
 
-let appPhase = 'boot';               // 'boot' | 'backdrop_loading' | 'backdrop_paused' | 'handing_off' | 'playing' | 'reloading' | 'failed'
-const setPhase = p => { appPhase = p; };
+const PHASE = Object.freeze({
+  BOOT: 'boot',
+  BACKDROP_LOADING: 'backdrop_loading',
+  BACKDROP_PAUSED: 'backdrop_paused',
+  HANDING_OFF: 'handing_off',
+  PLAYING: 'playing',
+  RELOADING: 'reloading',
+  FAILED: 'failed',
+});
+const appFsm = {
+  phase: PHASE.BOOT,
+  handed: (() => { try { const v = sessionStorage.getItem('mp.pick'); sessionStorage.removeItem('mp.pick'); return v ? JSON.parse(v) : null; } catch { return null; } })(),
+  pollTimer: 0,
+  liveTimer: 0,
+  steadySince: 0,
+  pauseDone: null,
+  wasPaused: false,
+};
+function cancelPhaseTimers() {
+  if (appFsm.pollTimer) { clearInterval(appFsm.pollTimer); appFsm.pollTimer = 0; }
+  if (appFsm.liveTimer) { clearTimeout(appFsm.liveTimer); appFsm.liveTimer = 0; }
+}
+function setPhase(next) {
+  if (appFsm.phase === next) return;
+  cancelPhaseTimers();
+  if (next === PHASE.HANDING_OFF) appFsm.wasPaused = appFsm.phase === PHASE.BACKDROP_PAUSED;
+  if (next !== PHASE.BACKDROP_LOADING) appFsm.steadySince = 0;
+  appFsm.phase = next;
+}
 
 function line(s, cls) {
-  pending.push(`${secs()} ${s}`); allLog.push(`${secs()} ${s}`);
+  if (isLoopback) pending.push(`${secs()} ${s}`);
+  allLog.push(`${secs()} ${s}`);
   console.log(s);
   const d = document.createElement('div');
   d.className = cls || (/^STOP/.test(s) ? 'stop' : '');
   d.textContent = s;
   log.appendChild(d);
   if (/^STOP|abort|RuntimeError/.test(s)) {
-    setPhase('failed');
+    setPhase(PHASE.FAILED);
     status.textContent = 'stopped at ' + secs() + ' s'; status.className = 'stop';
-    document.body.classList.add('dbg'); setTimeout(flush, 0);
+    document.body.classList.add('dbg'); if (isLoopback) setTimeout(flush, 0);
   }
 }
 
@@ -107,8 +148,10 @@ function playSize(pick) {
   const aspect = short ? long / short : 16 / 9;
   let w, h;
   if (coarse) {
-    // Preserve the phone's true landscape aspect ratio, capped at 540p for light-version memory/GPU budget.
-    h = Math.max(480, Math.min(540, Math.round(short * 0.75))) & ~1;
+    // Preserve the phone's true landscape aspect ratio within the light-version memory/GPU budget (<=640p on HiDPI, <=540p otherwise);
+    // gpu.js upscales cleanly to native DPR with RCAS.
+    const capH = dpr >= 2 ? 640 : 540;
+    h = Math.max(480, Math.min(capH, Math.round(short * 0.75))) & ~1;
     w = Math.max(640, Math.round(h * aspect / 2) * 2);
   } else {
     const k = Math.min(1, 2560 / long);
@@ -116,7 +159,7 @@ function playSize(pick) {
     w = Math.max(640, even(long)); h = even(short);
   }
   if (pick?.video) {
-    const scale = pick.scale;
+    const scale = Number.isFinite(pick.scale) ? pick.scale : 1;
     h = Math.max(480, Math.round(h * scale / 2) * 2);
     w = Math.max(640, Math.round((pick.aspect === '4:3' ? h * 4 / 3 : coarse ? h * aspect : w * scale) / 2) * 2);
   }
@@ -141,17 +184,53 @@ function makeMemory(name) {
   catch (e) { if (name !== 'full') throw e; return makeMemory('low'); }   // full refused: same game, smaller
 }
 
-function dropBoot() { const b = document.getElementById('boot'); if (b) b.remove(); }
+// The curtain (prior art RE-NFSU web/boot.js:80-88, 278: no menu is ever seen moving by itself): from a chapter pick until that chapter is on
+// screen #boot stays up, so the game's front-end menu, the backdrop level, the other levels loaded on the way and the autopilot's fast-forward
+// (web/ffwd.js run) are never seen. It lifts at the chosen level's first steady frame after its comic (skipped: '!@skipcomic'), so its opening
+// camera is seen (part1_level1: 2,720 frames before control), or when the milestone autopilot ends.
+// `curtain.level` is the one state: '' = no curtain. 180 s (milestone: 600 s) and it lifts anyway.
+const curtain = { level: '', timer: 0 };
+function dropBoot() { if (curtain.level) return; const b = document.getElementById('boot'); if (b) b.style.display = 'none'; }
+function curtainUp(level, msg) {
+  curtain.level = level;
+  const b = document.getElementById('boot'); if (!b) return;
+  b.style.display = ''; b.querySelector('.bootnote')?.remove();
+  if (msg) document.getElementById('bootmsg').textContent = msg;
+}
+function curtainDown() { curtain.level = ''; clearInterval(curtain.timer); curtain.timer = 0; dropBoot(); }
+function curtainWatch(M, ff) {
+  if (!curtain.level || curtain.timer) return;
+  const level = curtain.level, t0 = performance.now(), msg = document.getElementById('bootmsg');
+  const str = at => { let s = ''; for (let k = 0; k < 32 && M.HEAPU8[at + k]; k++) s += String.fromCharCode(M.HEAPU8[at + k]); return s; };
+  let sawLoad = false;
+  curtain.timer = setInterval(() => {
+    if (performance.now() - t0 > (ff ? 600000 : 180000)) return curtainDown();
+    if (ff) {                                            // the autopilot's own step (web/ffwd.js runLevel), lifted by run()'s end below
+      const st = MPFF.state, ms = MPFF.milestones(level), en = MPLaunch.MILE_EN || {}, name = n => en[n] || n || '';
+      const goal = ms.find(m => m.i === ff.step)?.name, now = st.level === level && st.step >= 0 ? ms.find(m => m.i === st.step)?.name : '';
+      msg.textContent = `skipping ahead to ${name(goal) || 'the milestone'}…${now && now !== goal ? ' (' + name(now) + ')' : ''}`;
+      return;
+    }
+    const b = M._rn_gamestate_addr() >>> 2; if (!b) return;
+    // host/gamestate.c:97: word 3 mode (1 menu, 2 comic, 3 game), word 4 bit 0 level up, bit 1 player, bits 8-11 = 1 fade done, word 351 bit 0 control;
+    // level and next level names at words 32 and 40 (web/ffwd.js read()).
+    const u = M.HEAPU32, mode = u[b + 3], f = u[b + 4], lv = str((b + 32) * 4), nx = str((b + 40) * 4);
+    const steady = mode === 3 && (f & 3) === 3 && ((f >> 8) & 15) === 1;
+    if (mode === 1 || !(f & 1)) sawLoad = true;          // the menu or a level down (a load) after the pick: what shows next is the chosen level
+    if (sawLoad && steady && lv === level && (!nx || nx === level)) curtainDown();
+  }, 200);
+}
+const levelOf = p => /gm_init\((\w+)\)/.exec(p?.env?.RN_JUMP || '')?.[1] || p?.ff?.level || '';
+const levelTitle = id => (window.MPLaunch?.LEVELS || []).find(l => l.id === id)?.label || id;
 
 // The launcher (web/launcher.js) is on screen from here; null under automation or ?env=/?go/?nolauncher (boot as before).
 // A pick handed over a reload (a boot-time option changed while the level ran behind the launcher, below) boots straight away.
-const handed = (() => { try { const v = sessionStorage.getItem('mp.pick'); sessionStorage.removeItem('mp.pick'); return v ? JSON.parse(v) : null; } catch { return null; } })();
-const launcher = handed ? null : window.MPLauncher?.open() || null;
+const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
 (async () => {
-  const refuse = (html, why) => { setPhase('failed'); launcher?.fail(html); document.getElementById('bootmsg').innerHTML = html; document.getElementById('bootmsg').className = 'stop'; line(why + ' in ' + navigator.userAgent, 'stop'); };
+  const refuse = (html, why) => { setPhase(PHASE.FAILED); launcher?.fail(html); document.getElementById('bootmsg').innerHTML = html; document.getElementById('bootmsg').className = 'stop'; line(why + ' in ' + navigator.userAgent, 'stop'); };
   // Threads and WebGPU exist only on https:// or localhost: a phone on http://192.168... gets neither.
   if (!isSecureContext) return refuse('This address is not secure.<br>Open the game over https:// (tailscale serve) or from localhost.', 'not a secure context');
-  if (!crossOriginIsolated) { setPhase('failed'); launcher?.fail('COOP/COEP missing: open the page from tools/serve.py'); line('COOP/COEP missing: open the page from tools/serve.py', 'stop'); return; }
+  if (!crossOriginIsolated) { setPhase(PHASE.FAILED); launcher?.fail('COOP/COEP missing: open the page from tools/serve.py'); line('COOP/COEP missing: open the page from tools/serve.py', 'stop'); return; }
   const adapter = await gpuAdapter(document.getElementById('screen')).catch(() => null);
   if (!adapter) return refuse('This browser needs WebGPU or WebGL 2 with hardware acceleration enabled.',
       'no graphics adapter');
@@ -175,7 +254,7 @@ const launcher = handed ? null : window.MPLauncher?.open() || null;
   // ?level=<id>&step=<n> enters a chapter or milestone with no menu: the same choice as the launcher's strip, for tests too.
   // &video=rendimiento|equilibrado|calidad applies that launcher preset (web/launcher-options.js PRESETS).
   const direct = new URLSearchParams(location.search), wantLevel = direct.get('level');
-  const directPick = wantLevel ? MPLaunch.apply({ mode: 'chapter', level: wantLevel, step: +(direct.get('step') ?? -1), opts: MPLaunch.PRESETS[direct.get('video')] }) : handed;
+  const directPick = wantLevel ? MPLaunch.apply({ mode: 'chapter', level: wantLevel, step: +(direct.get('step') ?? -1), opts: MPLaunch.PRESETS[direct.get('video')] }) : appFsm.handed;
   // Game files: the copy in OPFS (web/opfs.js) when there is one, else tools/serve.py's game folder, else the folder picker.
   // ?files=opfs asks for the picker even with serve.py; ?files=server skips OPFS.
   const want = direct.get('files') || directPick?.files || null;
@@ -186,11 +265,10 @@ const launcher = handed ? null : window.MPLauncher?.open() || null;
     needPicker = !filesUrl && (want === 'opfs' || !(await fetch('/game-files.json').catch(() => null))?.ok);
   }
   // Backdrop (OWNER 2026-11-09): with the files at hand the engine starts under the launcher, enters a real level and pauses there:
-  // the game's own pause camera (data/globalconfig.txt PauseCameraPathName "pause") shows Max live, no HUD, like Source's background
-  // maps and Max Payne 3's menu. The speed line is a no-op that waits for the level ('!': also under its intro camera, which never hands
-  // over control unattended), so host/jump.c skips the level's comic for it.
-  const BACKDROP = ['maxpayne_gamemode->gm_init(part1_level1);', 'x_modeswitch->s_modeswitch(game);', '!maxpayne_gamemode->gm_changeglobalgamespeed(1, 0);'];
-  const live = !directPick && launcher && !needPicker;
+  // the game's own pause camera (data/globalconfig.txt PauseCameraPathName "pause") shows Max live, no HUD.
+  // '!' lets the comic-skip request finish under the intro camera. Desktop only: phones stay idle until Play.
+  const BACKDROP = ['maxpayne_gamemode->gm_init(part1_level1);', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'];
+  const live = !directPick && launcher && !needPicker && MP_DEVICE === 'desktop';
   let pick, ctl0 = null;
   if (live) {
     let saved = {}; try { saved = JSON.parse(localStorage.getItem('mp.launcher.v2'))?.opts || {}; } catch { /* defaults */ }
@@ -198,6 +276,7 @@ const launcher = handed ? null : window.MPLauncher?.open() || null;
     pick.env.RN_JUMP = BACKDROP.join('|');
     ctl0 = await MPControls.load().catch(e => { console.warn('MPControls.load:', e); line('controls: ' + (e?.message || e), 'dim'); return null; });
   } else pick = directPick || (launcher ? await launcher.chosen : null);      // the Play click; the downloads above keep running meanwhile
+  if (!live && levelOf(pick)) curtainUp(levelOf(pick));        // the boot page stays up through the menu and the load (curtain above)
   if (needPicker) { await MPFiles.pick(document.getElementById('bootmsg')); filesUrl = await MPFiles.files(); }
   if (filesUrl) line('[boot] game files from OPFS', 'dim');
   // The original reads its MFC input profile during startup (0x4cb3d0), before any game menu.
@@ -231,7 +310,7 @@ const launcher = handed ? null : window.MPLauncher?.open() || null;
     rnSave: filesUrl ? MPFiles.save : undefined,          // host/files.c save_send: saves to OPFS instead of serve.py
     // Every failed write of a save, either path: a save the player believes is written and is not costs the game's progress.
     rnSaveFailed: what => { line('save ' + what, 'stop'); pageNote('Could not save', 8000); telem?.event('savefail', { what }); },
-    print: s => line(s), printErr: s => line(s, 'dim'),
+    print: s => { line(s); const c = /^cheats: (god on|god off|all weapons|noclip on|noclip off)/.exec(s); if (c) pageNote({ 'god on': 'God mode on', 'god off': 'God mode off', 'all weapons': 'All weapons', 'noclip on': 'Noclip on', 'noclip off': 'Noclip off' }[c[1]], 2000); }, printErr: s => line(s, 'dim'),
     onAbort: what => line('STOP wasm abort: ' + what),
     preRun: [m => {
       if (filesUrl) m.ENV.RN_FILES = filesUrl;
@@ -256,50 +335,61 @@ const launcher = handed ? null : window.MPLauncher?.open() || null;
   const PAUSE = 0xc5;                                  // DIK_PAUSE (web/input.js)
   const tap = async d => { input.key(d, true); await new Promise(r => setTimeout(r, 120)); input.key(d, false); };
   if (live) {
-    setPhase('backdrop_loading');
+    setPhase(PHASE.BACKDROP_LOADING);
     // host/gamestate.c:97 (web/ffwd.js steady()): word 3 mode 3 = game, word 4 bit 0 = GSF_LEVEL, bit 1 = GSF_PLAYER, bits 8-11 = 1 fade done. Pause after 2 s of it.
     const g = () => M._rn_gamestate_addr() >>> 2;
-    let pausing = null, upAt = 0;
-    const poll = setInterval(() => {
+    appFsm.pollTimer = setInterval(() => {
       const b = g(), f = b ? M.HEAPU32[b + 4] : 0;
-      if (appPhase !== 'backdrop_loading' || !b || M.HEAPU32[b + 3] !== 3 || (f & 3) !== 3 || ((f >> 8) & 15) !== 1) { upAt = 0; return; }
-      if (!upAt) upAt = performance.now();
-      if (performance.now() - upAt < 2000) return;
-      setPhase('backdrop_paused'); clearInterval(poll);
-      pausing = tap(PAUSE);
-      pausing.then(() => { if (appPhase === 'backdrop_paused') setTimeout(() => { if (appPhase === 'backdrop_paused') launcher.live(canvas); }, 300); });   // the pause camera has cut in: the launcher clears its still
+      if (appFsm.phase !== PHASE.BACKDROP_LOADING || !b || M.HEAPU32[b + 3] !== 3 || (f & 3) !== 3 || ((f >> 8) & 15) !== 1) {
+        appFsm.steadySince = 0;
+        return;
+      }
+      if (!appFsm.steadySince) appFsm.steadySince = performance.now();
+      if (performance.now() - appFsm.steadySince < 2000) return;
+      setPhase(PHASE.BACKDROP_PAUSED);
+      appFsm.pauseDone = tap(PAUSE);
+      appFsm.pauseDone.then(() => {
+        if (appFsm.phase !== PHASE.BACKDROP_PAUSED) return;
+        appFsm.liveTimer = setTimeout(() => {
+          appFsm.liveTimer = 0;
+          if (appFsm.phase === PHASE.BACKDROP_PAUSED) launcher.live(canvas);
+        }, 300);
+      });   // the pause camera has cut in: the launcher clears its still
     }, 200);
     const choice = await launcher.chosen;
-    const wasPaused = appPhase === 'backdrop_paused';
-    setPhase('handing_off');
-    clearInterval(poll);
+    setPhase(PHASE.HANDING_OFF);
     // Boot-time choices (memory profile, screen, texture env, renderer, input registry 0x4cb3d0) need a fresh engine: hand the pick
     // over a reload. Everything else goes to the running engine.
     const bootKey = p => JSON.stringify([wantProfile(p), Object.entries(p.env).filter(([k]) => k !== 'RN_JUMP').sort(), p.video ?? null, p.scale, p.aspect]);
     const ctlChanged = ctl0 && Object.entries(choice.controls || {}).some(([k, v]) => ctl0[k] !== v);
     const lines = (choice.env.RN_JUMP || '').split('|').filter(Boolean);
-    const replaces = /gm_init|S_Load/i.test(lines[0] || '');       // chapter / continue / save: the line itself leaves the backdrop level
-    if (bootKey(choice) !== bootKey(pick) || ctlChanged || (lines.length && !replaces) || choice.note) {
-      setPhase('reloading');
+    const loadsSave = /S_Load/i.test(lines[0] || '');
+    // Boot chapter jumps from the menu: the runtime mailbox cancels the batch on a level change.
+    if (bootKey(choice) !== bootKey(pick) || ctlChanged || (lines.length && !loadsSave) || choice.note) {
+      setPhase(PHASE.RELOADING);
       if (ctlChanged) await MPControls.write(choice.controls);
       try { sessionStorage.setItem('mp.pick', JSON.stringify(choice)); } catch { /* no storage: the launcher shows again */ }
       location.reload(); return;
     }
     pick = choice;
-    if (pausing) await pausing;
-    if (wasPaused) await tap(PAUSE);
+    if (levelOf(pick)) curtainUp(levelOf(pick), 'loading ' + levelTitle(levelOf(pick)) + '…');   // over the backdrop level from here (curtain above)
+    if (appFsm.pauseDone) { await appFsm.pauseDone; appFsm.pauseDone = null; }
+    if (appFsm.wasPaused) await tap(PAUSE);
     await MPFF.start(M, canvas, input);                 // after the launcher: its window capture of F never fires under the menu
-    if (lines.length) await MPFF.send(lines);
-    else await tap(1);                                 // New Game: Esc opens the game's own menu, which asks for the difficulty
+    if (lines.length) {
+      curtainWatch(M, pick.ff);                          // lifts on its own while the batch's cheat lines wait for control
+      await MPFF.send(lines, lines.includes('!@skipcomic') ? 180000 : undefined);   // load + comic + opening camera (part1_level1 ~45 s)
+    } else await tap(1);                                 // New Game: Esc opens the game's own menu, which asks for the difficulty
   }
-  setPhase('playing');
-  (live ? Promise.resolve() : MPFF.start(M, canvas, input)).then(() => { if (pick?.ff) MPFF.run(pick.ff.level, pick.ff.step, true); });   // window capture: F never reaches the game; a milestone picked in the launcher      // (Play was the user gesture: audio below starts running)
+  setPhase(PHASE.PLAYING);
+  curtainWatch(M, pick?.ff);
+  (live ? Promise.resolve() : MPFF.start(M, canvas, input)).then(() => pick?.ff ? MPFF.run(pick.ff.level, pick.ff.step, true) : null).finally(() => { if (pick?.ff) curtainDown(); });   // window capture: F never reaches the game; a milestone picked in the launcher      // (Play was the user gesture: audio below starts running)
   startTouch(input, canvas);
   startGamepad(input);
   if (globalThis.startAudio) startAudio(M, s => line(s, 'dim')).then(a => a?.ctx.resume()).catch(e => line('audio.js: ' + e.message, 'stop'));
   canvas.focus();
 })().catch(e => {
-  setPhase('failed');
+  setPhase(PHASE.FAILED);
   // Most often new WebAssembly.Memory refused the size (32-bit Chrome on a phone under 8 GB, nfsu2-web memory.ts).
   launcher?.fail('The game could not start: ' + String(e.message || e));
   const b = document.getElementById('bootmsg');

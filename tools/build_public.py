@@ -105,11 +105,14 @@ def build(game, dist, cdn=False):
     # The page asks for the glue and the wasm with the same ?v=<hash>: a browser that kept an older maxpayne.js (Cloudflare gave
     # max-age=14400 once) never pairs it with a newer wasm ("import function a:I must be callable", OWNER 2026-11-20).
     v = hashlib.md5(Path(str(wasm) + '.br').read_bytes()).hexdigest()[:10]
+    # Every page script carries its own ?v=<hash> too: input.js and launcher.js cached for 4 h ran against a newer wasm and
+    # page (menu cursor off, 2026-12-04), since Browser Cache TTL overrides no-cache.
     page = index.read_text()
     for ref in ('src="out/maxpayne.js"', "fetch('out/maxpayne.wasm'"):
         assert ref in page, ref
-    index.write_text(page.replace('src="out/maxpayne.js"', f'src="out/maxpayne.js?v={v}"')
-                     .replace("fetch('out/maxpayne.wasm'", f"fetch('out/maxpayne.wasm?v={v}'"))
+    page = page.replace('src="out/maxpayne.js"', f'src="out/maxpayne.js?v={v}"').replace("fetch('out/maxpayne.wasm'", f"fetch('out/maxpayne.wasm?v={v}'")
+    page = re.sub(r'<script src="([\w./-]+\.js)">', lambda m: f'<script src="{m[1]}?v={hashlib.md5((dist / m[1]).read_bytes()).hexdigest()[:10]}">', page)
+    index.write_text(page)
     (dist / 'img').mkdir()
     images = []
     for path in sorted((ROOT / 'build/img').iterdir()):
@@ -123,7 +126,7 @@ def build(game, dist, cdn=False):
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_bytes(ras.cheats_archive(str(game)))
     files = [(p.relative_to(game).as_posix(), p) for p in sorted(game.rglob('*'))
-             if p.is_file() and not p.name.startswith('.')]
+             if p.is_file() and not p.name.startswith('.') and p.relative_to(game).as_posix() != 'a_cheats.ras']
     files.append(('a_cheats.ras', extra))
     files.sort()
     if cdn:

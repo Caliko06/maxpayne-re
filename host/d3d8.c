@@ -621,7 +621,8 @@ void d3d_load_checkpoint(void) {
 #ifdef __EMSCRIPTEN__
     if (!render_thread || !dev.backbuf || !last_present_us) return;
     uint64_t now = now_us();
-    if (now - last_present_us < 100000) return;
+    // A loading checkpoint costs little; a 100 ms cadence itself misses the frame budget.
+    if (now - last_present_us < 16000) return;
     Ctx *c = g_ctx;
     uint32_t ms = ld(c, 0x8a6400, 4);                 /* 0x40b3a2: theApp's mode switch */
     if (ms) {
@@ -643,7 +644,13 @@ void d3d_load_checkpoint(void) {
     gpu_cmd(GPU_PRESENT, 3, w);
     rn_telem.presents++;
     last_present_us = now;
-    hand_off(1);
+    // Do not wait on box.shown here: with gpu_queued()==1 on mobile, blocking on vsync every 16 ms triples load time.
+    // gpu_screen_free() already ensures at most one checkpoint Present is in flight.
+    gpu_submit(1); gil_release();
+    uint64_t t0 = now_us();
+    gpu_wait_slot();
+    gil_acquire();
+    rn_telem.gpu_wait_ms += (double)(now_us() - t0) / 1000;
 #endif
 }
 // Reads a color target or a texture level through the page; everything recorded so far is in it.

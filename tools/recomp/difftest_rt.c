@@ -56,6 +56,7 @@ int rn_ftol(Ctx *c) { (void)c; return 0; }
 int rn_jpeg_idct(Ctx *c) { (void)c; return 0; }
 int rn_jpeg_onepass(Ctx *c) { (void)c; return 0; }
 int rn_jpeg_ycc(Ctx *c) { (void)c; return 0; }
+int rn_jpeg_h2v1(Ctx *c) { (void)c; return 0; }
 int rn_jpeg_row(Ctx *c) { (void)c; return 0; }
 int rn_jpeg_huff(Ctx *c) { (void)c; return 0; }
 int rn_copy_with_scale(Ctx *c) { (void)c; return 0; }

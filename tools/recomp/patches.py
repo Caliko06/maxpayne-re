@@ -54,6 +54,9 @@ HOST_FUNCS = {
     0x1020a080: "rn_jpeg_onepass",
     0x10210920: "rn_jpeg_idct",
     0x1020d570: "rn_jpeg_ycc",
+    # Comic pages are 4:2:2 JPEGs: native triangle-filter chroma expansion, same edge pixels and alternating rounding.
+    # Ghidra jinit_upsampler 0x1020cbc0 selects it; capstone 0x1020d0f0..0x1020d1b3 and Unicorn byte comparison agree.
+    0x1020d0f0: "rn_jpeg_h2v1",
     0x102045e0: "rn_jpeg_row",
     # libjpeg decode_mcu (sequential Huffman, jdhuff) 0x1020b370: the next biggest sampled body of the JPEG phase after the IDCT. The
     # host decodes a whole MCU from bytes already in the source buffer and falls back to the lifted body for restarts, markers,

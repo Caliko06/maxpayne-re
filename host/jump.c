@@ -27,33 +27,34 @@ static uint32_t rd(Ctx *c, uint32_t a) { return ld(c, a, 4); }
 //   @w:<ticks>  wait              @k:<KEY>:<ticks>  press, hold, release      @d:<KEY> @u:<KEY>  key down / up
 //   @f:<shots>:<ticks>  clicks    @b:<0|1>  left button                       @m:<text>  a mark in the log
 //   !<line>  sent or counted under a cutscene too (control off)
+//   @skipcomic  Esc through the opening comic, then wait for the level's control gate; '!@skipcomic' ends at its first steady frame
 //   @aim:<metres above the foe's body point>  keep aiming at the nearest live foe in the room     @aimoff
 int input_script(const char *name, int d);
 int gamestate_aim(float up, int *dx, int *dy);
 #define TICK_US 16667
-static int64_t script_wait;
-static int script_aim, script_shots, script_gap, script_phase;
-static float script_up;
-static char script_key[32];
-static void script_tick(void) {
-    if (script_aim) { int dx, dy; if (gamestate_aim(script_up, &dx, &dy) && (dx || dy)) dinput8_motion(dx, dy, 0); }
-    static uint64_t last; uint64_t now = now_us(); int64_t dt = last ? (int64_t)(now - last) : 0; last = now;
-    if (script_wait > 0 && (script_wait -= dt) <= 0) { script_wait = 0; if (script_key[0]) { input_script(script_key, 0); script_key[0] = 0; } }
-    if (script_shots && !script_wait) {
-        if (!script_phase) { input_script(NULL, 1); script_phase = 1; script_wait = 3 * TICK_US; }
-        else { input_script(NULL, 0); script_phase = 0; script_shots--; script_wait = (int64_t)script_gap * TICK_US; }
-    }
-}
+enum JumpState { J_IDLE, J_WAIT_READY, J_SKIP_COMIC, J_STEADY, J_SCRIPT_WAIT, J_SCRIPT_BURST };
+typedef struct JumpFsm {
+    enum JumpState state;
+    char *list, *next, want[64], key[32];
+    uint32_t last_frame, tick_frame, since, steady, cur;
+    int comic_esc;
+    uint64_t last_tick;
+    int64_t wait;
+    int aim, shots, gap, pressed;
+    float up;
+} JumpFsm;
+static JumpFsm jump;
+static void jump_state(enum JumpState state) { jump.state = state; }
 static void script_line(const char *l) {
     char a[32] = ""; int n = 0; float f = 0;
-    if (sscanf(l, "@w:%d", &n) == 1) script_wait = (int64_t)n * TICK_US;
-    else if (sscanf(l, "@k:%31[A-Z0-9_]:%d", a, &n) == 2) { if (input_script(a, 1)) { snprintf(script_key, sizeof script_key, "%s", a); script_wait = (int64_t)n * TICK_US; } }
+    if (sscanf(l, "@w:%d", &n) == 1) jump.wait = (int64_t)n * TICK_US;
+    else if (sscanf(l, "@k:%31[A-Z0-9_]:%d", a, &n) == 2) { if (input_script(a, 1)) { snprintf(jump.key, sizeof jump.key, "%s", a); jump.wait = (int64_t)n * TICK_US; } }
     else if (sscanf(l, "@d:%31[A-Z0-9_]", a) == 1) input_script(a, 1);
     else if (sscanf(l, "@u:%31[A-Z0-9_]", a) == 1) input_script(a, 0);
-    else if (sscanf(l, "@f:%d:%d", &script_shots, &script_gap) == 2) script_phase = 0;
+    else if (sscanf(l, "@f:%d:%d", &jump.shots, &jump.gap) == 2) jump.pressed = 0;
     else if (sscanf(l, "@b:%d", &n) == 1) input_script(NULL, n);
-    else if (sscanf(l, "@aim:%f", &f) == 1) { script_aim = 1; script_up = f; }
-    else if (!strcmp(l, "@aimoff")) script_aim = 0;
+    else if (sscanf(l, "@aim:%f", &f) == 1) { jump.aim = 1; jump.up = f; }
+    else if (!strcmp(l, "@aimoff")) jump.aim = 0;
     else if (!strncmp(l, "@m:", 3)) rn_log("MARK %s", l + 3);
     else rn_log("RN_JUMP: bad line '%s'", l);
 }
@@ -93,65 +94,105 @@ uint32_t rn_jump_box(void) { return (uint32_t)(uintptr_t)&box; }
 
 // Called at the game's input reads (host/dinput8.c), the phase where the console runs its lines.
 void jump_poll(Ctx *c) {
-    static char *list, *next, want[64];
-    static uint32_t last_frame, since, steady, cur;                 // cur: mailbox batch being run (0 = RN_JUMP env)
-    if (!list) { const char *e = getenv("RN_JUMP"); list = strdup(e ? e : ""); next = list; }
-    { static uint32_t tick_frame; uint32_t m, fd, fr; int u, ct; const char *lv;
-      gamestate_view(&m, &fd, &u, &ct, &lv, &fr);
-      if (fr != tick_frame) { tick_frame = fr; script_tick(); } }
-    if (!*next) {
-        uint32_t q = __atomic_load_n(&box.seq, __ATOMIC_ACQUIRE);
-        if (q == box.done) return;
-        free(list); box.line[sizeof box.line - 1] = 0; list = strdup(box.line); next = list;
-        cur = q; want[0] = 0; steady = 0;
-        if (!*next) { __atomic_store_n(&box.done, cur, __ATOMIC_RELEASE); return; }
-    }
-    if (cur && __atomic_load_n(&box.cancel, __ATOMIC_ACQUIRE) == cur) {
-        rn_log("RN_JUMP: batch %u cancelled", cur); next += strlen(next); __atomic_store_n(&box.done, cur, __ATOMIC_RELEASE); return;
-    }
+    if (!jump.list) { const char *e = getenv("RN_JUMP"); jump.list = strdup(e ? e : ""); jump.next = jump.list; }
     uint32_t mode, fade, frame; int up, ctl; const char *level;
     gamestate_view(&mode, &fade, &up, &ctl, &level, &frame);
-    if (frame == last_frame) return;                                // once per presented frame
-    last_frame = frame;
-    char *end = strchr(next, '|');
-    size_t len = end ? (size_t)(end - next) : strlen(next);
+    static uint32_t seen = ~0u;                                      // RN_JUMPLOG: each gate change, to time the gates
+    uint32_t now_seen = mode | fade << 4 | up << 8 | ctl << 9;
+    if (now_seen != seen && getenv("RN_JUMPLOG")) { seen = now_seen; rn_log("RN_JUMP: f%u mode %u fade %u up %d ctl %d level '%s'", frame, mode, fade, up, ctl, level); }
+    int tick = frame != jump.tick_frame;
+    if (tick) {
+        jump.tick_frame = frame;
+        if (jump.aim) { int dx, dy; if (gamestate_aim(jump.up, &dx, &dy) && (dx || dy)) dinput8_motion(dx, dy, 0); }
+        uint64_t now = now_us();
+        int64_t dt = jump.last_tick ? (int64_t)(now - jump.last_tick) : 0;
+        jump.last_tick = now;
+        if (jump.wait > 0 && (jump.wait -= dt) <= 0) {
+            jump.wait = 0;
+            if (jump.key[0]) { input_script(jump.key, 0); jump.key[0] = 0; }
+        }
+    }
+    if (!*jump.next) {
+        uint32_t q = __atomic_load_n(&box.seq, __ATOMIC_ACQUIRE);
+        if (q != box.done) {
+            free(jump.list); box.line[sizeof box.line - 1] = 0;
+            jump.list = strdup(box.line); jump.next = jump.list;
+            jump.cur = q; jump.want[0] = 0; jump.steady = 0;
+            if (!*jump.next) __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
+        }
+    }
+    if (*jump.next && jump.cur && __atomic_load_n(&box.cancel, __ATOMIC_ACQUIRE) == jump.cur) {
+        rn_log("RN_JUMP: batch %u cancelled", jump.cur);
+        jump.next += strlen(jump.next); __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
+    }
+    if (frame == jump.last_frame) return;                          // once per presented frame
+    jump.last_frame = frame;
+    char *end = strchr(jump.next, '|');
+    size_t len = end ? (size_t)(end - jump.next) : strlen(jump.next);
     char line[1024];
-    snprintf(line, sizeof line, "%.*s", (int)len, next);
+    snprintf(line, sizeof line, "%.*s", (int)len, jump.next);
     for (char *q = line; *q; q++) if (*q == '~') *q = ',';          // the web ?env= list splits on ','
-    int force = line[0] == '!';                                     // '!line': also under a cutscene (no control), to
-    if (force) memmove(line, line + 1, strlen(line));               // drive a cinematic chain (#24 part3_level7 cin1)
-    // S_LoadGame(slot) / S_LoadLastSavedGame() (ModeSwitch message slot #12, rea/map/files.md:216; the last one reads the
-    // registry's "Last Saved Game Filename") are system lines too: from the menu they load a save, the launcher's Continue.
+    int force = line[0] == '!';                                     // '!line': also under a cutscene (no control)
+    if (force) memmove(line, line + 1, strlen(line));
+    // S_LoadGame / S_LoadLastSavedGame are system lines too (rea/map/files.md:216).
     int init = strcasestr(line, "gm_init(") != NULL;
     int sys = init || strcasestr(line, "s_modeswitch(") || strcasestr(line, "s_loadgame(") || strcasestr(line, "s_loadlastsavedgame(");
     int ready = sys ? fade == 1 && (mode == 1 || (mode == 3 && up))
-                     : fade == 1 && mode == 3 && up && (ctl || force) && (!*want || !strcasecmp(level, want));   // not under the comic:
-                                                       // the level's intro script places the player after it (web 2026-11-02)
-    // A level's opening comic (mode 2) holds every non-system line: Esc stops a page, Esc again exits to the game
-    // (rea/map/graphicnovel.md 3, the ghost's own skip). One tap every 4 s of comic while a line waits.
-    static uint32_t novel_since;
-    if (!sys && mode == 2 && fade == 1 && !script_wait) {
-        if (!novel_since) novel_since = frame;
-        else if (frame - novel_since > 240 && input_script("ESCAPE", 1)) {
-            snprintf(script_key, sizeof script_key, "ESCAPE"); script_wait = 6 * TICK_US; novel_since = frame;
-            rn_log("RN_JUMP: Esc to skip the comic at frame %u", frame);
+                     : fade == 1 && mode == 3 && up && (ctl || force) && (!*jump.want || !strcasecmp(level, jump.want));
+    int comic_requested = !strcmp(line, "@skipcomic");
+    int skip_comic = comic_requested && mode == 2 && fade == 1;
+    if (jump.comic_esc && !skip_comic) {
+        input_script("ESCAPE", 0);
+        jump.comic_esc = 0;
+    }
+    if (!ready) jump.steady = 0;
+    // Script timing survives the final line, cancellation and changes of game mode.
+dispatch:
+    jump_state(jump.shots ? J_SCRIPT_BURST : jump.wait ? J_SCRIPT_WAIT : !*jump.next ? J_IDLE :
+               skip_comic ? J_SKIP_COMIC : !ready ? J_WAIT_READY : J_STEADY);
+    switch (jump.state) {
+    case J_IDLE:
+    case J_WAIT_READY:
+    case J_SCRIPT_WAIT:
+        return;
+    case J_SCRIPT_BURST:
+        if (!tick || jump.wait) return;
+        if (!jump.pressed) { input_script(NULL, 1); jump.pressed = 1; jump.wait = 3 * TICK_US; }
+        else { input_script(NULL, 0); jump.pressed = 0; jump.shots--; jump.wait = (int64_t)jump.gap * TICK_US; }
+        if (!jump.shots && !jump.wait) goto dispatch;               // a zero-gap final shot can start the next line now
+        return;
+    case J_SKIP_COMIC: {
+        uint32_t ms = rd(c, 0x8a6338 + 0xc8), comic = ms ? rd(c, ms + 0x19) : 0;
+        if (!comic || rd(c, comic) != 0x7ce920) return;             // GraphicNovelMode vtable (0x49a940)
+        // 0x49b6d0 arms F1 and Esc after seeing them up. The action runs on release:
+        // button 5 stops the page, button 6 exits. Let each release clear the latch before pressing again.
+        uint32_t button = rd(c, comic + 0x9b);
+        if (jump.comic_esc) {
+            if (button == 5 || button == 6) {
+                input_script("ESCAPE", 0);
+                jump.comic_esc = 0;
+            }
+        } else if (button == 8 && c->mem[comic + 0x114] && c->mem[comic + 0x115]) {
+            jump.comic_esc = input_script("ESCAPE", 1);
+            if (getenv("RN_JUMPLOG")) rn_log("RN_JUMP: Esc to skip the comic at frame %u", frame);
         }
-    } else if (mode != 2) novel_since = 0;
-    if (!ready) { steady = 0; return; }
-    if (script_wait || script_shots) return;                        // the last '@' line is still running
-    if (line[0] == '@') {                                           // no steady gate
-        script_line(line); next += len + (end != NULL); steady = 0;
-        // Done = every line started (a last @w is still counting); unpublished, the mailbox would rerun the batch each frame.
-        if (!*next) { rn_log("RN_JUMP: done at frame %u", frame); if (cur) __atomic_store_n(&box.done, cur, __ATOMIC_RELEASE); }
         return;
     }
-    if (!steady++) since = frame;
-    if (frame - since < (cur ? 1u : sys ? 60u : 30u)) return;
-    uint32_t msg = send_line(c, line);
-    if (cur) { if (msg) box.sent++; else box.failed++; }
-    rn_log("RN_JUMP: '%s' at frame %u (mode %u level '%s'): %s", line, frame, mode, level, msg ? "sent" : "parse failed");
-    if (init) { const char *a = strchr(line, '(') + 1; a += *a == '"'; snprintf(want, sizeof want, "%.*s", (int)strcspn(a, ")\" "), a); }
-    next += len + (end != NULL);
-    steady = 0;
-    if (!*next) { rn_log("RN_JUMP: done at frame %u", frame); if (cur) __atomic_store_n(&box.done, cur, __ATOMIC_RELEASE); }
+    case J_STEADY:
+        if (line[0] == '@') {                                      // no steady gate
+            if (!comic_requested) script_line(line);               // the ready level consumes @skipcomic
+        } else {
+            if (!jump.steady++) jump.since = frame;
+            if (frame - jump.since < (jump.cur ? 1u : sys ? 60u : 30u)) return;
+            uint32_t msg = send_line(c, line);
+            if (jump.cur) { if (msg) box.sent++; else box.failed++; }
+            rn_log("RN_JUMP: '%s' at frame %u (mode %u level '%s'): %s", line, frame, mode, level, msg ? "sent" : "parse failed");
+            if (init) { const char *a = strchr(line, '(') + 1; a += *a == '"'; snprintf(jump.want, sizeof jump.want, "%.*s", (int)strcspn(a, ")\" "), a); }
+        }
+        jump.next += len + (end != NULL);
+        jump.steady = 0;
+        // Done means all lines started; a final wait or burst continues ticking.
+        if (!*jump.next) { rn_log("RN_JUMP: done at frame %u", frame); if (jump.cur) __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE); }
+        return;
+    }
 }

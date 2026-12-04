@@ -199,15 +199,26 @@
   function apply(choice) {
     const o = Object.assign({}, ...OPTIONS.map(x => ({ [x.id]: x.def })), choice.opts || {});
     const env = {}, jump = [];
-    // Untouched options keep the existing renderer path, including old automation URLs.
-    // Phones and tablets always stay on the light version (640 MB, 30 fps, RN_MAXTEX 1024 from PROFILES.phone).
+    // Untouched desktop options keep the existing renderer path, including old automation URLs.
+    // Phones and tablets always stay on the light version (640 MB, 30 fps, RN_MAXTEX 1024 from PROFILES.phone)
+    // and default to native-DPR lightweight RCAS sharpening.
+    const opts = choice.opts || {};
     const nonDesktop = globalThis.MP_DEVICE !== 'desktop';
-    const touched = OPTIONS.some(x => x.video && Object.hasOwn(choice.opts || {}, x.id));
-    const video = touched ? { up: o.escalado, sharp: +o.nitidez / 20, aniso: +o.aniso, fps: nonDesktop ? 30 : +o.fps, gamma: +o.gamma, hidpi: o.hidpi === '1' } : undefined;
+    const touched = OPTIONS.some(x => x.video && Object.hasOwn(opts, x.id));
+    const video = nonDesktop
+      ? {
+          up: Object.hasOwn(opts, 'escalado') ? o.escalado : 'rcas',
+          sharp: Object.hasOwn(opts, 'nitidez') ? +o.nitidez / 20 : 0.35,
+          aniso: Math.min(8, Object.hasOwn(opts, 'aniso') ? +o.aniso : 8),
+          fps: 30,
+          gamma: +o.gamma,
+          hidpi: o.hidpi === '1',
+        }
+      : touched ? { up: o.escalado, sharp: +o.nitidez / 20, aniso: +o.aniso, fps: +o.fps, gamma: +o.gamma, hidpi: o.hidpi === '1' } : undefined;
     if (!nonDesktop && o.maxtex !== '4096') env.RN_MAXTEX = o.maxtex;
     // chapter: gm_init + s_modeswitch(game) is the pair runtime-proven from the menu (host/jump.c:5-9, tools/ghost/ghost.mjs:906 route()).
     if (choice.mode === 'chapter' && LEVELS.some(l => l.id === choice.level))
-      jump.push(`maxpayne_gamemode->gm_init(${choice.level});`, 'x_modeswitch->s_modeswitch(game);');
+      jump.push(`maxpayne_gamemode->gm_init(${choice.level});`, 'x_modeswitch->s_modeswitch(game);', '!@skipcomic');   // '!': ends at the level's first steady frame (its opening camera), host/jump.c
     // continue / save: queue the load, then switch to the game (see HOST_LOADS above).
     else if (HOST_LOADS && (choice.mode === 'continue' || choice.mode === 'save') && /^\d+$/.test(String(choice.save)))
       jump.push(`x_modeswitch->S_LoadGame(${choice.save});`, 'x_modeswitch->s_modeswitch(game);');
@@ -215,7 +226,7 @@
     // 'new': no line. The game's New Game menu asks for the difficulty and starts the Prologue itself.
     for (const id in CHEATS) if (o[id] === '1') jump.push(...CHEATS[id]());     // wait for the level up with control (jump.c:121-122), also after a comic
     if (jump.length) env.RN_JUMP = jump.join('|');
-    if (o.resolucion) env.RN_SCREEN = o.resolucion;
+    if (!nonDesktop && o.resolucion) env.RN_SCREEN = o.resolucion;
     if (o.texturas !== '') env.RN_TEXDETAIL = o.texturas;
     const note = (choice.mode === 'continue' || choice.mode === 'save') && !HOST_LOADS ? 'menu' : '';   // the player picks Load in the game's menu
     const ff = choice.mode === 'chapter' && choice.step >= 0 ? { level: choice.level, step: choice.step } : null;

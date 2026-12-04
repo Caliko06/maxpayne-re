@@ -7,6 +7,7 @@ build/gen/table.c        sorted guest address -> function table for rn_call (all
 build/gen/image_tables.c loader tables (tools/recomp/images.py)
 census/lift_report.json  counts per image: functions, traps by reason
 Usage: [RN_JOBS=n] [RN_RELIFT=1] [RN_BR=11] .venv/bin/python tools/recomp/build.py [native|web|lift]   (default: native, 4 jobs; web needs emsdk). Run images.py and frontend.py first.
+Web: host -O3, cold DLLs -Oz, hot guest images -O2 (RN_WEBHOT=-O3 to compare). RN_PROF=1 keeps function names for CPU profiles.
 """
 import collections, glob, hashlib, inspect, json, multiprocessing as mp, os, re, shutil, subprocess, sys
 sys.path.insert(0, os.path.dirname(__file__))
@@ -139,10 +140,15 @@ HOST = ["host/main.c", "host/dispatch.c", "host/win32.c", "host/user32.c", "host
         "host/files.c", "host/input.c", "host/gpu.c", "host/images.c", "host/sm1.c", "host/dinput8.c", "host/dsound.c", "host/gdi32.c", "host/d3d8.c", "host/widescreen.c", "host/ffp.c", "host/fast.c", "host/gamestate.c", "host/jump.c", "host/cheats.c"]
 
 
-# host/fast.c stands in for the hot guest loops: it alone gets the optimizer, and the C it holds must keep x87-order
+# host/fast.c stands in for the hot guest loops: native builds optimize it separately. Keep x87-order
 # float results, so no fused multiply-add on arm64.
 FAST = "host/fast.c"
 WEB_OPT = "-O2"
+# Keep library scaffolding small; RN_WEBHOT=-O3 allows a measured hot-image comparison.
+WEB_COLD = ("mfc42_dll_", "msvcp60_dll_", "msvcirt_dll_")
+# out/a_prof/worker-*.cpuprofile: these four images dominate guest CPU samples.
+WEB_HOT = ("maxpayne_exe_", "e2mfc_dll_", "msvcrt_dll_", "e2_d3d8_driver_mfc_dll_")
+WEB_HOT_OPT = os.environ.get("RN_WEBHOT", WEB_OPT)
 # Final link only (binaryen over the whole module): -Oz measured 145 -> 110 MB raw, 14.7 -> 14.0 MB br (out/research_wasm_1109.md,
 # as Godot #97407). RN_WEBLINK=-O2 gives back the fast dev link.
 WEB_LINK_OPT = os.environ.get("RN_WEBLINK", "-Oz")
@@ -192,26 +198,37 @@ def precompress(path):
 
 def compile_web(srcs):
     """emcc build of the same sources for Chrome: web/out/maxpayne.js + .wasm (RE-NFSU compile_web)."""
-    srcs = srcs + [f"{GEN}/table.c", f"{GEN}/image_tables.c"]
+    srcs = srcs + [f"{GEN}/table.c", f"{GEN}/image_tables.c"] + HOST
     os.makedirs("build/wobj", exist_ok=True)
-    # -O2 as RE-NFSU builds its lifted code. Sweep 2026-11-02: same frame times as -O1 (V8 optimizes the wasm again).
-    flags = [WEB_OPT, "-w", "-Ihost", f"-I{GEN}", "-fno-strict-aliasing", "-pthread"]
-    stamp = "build/wobj/flags.txt"           # objects built with other flags are rebuilt
-    same = os.path.exists(stamp) and open(stamp).read() == " ".join(flags)
-    hdr = max(os.path.getmtime(p) for p in ("host/rt.h", "host/host.h", "host/images.h", f"{GEN}/funcs.h") if os.path.exists(p))
+    flags = ["-w", "-Ihost", f"-I{GEN}", "-fno-strict-aliasing", "-pthread"]
+    legacy = "build/wobj/flags.txt"
+    legacy_flags = open(legacy).read() if os.path.exists(legacy) else ""
+    hdr = max(os.path.getmtime(p) for p in glob.glob("host/*.h") + [f"{GEN}/funcs.h"] if os.path.exists(p))
     jobs = []
     for s in srcs:
         o = "build/wobj/" + os.path.basename(s)[:-2] + ".o"
+        name = os.path.basename(s)
+        opt = "-O3" if s in HOST else "-Oz" if name.startswith(WEB_COLD) else WEB_HOT_OPT if name.startswith(WEB_HOT) else WEB_OPT
+        cflags = [opt, *flags]
+        if s == FAST:
+            cflags += ["-ffp-contract=off", "-msimd128"]
+        stamp = o + ".flags"
+        saved_flags = open(stamp).read() if os.path.exists(stamp) else legacy_flags if s not in HOST else ""
+        same = saved_flags == " ".join(cflags)
         if not same or not os.path.exists(o) or os.path.getmtime(o) < max(os.path.getmtime(s), hdr):
-            jobs.append(["emcc", *flags, "-c", s, "-o", o])
+            write_if_changed(stamp, "")
+            jobs.append(["emcc", *cflags, "-c", s, "-o", o])
     run_jobs(jobs)
-    open(stamp, "w").write(" ".join(flags))
+    # Write only after every compile succeeds: interrupted builds cannot bless stale objects.
+    for j in jobs:
+        open(j[-1] + ".flags", "w").write(" ".join(j[1:j.index("-c")]))
     objs = ["build/wobj/" + os.path.basename(s)[:-2] + ".o" for s in srcs]
     os.makedirs("web/out", exist_ok=True)
     # main() runs in a worker (PROXY_TO_PTHREAD) so guest threads and waits may block; game files are read with
     # synchronous XHR from that worker (host/files.c): OPFS blob: URLs (web/opfs.js) or tools/serve.py.
-    subprocess.run(["emcc", WEB_LINK_OPT, "-pthread", "-Ihost", f"-I{GEN}", *compile_fast("emcc", "build/wobj/host_fast.o", "-pthread", "-msimd128"), *objs, "-o", "web/out/maxpayne.js",
-                    "--profiling-funcs",   # wasm name section: Chrome CPU profiles show guest function names (#5)
+    subprocess.run(["emcc", WEB_LINK_OPT, "-pthread", "-Ihost", f"-I{GEN}", *objs, "-o", "web/out/maxpayne.js",
+                    # Names cost download/JIT bytes; opt in for Chrome CPU profiles only.
+                    *(["--profiling-funcs"] if os.environ.get("RN_PROF") not in (None, "", "0") else []),
                     "-sINITIAL_MEMORY=512MB", "-sALLOW_MEMORY_GROWTH=1", "-sMAXIMUM_MEMORY=1920MB",
                     # The page builds the memory (web/index.html profile: 1920 MB, or 640 MB on a phone) with maximum = initial, so it
                     # never grows; these two only widen the import's limits. Desktop: guest 1.25 GB + host 415 MB, under 2 GB for Firefox (host.h).

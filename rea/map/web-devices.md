@@ -56,3 +56,14 @@ Prior art: nfsu2-web (github.com/th0mk/nfsu2-web, MIT): the same kind of port, p
   desktop level playing 94.1 s -> 37.2 s (175 -> 180 MB); phone (?device=phone) 75.3 s -> 49.8 s (156 -> 179 MB by 70 s:
   the 32 MB phone cache still evicts part of x_data.ras before use, 100 MB for 70 unique).
 - Only part1_level1 has a hint so far; other levels load as before. Safari not measured.
+
+## Gzip pieces + warm browser cache (2026-11-20, OWNER: phone loads first)
+- Cause: past the first fix the guest still waited ~200 ms per miss for ~20 s of part1_level1 on a phone (RN_FILELOG fetch lines,
+  out/loadz1120/phone_log): the 32 MB phone cache let helpers hold 16 MB of a 117 MB hint. Bytes were not the limit (more MB, same time).
+  With no network limits the same phone load is ~12 s (phone_free).
+- Fix: tools/build_public.py gzip_pieces writes compressible files (<= 85 %: x_data.ras, x_english.ras, x_music.ras, the HD .ldb, exe/dlls)
+  as 1 MB gzip pieces at game-z/<sha256>.gz + game-z.json (nfsu.cc data-chunks shape, Content-Encoding: gzip, immutable). host/files.c
+  web_read assembles them (4 decoded pieces per worker); helpers of such files only fetch and drop (web_warm) so the browser's HTTP cache
+  holds the hint with no budget. Files without pieces keep the old Range path and block budget.
+- Measured (same run.sh, 80 ms + 50 Mbit, cold, ?level=part1_level1): phone level playing 49.8 s -> ~24 s (186 -> 122 MB);
+  desktop ~37 s -> ~27 s (180 -> 130 MB). NOT VERIFIED: Safari, a real phone, R2 (needs the gamez pass uploaded).

@@ -22,6 +22,7 @@
   // ---- the game: the same words ghost.mjs reads (host/gamestate.c) ---------------------------------------------------------------------
   const str = (u8, at, n) => { let s = ''; for (let k = 0; k < n && u8[at + k]; k++) s += String.fromCharCode(u8[at + k]); return s; };
   function read() {
+    if (!M) return null;
     const b = M._rn_gamestate_addr() >>> 2, u = M.HEAPU32, f = new Float32Array(u.buffer);
     for (let tries = 0; tries < 8; tries++) {
       const s0 = Atomics.load(u, b + 1);
@@ -61,13 +62,14 @@
     }
     if (ff.cancel) return false;
     const lv0 = read()?.level;
+    const chapterPick = lines.includes("!@skipcomic") && lines[0].includes("gm_init(");   // later lines wait for gm_init's level (jump.c want)
     const t = new TextEncoder().encode(lines.join('|')).subarray(0, 4095);
     M.HEAPU8.set(t, box * 4 + 20); M.HEAPU8[box * 4 + 20 + t.length] = 0;
     q = (u[box] + 1) >>> 0; Atomics.store(u, box, q);
     for (const end = performance.now() + ms; performance.now() < end; await sleep(100)) {
       if (Atomics.load(u, box + 1) === q) return true;
       const s = read();
-      if (ff.cancel || (lv0 && s && s.level && s.level !== lv0)) break;
+      if (ff.cancel || (!chapterPick && lv0 && s?.level && s.level !== lv0)) break;
     }
     await cancelBatch(box, u, q);
     return false;
@@ -98,7 +100,7 @@
     const r = ROUTES[level] || {};
     const s = [...(r.ff || r.steps || [])];
     if (!r.ff || !r.ffEnd) {
-      const exit = { exit: true, name: 'End of chapter', kill: r.kill, t: (r.exit || []).filter(n => n.endsWith('.TRIGGER')), send: r.send };
+      const exit = { exit: true, name: 'End of chapter', kill: r.kill, t: (r.exit || []).filter(n => n.endsWith('.TRIGGER')), send: r.send, sendMs: r.sendMs };
       if (s.length || exit.t.length || exit.kill?.length || exit.send?.length) s.push(exit);
     }
     return s;
@@ -149,12 +151,14 @@
     }
   }
 
-  // Keep a line queued so jump_poll can tap Esc through the opening comic while arrive waits for control.
-  async function arrive(level) {
+  // Skip the opening comic. '!' ends it at the level's first steady frame, so GOD and the x4 speed (also '!') run under the opening camera:
+  // unforced it waited for control and the camera ran at x1 (native part1_level2: speed line at frame 1940 -> 617).
+  // turbo: a milestone is the goal, so the level's opening camera runs at x4 too (behind the page's curtain, web/index.html), in the same batch as GOD.
+  async function arrive(level, turbo) {
     if (!await until(x => x.level === level || x.next === level, 60000)) return false;
     // The mailbox is not polled during a load, so a pending batch makes send give up; retry until the new level takes it.
     const end = performance.now() + 240000;
-    while (!await send(GOD, 90000)) {
+    while (!await send(["!@skipcomic", ...GOD, ...(turbo ? [SPEED(TURBO)] : [])], 90000)) {
       if (ff.cancel || performance.now() > end) return false;
       await sleep(500);
     }
@@ -169,12 +173,12 @@
     try {
       await until(s => s.mode === 1 || s.mode === 2 || steady(s), 60000);
       let s = read(), here = s?.level;
-      if (booting) { hud(TITLES[level] || level, 'loading'); if (!await arrive(level)) return; }
+      if (booting) { hud(TITLES[level] || level, 'loading'); if (!await arrive(level, step >= 0)) return; }
       else if (!here || ORDER.indexOf(here) !== ORDER.indexOf(level)) {
         ff.level = ''; ff.step = -1;
         hud(TITLES[level] || level, 'loading');
         if (!await send([`maxpayne_gamemode->gm_init(${level});`, 'x_modeswitch->s_modeswitch(game);'])) return;
-        if (!await arrive(level)) return;
+        if (!await arrive(level, step >= 0)) return;
       }
       if (step >= 0) { setSpeed(TURBO); await runLevel(level, step); }
       // Arrived: what the milestone starts (the ending's cameras) plays at its own speed.
@@ -264,6 +268,7 @@
   }
   function openPanel() {
     if (ff.state !== 'idle') return;
+    clearTurbo();
     buildPanel(); setState('panel'); ff.relock = input?.dropLock?.() || false;
     setSpeed(0.02);                                                 // the game nearly stops behind the panel, its own slow motion
     canvas.blur();                                                  // input.js releases the held keys and buttons
@@ -271,24 +276,37 @@
   }
   function closePanel(then) {
     const relock = ff.relock; ff.relock = false;
-    setState('idle'); setSpeed(1); fDownAt = 0;
+    clearTurbo();
+    setState('idle'); setSpeed(1);
     canvas.focus(); if (relock) input?.lock?.();
     if (then) then();
   }
   function choose(i) { const it = list[i]; if (it) closePanel(it.go); }
 
   // ---- keys: window capture runs before web/input.js, as web/telemetry.js does -----------------------------------------------------------
-  let fDownAt = 0, holdTimer = 0;
+  let fDownAt = 0, holdTimer = 0, turboWatch = 0, fOwned = false;
   function turboOn(on) {
     if (ff.turbo === on) return;
     ff.turbo = on; badge.dataset.on = on || ff.state === 'running' ? '1' : '';
-    if (ff.state === 'idle') setSpeed(on ? TURBO : 1);
+    if (on) {
+      if (ff.state === 'idle') setSpeed(TURBO);
+    } else if (ff.state !== 'running') {
+      setSpeed(1);
+    }
+  }
+  function clearTurbo() {
+    clearTimeout(holdTimer); holdTimer = 0; fDownAt = 0;
+    clearInterval(turboWatch); turboWatch = 0;
+    if (ff.turbo) turboOn(false);
   }
   function onKey(e) {
     const down = e.type === 'keydown';
     if (ff.state === 'panel') {
       e.preventDefault(); e.stopImmediatePropagation();
-      if (!down) return;
+      if (!down) {
+        if (e.code === 'KeyF') { fOwned = false; clearTurbo(); }
+        return;
+      }
       if (e.code === 'Tab') {
         const buttons = [...panel.querySelectorAll('button')], at = buttons.indexOf(document.activeElement);
         buttons[(at + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
@@ -310,17 +328,47 @@
     }
     if (e.code !== 'KeyF') return;
     const s = M && read();
-    if (!s || !(s.mode === MODE_GAME)) return;                      // the game's own menus keep the key
+    if (!down) {
+      const wasTurbo = ff.turbo, downAt = fDownAt, owned = fOwned;
+      fOwned = false;
+      clearTurbo();
+      if (owned || wasTurbo || (s && s.mode === MODE_GAME)) {
+        e.preventDefault(); e.stopImmediatePropagation();
+      }
+      if (!wasTurbo && downAt && ff.state === 'idle' && s && s.mode === MODE_GAME && performance.now() - downAt < TAP_MS) {
+        openPanel();
+      }
+      return;
+    }
+    if (!s || s.mode !== MODE_GAME) {                              // the game's own menus keep the key
+      if (fOwned && e.repeat) { e.preventDefault(); e.stopImmediatePropagation(); }
+      return;
+    }
     e.preventDefault(); e.stopImmediatePropagation();
     if (e.repeat) return;
-    if (down) { fDownAt = performance.now(); holdTimer = setTimeout(() => turboOn(true), TAP_MS); return; }
+    if (ff.state !== 'idle') return;
+    fOwned = true;
+    fDownAt = performance.now();
     clearTimeout(holdTimer);
-    if (ff.turbo) turboOn(false);
-    else if (performance.now() - fDownAt < TAP_MS) openPanel();
+    holdTimer = setTimeout(() => {
+      holdTimer = 0;
+      const cur = M && read();
+      if (ff.state === 'idle' && cur && cur.mode === MODE_GAME) {
+        turboOn(true);
+      } else {
+        clearTurbo();
+      }
+    }, TAP_MS);
+    if (!turboWatch) {
+      turboWatch = setInterval(() => {
+        const cur = M && read();
+        if (ff.state !== 'idle' || !cur || cur.mode !== MODE_GAME) clearTurbo();
+      }, 100);
+    }
   }
   function onBlur() {
-    clearTimeout(holdTimer); fDownAt = 0;
-    if (ff.turbo) turboOn(false);
+    fOwned = false;
+    clearTurbo();
   }
 
   async function start(module, cv, inp) {
@@ -341,24 +389,32 @@
     nextBtn.addEventListener('click', e => { e.stopPropagation(); const st = ff.state === 'idle' && nextStop(); if (st) run(st.level, st.step); });
     menuBtn.addEventListener('click', e => { e.stopPropagation(); openPanel(); });
     const bar = h('div', 'ff-bar', nextBtn, menuBtn);
-    root = h('div', '', badge, card, bar, panel); root.id = 'mpff'; root.dataset.state = 'idle';
+    // The public page plays only through the game's own menus (OWNER 2026-12-04): the bar was an invisible but clickable button at the
+    // top left, and F, N and a focused bar button (Space = jump) skipped checkpoints by themselves. ?launcher=1 or ?ff=1 brings them back.
+    const ui = /[?&](launcher|ff)=1(&|$)/.test(location.search);
+    root = h('div', '', badge, card, ...(ui ? [bar] : []), panel); root.id = 'mpff'; root.dataset.state = 'idle';
     document.body.append(root);
     setInterval(() => {                                            // 2 Hz: the game mode and the next milestone's name
       // Mode 3 also hosts script cameras and the ending. Input link and camera busy are authoritative.
       // GM_SetPlayerControls /* 0x456650 */, LocalCharacterInput /* 0x5030e0 */; host/gamestate.c GSC_*.
-      const s = M && read(), on = !!s && s.mode === MODE_GAME && (s.control & 7) === 1 && !!s.level && !(s.flags & 4) && ff.state === 'idle';
+      const s = M && read();
+      if ((ff.turbo || holdTimer) && (!s || s.mode !== MODE_GAME)) clearTurbo();
+      const on = !!s && s.mode === MODE_GAME && (s.control & 7) === 1 && !!s.level && !(s.flags & 4) && ff.state === 'idle';
       if (on) { const st = nextStop(); nextBtn.querySelector('span').textContent = !st ? 'No checkpoints left' : st.step >= 0 ? stepsOf(st.level)[st.step].name : TITLES[st.level] || st.level; nextBtn.disabled = !st; }
       if (on) bar.dataset.on = '1'; else delete bar.dataset.on;
     }, 500);
-    let revealTimer;
-    window.addEventListener('keydown', e => {
-      if (!bar.dataset.on || !['Tab', 'KeyF', 'KeyN'].includes(e.code)) return;
-      bar.dataset.reveal = '1'; clearTimeout(revealTimer);
-      revealTimer = setTimeout(() => delete bar.dataset.reveal, 2000);
-    }, true);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('keyup', onKey, true);
-    window.addEventListener('blur', onBlur);
+    if (ui) {
+      let revealTimer;
+      window.addEventListener('keydown', e => {
+        if (!bar.dataset.on || !['Tab', 'KeyF', 'KeyN'].includes(e.code)) return;
+        bar.dataset.reveal = '1'; clearTimeout(revealTimer);
+        revealTimer = setTimeout(() => delete bar.dataset.reveal, 2000);
+      }, true);
+      window.addEventListener('keydown', onKey, true);
+      window.addEventListener('keyup', onKey, true);
+      window.addEventListener('blur', onBlur);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) onBlur(); });
+    }
     await ready;
   }
   // Loaded with the script: the launcher lists the same milestones before the game exists.
@@ -369,5 +425,5 @@
       for (const l of c.levels) { if (l.chapter_title || l.title) TITLES[l.id] = l.chapter_title || l.title; if (l.cover?.path) COVERS[l.id] = (c.base || '/gamefile/') + l.cover.path; }
     } catch { /* no chapters: the rows show level ids */ }
   })();
-  window.MPFF = { start, run, autoplay, milestones, read, send, trigs, module: () => M, state: ff, ORDER, ready };   // send, trigs, module: the ghost tests
+  window.MPFF = { start, run, autoplay, milestones, read, inControl, routeTotal: level => stepsOf(level).length, send, trigs, module: () => M, state: ff, ORDER, ready };   // send, trigs, module: the ghost tests
 })();

@@ -138,6 +138,7 @@ void set_error(Ctx *c, uint32_t e);
 void input_poll(void);
 uint32_t input_vk_state(uint32_t vk);                          // GetAsyncKeyState/GetKeyState bits
 int input_key_down(uint8_t dik);
+int input_menu_abs(float *x, float *y);   // web: the page's pointer in the menu's 640x480 units, once per move
 int input_shift(void);
 int input_alt(void);
 char input_char_of(uint8_t vk, int shift);

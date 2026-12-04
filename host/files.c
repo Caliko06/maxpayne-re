@@ -103,8 +103,12 @@ EM_JS(void, web_files, (const char *opfs), {
         for (const [p, n, b] of Module.rnFiles.save) if (b) Module.rnUrls.set('save/' + p, b);
     } else Module.rnFiles = { game: get('/game-files.json'), save: null };
     // Compressible files also exist as 1 MB gzip pieces (tools/build_public.py gzip_pieces); a host without them answers 404.
-    var x = new XMLHttpRequest(); x.open('GET', '/game-z.json', false); x.send();
-    Module.rnZ = x.status === 200 ? JSON.parse(x.responseText) : { piece: 1, files: {} };
+    var z = { piece: 1, files: {} };
+    try {
+        var x = new XMLHttpRequest(); x.open('GET', '/game-z.json', false); x.send();
+        if (x.status === 200) z = JSON.parse(x.responseText);
+    } catch (e) {}
+    Module.rnZ = z;
     Module.rnZc = new Map();
     var files = new Map(), dirs = new Set();
     for (const [p, n] of Module.rnFiles.game) {
@@ -132,15 +136,24 @@ EM_JS(int, web_warm, (const char *real, double off, double n), {
     }
     return 1;
 });
-// A small text file of the site into out; its length, or -1 (RE-NFSU host/files.c web_text).
-EM_JS(int, web_text, (const char *url, char *out, int cap), {
+// A small text file of the site: fetch its UTF-8 byte length (or -1), then copy into a caller-sized buffer.
+EM_JS(int, web_text_fetch, (const char *url), {
     try {
+        var u = UTF8ToString(url >>> 0);
         var x = new XMLHttpRequest();
-        x.open('GET', UTF8ToString(url), false);
+        x.open('GET', u, false);
         x.send();
-        if (x.status !== 200) { err('files: ' + UTF8ToString(url) + ': HTTP ' + x.status); return -1; }
-        return stringToUTF8(x.responseText, out, cap);
-    } catch (e) { err('files: ' + UTF8ToString(url) + ': ' + e.message); return -1; }
+        if (x.status !== 200) { err('files: ' + u + ': HTTP ' + x.status); return -1; }
+        Module.rnLastText = x.responseText;
+        return lengthBytesUTF8(x.responseText);
+    } catch (e) { err('files: ' + UTF8ToString(url >>> 0) + ': ' + e.message); return -1; }
+});
+EM_JS(int, web_text_copy, (char *out, int cap), {
+    var s = Module.rnLastText || '';
+    Module.rnLastText = null;
+    out >>>= 0;
+    if (!out || cap <= 0) return 0;
+    return stringToUTF8(s, out, cap);
 });
 // Index of game/: lower-case path -> [real path, size]; directories too.
 EM_JS(double, web_lookup, (const char *rel, char *real, int realsz), {
@@ -445,11 +458,12 @@ static int timed_read(const char *real, uint64_t at, uint8_t *dst, uint32_t n) {
 }
 #endif
 #ifdef __EMSCRIPTEN__
-typedef struct { uint64_t key, blk, used; uint8_t *p; uint32_t len; int pre; } Block;   // pre: brought by a helper, not read by the guest yet
+enum BlkState { BLK_FREE, BLK_PREFETCHED, BLK_USED };
+typedef struct { uint64_t key, blk, used; uint8_t *p; uint32_t len; enum BlkState state; } Block;
 // Guest and helper threads (level_prefetch below) share blocks[]; a read of the cache, a copy out of a block and an insert run under
 // blk_mu, a request to the server never does (pattern of RE-NFSU host/files.c blk_mu, Blk pieces).
 static pthread_mutex_t blk_mu = PTHREAD_MUTEX_INITIALIZER;
-static int pre_count;                                  // blocks with pre set (under blk_mu)
+static int pre_count;                                  // BLK_PREFETCHED blocks (under blk_mu)
 static struct { uint64_t key, b0, b1; int on; } inflight[5];   // requests on their way (under blk_mu): 0-3 the helpers, 4 the guest
 static int in_flight(uint64_t key, uint64_t b) {
     for (int i = 0; i < 5; i++) if (inflight[i].on && inflight[i].key == key && b >= inflight[i].b0 && b <= inflight[i].b1) return 1;
@@ -458,6 +472,56 @@ static int in_flight(uint64_t key, uint64_t b) {
 static Block blocks[NBLOCKS];
 static uint64_t block_clock;
 static uint64_t path_key(const char *s) { uint64_t h = 1469598103934665603ull; for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull; return h; }
+// Open addressing under blk_mu; zero is empty, other entries are block indexes + 1.
+#define BLK_HASH_SIZE 1024u
+static uint16_t block_hash[BLK_HASH_SIZE];
+_Static_assert(NBLOCKS < BLK_HASH_SIZE, "block hash needs an empty slot");
+static unsigned block_bucket(uint64_t key, uint64_t b) {
+    uint64_t h = key ^ (b * 0x9e3779b97f4a7c15ull);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+    return (unsigned)(h ^ (h >> 31)) & (BLK_HASH_SIZE - 1);
+}
+static Block *block_find(uint64_t key, uint64_t b) {
+    unsigned h = block_bucket(key, b);
+    while (block_hash[h]) {
+        Block *c = &blocks[block_hash[h] - 1];
+        if (c->key == key && c->blk == b) return c;
+        h = (h + 1) & (BLK_HASH_SIZE - 1);
+    }
+    return NULL;
+}
+// The sole lifecycle writer. Free slots may retain their allocation for reuse.
+static void block_state(Block *c, enum BlkState state) {
+    if (c->state == state) return;
+    if (c->state == BLK_PREFETCHED) pre_count--;
+    switch (state) {
+    case BLK_FREE: {
+        unsigned hole = block_bucket(c->key, c->blk);
+        while (block_hash[hole] != (unsigned)(c - blocks + 1)) hole = (hole + 1) & (BLK_HASH_SIZE - 1);
+        // Shift entries whose probe path crosses the hole, including across the table's end.
+        unsigned h = (hole + 1) & (BLK_HASH_SIZE - 1);
+        while (block_hash[h]) {
+            Block *v = &blocks[block_hash[h] - 1];
+            unsigned home = block_bucket(v->key, v->blk);
+            if (((h - home) & (BLK_HASH_SIZE - 1)) >= ((h - hole) & (BLK_HASH_SIZE - 1))) {
+                block_hash[hole] = block_hash[h]; hole = h;
+            }
+            h = (h + 1) & (BLK_HASH_SIZE - 1);
+        }
+        block_hash[hole] = 0;
+        break;
+    }
+    case BLK_PREFETCHED: pre_count++; break;
+    case BLK_USED: break;
+    }
+    if (c->state == BLK_FREE) {
+        unsigned h = block_bucket(c->key, c->blk);
+        while (block_hash[h]) h = (h + 1) & (BLK_HASH_SIZE - 1);
+        block_hash[h] = (uint16_t)(c - blocks + 1);
+    }
+    c->state = state;
+}
 // One free or least recently used slot of the cache (limit: RN_FILECACHE_MB).
 static int cache_limit(void) {
     static int limit;
@@ -469,16 +533,12 @@ static Block *block_slot(int keep_pre) {
     Block *v = NULL;
     for (int i = 0; i < cache_limit(); i++) {
         Block *c = &blocks[i];
-        if (!c->p) return c;
-        if (keep_pre && c->pre) continue;
+        if (c->state == BLK_FREE) return c;
+        if (keep_pre && c->state == BLK_PREFETCHED) continue;
         if (!v || c->used < v->used) v = c;
     }
-    if (v && v->pre) { v->pre = 0; pre_count--; }
+    if (v) block_state(v, BLK_FREE);
     return v;
-}
-static Block *block_find(uint64_t key, uint64_t b) {
-    for (int i = 0; i < NBLOCKS; i++) if (blocks[i].p && blocks[i].key == key && blocks[i].blk == b) return &blocks[i];
-    return NULL;
 }
 // The block b of the file (BLOCK bytes, fewer at its end): from the cache, else one request; the least recently used one makes room.
 // Read-ahead: a miss on the block after the file's last miss doubles the run fetched in that one request (1, 2, 4 .. RA_MAX
@@ -487,10 +547,10 @@ static Block *block_find(uint64_t key, uint64_t b) {
 #define RA_MAX 16                  // 4 MB per request at most
 static Block *block_get(GFile *g, uint64_t b) {
     uint64_t key = path_key(g->real);
-    Block *c = block_find(key, b);
+    Block *c;
     for (;;) {      // a helper has this block on its way: wait for it, not a second request
         c = block_find(key, b);
-        if (c) { c->used = ++block_clock; if (c->pre) { c->pre = 0; pre_count--; } return c; }
+        if (c) { c->used = ++block_clock; block_state(c, BLK_USED); return c; }
         if (!in_flight(key, b)) break;
         pthread_mutex_unlock(&blk_mu); usleep(1000); pthread_mutex_lock(&blk_mu);
     }
@@ -515,6 +575,7 @@ static Block *block_get(GFile *g, uint64_t b) {
         uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
         memcpy(v->p, buf + k * BLOCK, len);
         v->key = key; v->blk = b + k; v->len = len; v->used = ++block_clock;
+        block_state(v, BLK_USED);
         if (!first) first = v;
     }
     if (first) first->used = ++block_clock;     // the block asked for is the newest
@@ -531,13 +592,15 @@ static Block *block_get(GFile *g, uint64_t b) {
 #define NPQ 4096
 static struct { char real[256]; uint64_t b0, b1; } pq[NPQ];
 static unsigned pq_head, pq_tail;  // under blk_mu
-static char hint_text[1 << 20];
 
 static void *pre_main(void *first) {
     files_load();                  // each worker has its own Module.rnUrls
     uint8_t *buf = malloc(PCHUNK * BLOCK);
     if (first) {
-        int n = web_text("/level_hint.tsv", hint_text, sizeof hint_text - 1);
+        int sz = web_text_fetch("/level_hint.tsv");
+        char *hint_text = sz >= 0 ? malloc((size_t)sz + 1) : NULL;
+        int n = hint_text ? web_text_copy(hint_text, sz + 1) : -1;
+        if (sz >= 0 && !hint_text) web_text_copy(NULL, 0);
         const char *lv = getenv("RN_LEVELHINT"), *ph = getenv("RN_LOWMEM") ? "phone" : "desktop";
         pthread_mutex_lock(&blk_mu);
         uint64_t kb = 0;
@@ -561,6 +624,7 @@ static void *pre_main(void *first) {
         }
         rn_log("files: level prefetch %s: %u requests, %u KB, budget %u KB", lv, pq_tail, (unsigned)kb, cache_limit() / 2 * (BLOCK >> 10));
         pthread_mutex_unlock(&blk_mu);
+        free(hint_text);
         for (int k = 1; k < NPRE && pq_tail; k++) {
             pthread_t t; pthread_attr_t a;
             pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);   // not the 16 MB default (build.py): 4 of them on a 640 MB phone
@@ -603,7 +667,8 @@ static void *pre_main(void *first) {
             if (!v->p && !(v->p = malloc(BLOCK))) break;
             uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
             memcpy(v->p, buf + k * BLOCK, len);
-            v->key = key; v->blk = b0 + k; v->len = len; v->used = ++block_clock; v->pre = 1; pre_count++;
+            v->key = key; v->blk = b0 + k; v->len = len; v->used = ++block_clock;
+            block_state(v, BLK_PREFETCHED);
         }
         inflight[slot].on = 0;
         pthread_mutex_unlock(&blk_mu);

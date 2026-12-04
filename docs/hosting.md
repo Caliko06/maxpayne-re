@@ -25,6 +25,7 @@ OWNER's go for that upload. Reference: RE-NFSU `docs/re/hosting.md`, live since 
 | 2 `assets` | `img/`, `gamefile/` (launcher art), `fonts/`, the rest | 114 | 89 MB | same | changed (`--checksum`) |
 | 3 `page` | `*.html`, `*.js`, `*.json`, `*.webmanifest` (notice.html included) | 26 | 0.8 MB | `Cache-Control: no-cache` | every time (`--ignore-times`): the header must reach unchanged bytes |
 | 4 `engine` | `out/maxpayne.wasm` ← the `.br` bytes | 1 | 125 MB raw / 14.8 MB sent | `no-cache`, `Content-Encoding: br`, `Content-Type: application/wasm` | every time |
+Pass `gamez` (2026-11-20): `game-z/<sha256>.gz`, the gzip pieces of the compressible game files (tools/build_public.py gzip_pieces, ~1.1 GB, 1890 objects), `Cache-Control: public, max-age=31536000, immutable`, `Content-Encoding: gzip`; new names only, before the page pass that carries `game-z.json`. Without it a page with `game-z.json` asks for pieces that 404.
 Local, never uploaded: `_headers` (R2 ignores Pages syntax; the headers are zone rules), the 37 `*.gz` twins (`tools/static_server.py` only), `out/maxpayne.wasm.br` (its bytes are pass 4).
 `/` is not an object: the URL rewrite rule serves `index.html`. The package has no `data-chunks/`; `--cdn` replaced them with the tree.
 Freshness check before an upload: `web/out/maxpayne.wasm` must be newer than every `host/*.c`, `*.h` and `tools/recomp/*` (2026-11-19 13:11 against 0 newer; only `web/gpu.js` and `web/telemetry.js` were, both page JS the wasm does not contain).
@@ -35,6 +36,14 @@ Upload 2026-11-19 (OWNER go: page only, the phone layout, commit 3efd715): `--on
 pass; --checksum sent only it), then a purge of https://maxpayne.cc/launcher.css: assets carry max-age=86400 and the edge kept the old copy.
 Found then: browsers get `max-age=14400` on the no-cache page files (Cloudflare Browser Cache TTL 4 h overrides the origin), so a
 returning visitor can run old scripts for up to 4 h after an upload; a fresh browser got the new page (MP_DEVICE phone).
+Upload 2026-12-04 15:07 UTC (OWNER go: page + engine): `--only page,engine` from `build/public-cdn` (game-z.json only drops
+SteamExe.exe; every piece it names was already live). Checks: `/` three headers, wasm 200 `br` 14.7 MB, Range 206, headless level from the domain.
+Upload 2026-12-04 ~17:13 UTC (OWNER go "Subelo": page + engine, commit 03224d2): no launcher, menu cursor 1:1; checks passed.
+Upload 2026-12-04 (OWNER go "HAzlo": page only, commits 9a27732 + 88e3898): every script carries ?v=<hash>; no checkpoint bar or F/N skip.
+Checks: `/` three headers, the page names ffwd.js?v=97a1912f90; fresh profile: no bar, click top-left + N + F move nothing. A profile
+that opened the site before still ran the old page (bar present): it clears when its cached index.html expires.
+Zone setting 2026-12-04 (OWNER go "Hazlo"): Browser Cache TTL 14400 -> 0 (respect origin), so the page's `no-cache` reaches the
+browser and an upload shows on the next load. Visitors who fetched before this keep their 4 h copy until it expires.
 ## Zone rules (dashboard > Rules)
 | Rule | Match | Action | Why |
 |---|---|---|---|

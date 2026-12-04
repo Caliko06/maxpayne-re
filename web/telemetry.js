@@ -280,3 +280,6 @@ function startTelemetry(M, t0, log, logLines) {
   log('telemetry: on (build/telemetry.ndjson), F8 = mark, F7 = live panel, F10 = download the session');
   return { packet: frame, event };
 }
+
+// ?debug=1 panel (web/debug.js), loaded only when asked so a player page carries nothing extra.
+if (new URLSearchParams(location.search).has('debug')) document.write('<script src="debug.js"><\/script>');

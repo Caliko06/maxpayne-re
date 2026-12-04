@@ -11,6 +11,16 @@ enum { A_CMD, A_VTX, A_IDX, A_UNI, A_BLOB, A_N };
 typedef struct { uint8_t *p; uint32_t n, cap; } Arena;
 static Arena arena[GPU_SLOTS][A_N];
 static int lowmem(void) { static int v = -1; if (v < 0) v = getenv("RN_LOWMEM") != NULL; return v; }
+int gpu_queued(void) {
+    static int limit;
+    if (!limit) {
+        const char *q = getenv("RN_GPU_QUEUED");
+        limit = lowmem() || (q && !strcmp(q, "1")) ? 1 : 2;
+        if (limit > GPU_QUEUED) limit = GPU_QUEUED;
+        if (limit < 1) limit = 1;
+    }
+    return limit;
+}
 static int cur;             // the slot the game fills
 
 // Only the slot being filled moves: the page reads the other one.
@@ -83,21 +93,26 @@ void gpu_submit(int present) {
     emscripten_futex_wake(&box.seq, 1);      // web/gpu.js waits on seq: without this the page never runs the packet
 }
 int gpu_screen_free(void) {
-    return __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST) + 1 - __atomic_load_n(&box.shown, __ATOMIC_SEQ_CST) < GPU_QUEUED;
+    uint32_t q = (uint32_t)gpu_queued();
+    return __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST) - __atomic_load_n(&box.shown, __ATOMIC_SEQ_CST) < (q > 1 ? q - 1 : 1);
 }
 // The slot the game fills next is free once the page finished the packet before the one it reads; the Present the game
 // waits for the screen to take a frame (box.shown): CreateDevice asks for PresentationInterval 1, D3D's own wait.
-double gpu_wait(void) {
-    uint32_t n = __atomic_load_n(&box.seq, __ATOMIC_SEQ_CST), f = __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST);
+void gpu_wait_slot(void) {
+    uint32_t n = __atomic_load_n(&box.seq, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t d = __atomic_load_n(&box.done, __ATOMIC_SEQ_CST);
         if (n - d < GPU_SLOTS) break;
         emscripten_futex_wait(&box.done, d, 100);
     }
+}
+double gpu_wait(void) {
+    uint32_t f = __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST);
+    gpu_wait_slot();
     double t0 = emscripten_get_now(), warned = 0;      // from here on the game waits for the screen, not for the page
     for (;;) {
         uint32_t s = __atomic_load_n(&box.shown, __ATOMIC_SEQ_CST);
-        if (f - s < GPU_QUEUED) break;
+        if (f - s < (uint32_t)gpu_queued()) break;
         emscripten_futex_wait(&box.shown, s, 100);
         // No halt: a level load keeps the page busy for 9-42 s. Say it once per 30 s so a stuck page is not a silent mute (#18).
         if (emscripten_get_now() - t0 >= warned + 30000) { warned += 30000; fprintf(stderr, "WARN gpu_wait: the page has not shown a frame for %d s\n", (int)(warned / 1000)); }
@@ -523,6 +538,7 @@ void gpu_submit(int present) {
     for (int k = 0; k < A_N; k++) arena[cur][k].n = 0;
 }
 int gpu_screen_free(void) { return 1; }
+void gpu_wait_slot(void) {}
 double gpu_wait(void) { return 0; }
 void gpu_wait_read(void) {}
 

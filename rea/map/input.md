@@ -14,7 +14,7 @@ Every address is a rebased VA of MaxPayne.exe.
    (lX,lY,lZ,buttons[8], button down = bit 7); GetDeviceData with 16-byte entries; both devices Acquire OK every frame
    (a failed mouse Acquire skips the whole mouse update); GetDeviceData must return 0 (DI_BUFFEROVERFLOW 1 makes the game
    reset all key edges and retry). Wheel granularity 120 (GetProperty 3, offset 8). No joystick (object stays null).
-3. Menu cursor is 640x480 virtual units, +1.25 units per DirectInput count (any render size). For 1:1 browser tracking
+3. Menu cursor is 640x480 virtual units (floats at menu sprite +0x188/+0x18c), counts x frame time x 500 (0x6313e0). Web sets it absolute (host/gamestate.c, input_menu_abs) since 2026-12-04. For 1:1 browser tracking
    send counts = movement_px * 640 / (render_w * 1.25). The menu cursor uses mouse button 0; the keyboard path is the typed-key ring (section 4), now on W/A/S/D/Space/Q (patches.py).
 4. Gameplay look = DirectInput counts x (slider*1.4+0.1) x 0.0025, smoothed per frame; counts are positive down/right.
 5. Win32: WM_ACTIVATEAPP(active) must be sent (0x40d270 -> acquire all / unacquire all). WM_SETCURSOR must end in SetCursor(0)
@@ -131,7 +131,7 @@ Every address is a rebased VA of MaxPayne.exe.
   lParam bits: 0-15 repeat, 16-23 scancode, 24 extended, 30 previous state, 31 transition (0 = press).
 
 ## 4. Menu keyboard (CORRECTED 2026-11-02: the retail menu always had a keyboard; an earlier note here said it had none)
-- Menu mode (vtable 0x7d4670): update slot 14 = FUN_006313e0. The mode's own OnKey slot 18 = 0x60dec0 is `xor al,al; ret 8`, but the update
+- Menu mode (vtable 0x7d4670 in the map; 0x7cc500 read at run time 2026-12-04, host/gamestate.c uses mode_of 1): update slot 14 = FUN_006313e0. The mode's own OnKey slot 18 = 0x60dec0 is `xor al,al; ret 8`, but the update
   does not need it: for each typed key (ring, VK + char) it calls OnKey and then the MENU CONTAINER FUN_006354e0(vk, char) on obj+0x8e.
   Mouse: cursor += counts*0.0025*500 (1.25 units), clamp 0..640 / 0..480 (0x7ce990/0x7ce98c), click = button 0 -> FUN_00635810 (hit test
   per item, vtable +0x2c; sets the focus index obj+0x2e). Per frame FUN_00635be0 clears every item's focus flag (item vtable +0x34(0)) and

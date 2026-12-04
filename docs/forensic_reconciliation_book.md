@@ -9,10 +9,11 @@
 
 ## Governing Default Principles (`AGENTS.md`)
 
-Every reconciliation patch was gated against the two mandatory default principles before touching code:
+Every reconciliation patch is gated against the mandatory default principles before touching code:
 
 1. **Dual Layout Principle (OWNER 2026-11-19):** Every UI/input/video change is designed and verified for **both** desktop and phone (device-detected).
 2. **Mandatory Phone Light Version (OWNER 2026-11-20):** A phone **always** plays the light version — original 2001 textures (no HD pack), 640 MB low memory (`RN_GUEST_MB=448`, `RN_MAXTEX=1024`, `RN_LOWMEM=1`), and a hard **30 fps** cap that no video option (such as Gamma) may defeat.
+3. **Multi-Version / Multi-Platform Complementation (OWNER 2026-11-21):** Never bias RE, architecture, mobile UX, or asset/memory budgets to a single exe/version (PC 2001 v1.05). Actively complement with other official Max Payne releases/platforms (Max Payne Mobile iOS/Android, Xbox, PS2, Mac OS X, PC v1.00/Mod Tools, localized builds) whenever they provide cleaner symbols, native mobile/controller ergonomics, lighter asset footprints, or independent engine/bug cross-checks.
 
 ---
 

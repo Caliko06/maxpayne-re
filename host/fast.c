@@ -14,6 +14,7 @@ void f_1043a907(Ctx *c);
 void f_10210920(Ctx *c);
 void f_1020a080(Ctx *c);
 void f_1020d570(Ctx *c);
+void f_1020d0f0(Ctx *c);
 void f_102045e0(Ctx *c);
 void f_1020b370(Ctx *c);
 void f_10203be0(Ctx *c);
@@ -338,6 +339,81 @@ int rn_jpeg_idct(Ctx *c) {
         return 1;
     }
     guest_ret(c, 12);
+    return 1;
+}
+
+/* BRIDGE: comic JPEG chroma expansion, grphmfc 0x1020d0f0. */
+// libjpeg h2v1_fancy_upsample: the comic JPEGs are 4:2:2. Expand their chroma with the original
+// triangle filter, including its alternating +1/+2 rounding and edge pixels (0x1020d12f..0x1020d196).
+// fastcall ecx = cinfo, edx = component; input row pointers, &output row pointers on the stack, ret 8.
+typedef uint8_t JBytes8 __attribute__((vector_size(8)));
+typedef uint16_t JWords8 __attribute__((vector_size(16)));
+static void jpeg_h2v1_row(const uint8_t *restrict s, uint8_t *restrict d, uint32_t w) {
+    d[0] = s[0];                                      // 0x1020d131
+    d[1] = (3 * s[0] + s[1] + 2) >> 2;               // 0x1020d13c
+    uint32_t x = 1;
+    // Eight triangle-filter taps at once; 3*255+255+2 fits a 16-bit lane exactly.
+    for (; x + 8 <= w - 1; x += 8) {
+        JBytes8 prev, mid, next;
+        memcpy(&prev, s + x - 1, 8); memcpy(&mid, s + x, 8); memcpy(&next, s + x + 1, 8);
+        JWords8 m = __builtin_convertvector(mid, JWords8) * 3;
+        JBytes8 left = __builtin_convertvector((m + __builtin_convertvector(prev, JWords8) + 1) >> 2, JBytes8);
+        JBytes8 right = __builtin_convertvector((m + __builtin_convertvector(next, JWords8) + 2) >> 2, JBytes8);
+        uint8_t pair __attribute__((vector_size(16))) = __builtin_shufflevector(left, right, 0,8,1,9,2,10,3,11,4,12,5,13,6,14,7,15);
+        memcpy(d + 2 * x, &pair, 16);
+    }
+    for (; x < w - 1; x++) {
+        d[2 * x] = (3 * s[x] + s[x - 1] + 1) >> 2;   // 0x1020d163
+        d[2 * x + 1] = (3 * s[x] + s[x + 1] + 2) >> 2; // 0x1020d171
+    }
+    d[2 * w - 2] = (3 * s[w - 1] + s[w - 2] + 1) >> 2; // 0x1020d18a
+    d[2 * w - 1] = s[w - 1];                         // 0x1020d196
+}
+int rn_jpeg_h2v1(Ctx *c) {
+    static int check = -1, inside;
+    if (check < 0) check = getenv("RN_FASTCHECK") != NULL;
+    if (inside) return 0;
+    uint32_t sp = c->r[ESP], ci = c->r[ECX], comp = c->r[EDX];
+    if (!guest_ok(c, sp, 12) || !guest_ok(c, ci + 0x12a, 4) || !guest_ok(c, comp + 0x28, 4)) return 0;
+    uint32_t rows = ld(c, ci + 0x12a, 4) /* 0x1020d100 */, w = ld(c, comp + 0x28, 4) /* 0x1020d149 */;
+    uint32_t ip = ld(c, sp + 4, 4), op = ld(c, sp + 8, 4);
+    if (!rows || rows > 64 || w < 3 || w > (1u << 26) || !guest_ok(c, op, 4)) return 0;
+    uint32_t out = ld(c, op, 4);
+    if (!guest_ok(c, ip, rows * 4ull) || !guest_ok(c, out, rows * 4ull)) return 0;
+    for (uint32_t r = 0; r < rows; r++) {
+        uint32_t d = ld(c, out + r * 4, 4);
+        if (!guest_ok(c, d, w * 2ull) || overlap(d, w * 2ull, ip, rows * 4ull) || overlap(d, w * 2ull, out, rows * 4ull)
+            || overlap(d, w * 2ull, ci, 0x12e) || overlap(d, w * 2ull, comp, 0x2c)
+            || overlap(d, w * 2ull, op, 4) || overlap(d, w * 2ull, sp - 0x20ull, 0x2c)) return 0;
+        for (uint32_t i = 0; i < rows; i++) {
+            uint32_t s = ld(c, ip + i * 4, 4);
+            if (!guest_ok(c, s, w) || overlap(d, w * 2ull, s, w)) return 0;
+        }
+    }
+    size_t n = (size_t)w * 2 * rows;
+    uint8_t *want = check ? malloc(n) : NULL;
+    if (check && !want) return 0;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *restrict s = c->mem + ld(c, ip + r * 4, 4);
+        uint8_t *restrict d = want ? want + (size_t)r * w * 2 : c->mem + ld(c, out + r * 4, 4);
+        jpeg_h2v1_row(s, d, w);
+    }
+    if (want) {
+        static unsigned calls, bad;
+        inside = 1; f_1020d0f0(c); inside = 0;
+        int diff = 0;
+        for (uint32_t r = 0; r < rows; r++)
+            diff |= memcmp(want + (size_t)r * w * 2, c->mem + ld(c, out + r * 4, 4), (size_t)w * 2) != 0;
+        calls++; bad += diff;
+        if (diff || calls % 1024 == 1) rn_log("fastcheck h2v1: %u calls, %u differ (width %u)", calls, bad, w);
+        free(want);
+        return 1;
+    }
+    c->r[EAX] = ci; c->r[ECX] = c->r[EDX] = rows;     // 0x1020d199..0x1020d1a4
+    c->cf = sp < 8; c->zf = sp == 0; c->sf = sp >> 31; // flags of add esp,8 (0x1020d1b0)
+    c->of = sp >= 0x80000000u && sp < 0x80000008u;
+    c->af = ((sp - 8) ^ 8 ^ sp) >> 4 & 1; c->pf = par(sp);
+    guest_ret(c, 8);
     return 1;
 }
 

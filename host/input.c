@@ -144,6 +144,15 @@ static uint32_t ring[8 + RING];
 EMSCRIPTEN_KEEPALIVE uint32_t rn_input_ring(void) { return (uint32_t)(uintptr_t)ring; }
 // [5] = 1 while the game holds the mouse exclusively (DISCL_EXCLUSIVE, acquired): web/input.js hides the page cursor and locks the pointer.
 void input_exclusive(int on) { __atomic_store_n(&ring[5], (uint32_t)on, __ATOMIC_RELEASE); }
+// [6] = 1 + x*16, [7] = y*16: where the page's pointer is in the menu's 640x480 space (web/input.js, menu mode only).
+// The game's own cursor is set there (host/gamestate.c), so the two never drift: the menu moves its cursor by counts
+// x frame time x 500 (0x6313e0), which no fixed count scale tracks. Taken once per write; 0 = no new position.
+int input_menu_abs(float *x, float *y) {
+    uint32_t ax = __atomic_exchange_n(&ring[6], 0, __ATOMIC_ACQ_REL);
+    if (!ax) return 0;
+    *x = (float)(ax - 1) / 16.f; *y = (float)__atomic_load_n(&ring[7], __ATOMIC_ACQUIRE) / 16.f;
+    return 1;
+}
 void input_poll(void) {
     uint32_t head = __atomic_load_n(&ring[0], __ATOMIC_ACQUIRE), tail = ring[1];
     for (; tail != head; tail++) {
@@ -160,6 +169,7 @@ void input_poll(void) {
 }
 #else
 void input_exclusive(int on) { (void)on; }
+int input_menu_abs(float *x, float *y) { (void)x; (void)y; return 0; }
 typedef struct { uint64_t at_us; uint8_t dik; } Tap;
 static Tap taps[256];
 static int ntaps, script_read;

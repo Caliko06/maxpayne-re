@@ -150,13 +150,81 @@ uint32_t guest_alloc(uint32_t size) {
 }
 
 // ---- VirtualAlloc: 64 KB granularity, top down from the end of guest memory --------------------
-typedef struct { uint32_t base, size, commit, protect; } Region;
+typedef struct { uint32_t base, size, commit, protect; int free; } Region;
 static Region regions[4096];
 static int nregions;
 static Region *region_at(uint32_t a) {
     for (int k = 0; k < nregions; k++)
-        if (a >= regions[k].base && a < regions[k].base + regions[k].size) return &regions[k];
+        if (!regions[k].free && a >= regions[k].base && a < regions[k].base + regions[k].size) return &regions[k];
     return NULL;
+}
+static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t prot) {
+    if (!sz) return 0;
+    int best = -1;
+    for (int k = 0; k < nregions; k++)
+        if (regions[k].free && regions[k].size >= sz && (best < 0 || regions[k].size < regions[best].size))
+            best = k;
+    if (best >= 0) {
+        Region *r = &regions[best];
+        uint32_t base = r->base;
+        if (r->size > sz && nregions < 4096) {
+            r->base += sz;
+            r->size -= sz;
+            regions[nregions++] = (Region){base, sz, commit, prot, 0};
+        } else {
+            r->free = 0;
+            r->commit = commit;
+            r->protect = prot;
+            sz = r->size;
+        }
+        memset(G(base), 0, sz);
+        return base;
+    }
+    if (nregions == 4096 || sz >= vtop - brk_ptr) return 0;
+    vtop -= sz;
+    regions[nregions++] = (Region){vtop, sz, commit, prot, 0};
+    heap_peak(c);
+    memset(G(vtop), 0, sz);
+    return vtop;
+}
+static void region_release(Region *r) {
+    int idx = (int)(r - regions);
+    r->free = 1;
+    r->commit = 0;
+    for (;;) {
+        int merged = 0;
+        for (int k = 0; k < nregions; k++) {
+            if (k == idx || !regions[k].free) continue;
+            if (regions[k].base + regions[k].size == regions[idx].base) {
+                regions[idx].base = regions[k].base;
+                regions[idx].size += regions[k].size;
+            } else if (regions[idx].base + regions[idx].size == regions[k].base) {
+                regions[idx].size += regions[k].size;
+            } else {
+                continue;
+            }
+            int last = --nregions;
+            if (k != last) {
+                regions[k] = regions[last];
+                if (idx == last) idx = k;
+            }
+            merged = 1;
+            break;
+        }
+        if (!merged) break;
+    }
+    for (;;) {
+        int popped = 0;
+        for (int k = 0; k < nregions; k++) {
+            if (regions[k].free && regions[k].base == vtop) {
+                vtop += regions[k].size;
+                regions[k] = regions[--nregions];
+                popped = 1;
+                break;
+            }
+        }
+        if (!popped) break;
+    }
 }
 
 // ---- handles ---------------------------------------------------------------------------------
@@ -534,30 +602,21 @@ static uint32_t VirtualAlloc_(Ctx *c) {
         return 0;
     }
     uint32_t sz = (size + 0xffffu) & ~0xffffu;
-    if (!sz || nregions == 4096 || sz >= vtop - brk_ptr) { set_error(c, ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    vtop -= sz;
-    regions[nregions++] = (Region){vtop, sz, (type & 0x1000) != 0, prot};
-    heap_peak(c);
-    memset(G(vtop), 0, sz);
-    return vtop;
+    uint32_t base = virtual_alloc_mem(c, sz, (type & 0x1000) != 0, prot);
+    if (!base) { set_error(c, ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    return base;
 }
 uint32_t virtual_reserve(Ctx *c, uint32_t size) {
     if (!size) return 0;
     uint32_t sz = (size + 0xffffu) & ~0xffffu;
-    if (!sz || nregions == 4096 || sz >= vtop - brk_ptr) return 0;
-    vtop -= sz;
-    regions[nregions++] = (Region){vtop, sz, 1, 4};
-    heap_peak(c);
-    memset(G(vtop), 0, sz);
-    return vtop;
+    return virtual_alloc_mem(c, sz, 1, 4);
 }
 static uint32_t VirtualFree_(Ctx *c) {
     uint32_t addr = ARG(0), type = ARG(2);
     Region *r = region_at(addr);
     if (!r) { set_error(c, 487); return 0; }
-    if (type & 0x8000) {        // MEM_RELEASE: the address space stays used (no reuse yet)
-        r->commit = 0;
-    }
+    if (type & 0x8000) region_release(r);
+    else if (type & 0x4000) r->commit = 0;
     return 1;
 }
 static uint32_t VirtualQuery_(Ctx *c) {
@@ -1089,7 +1148,11 @@ static uint32_t MapViewOfFile_(Ctx *c) {
     if (gf_read(m->gf, off, (uint8_t *)G(p), n) < 0) { rn_halt(c, "MapViewOfFile: I/O error"); return 0; }
     return p;
 }
-static uint32_t UnmapViewOfFile_(Ctx *c) { (void)c; return 1; }   // address space is not reused (VirtualFree)
+static uint32_t UnmapViewOfFile_(Ctx *c) {
+    Region *r = region_at(ARG(0));
+    if (r && r->base == ARG(0)) region_release(r);
+    return 1;
+}
 
 static uint32_t SetFilePointer_(Ctx *c) {
     Handle *h = get_handle(ARG(0));
@@ -1115,7 +1178,7 @@ static uint32_t CloseHandle_(Ctx *c) {
     Handle *h = get_handle(hv);
     if (!h) { set_error(c, ERROR_INVALID_HANDLE); return 0; }
     if (h->kind == H_FILE || h->kind == H_MAPPING) gf_close(h->gf);
-    if (h->kind == H_MUTEX) threads_close_handle(hv);
+    if (h->kind == H_MUTEX || h->kind == H_THREAD) threads_close_handle(hv);
     if (h->dir) closedir(h->dir);
     h->kind = H_FREE;
     return 1;

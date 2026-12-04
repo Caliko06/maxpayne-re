@@ -146,7 +146,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         size = path.stat().st_size
         body, enc = path, None
         # Piece offsets refer to decoded game bytes; each piece is an entire gzip HTTP representation.
-        if path.suffix == '.gz' and path.parent.name == 'data-chunks':
+        if path.suffix == '.gz' and path.parent.name in ('data-chunks', 'game-z'):
             enc = 'gzip'
         elif not self.headers.get('Range'):
             accepted = self.headers.get('Accept-Encoding', '')
@@ -174,7 +174,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Content-Length', str(b - a + 1))
         self.send_header('X-Raw-Length', str(size))
         self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('Cache-Control', 'public, max-age=31536000, immutable' if path.parent.name == 'data-chunks' else
+        self.send_header('Cache-Control', 'public, max-age=31536000, immutable' if path.parent.name in ('data-chunks', 'game-z') else
                          'public, max-age=86400' if route.startswith('/game/') else 'no-cache')   # R2's game pass header
         self.send_header('Accept-Ranges', 'bytes')
         if enc:
