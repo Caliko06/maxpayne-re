@@ -1,18 +1,27 @@
 # Max Payne in the browser
 
-Max Payne (PC, 2001, v1.05) running in Chrome and Safari, on desktop and phone — no x86 emulator. All **10 PE binaries** (`MaxPayne.exe`, 5 Remedy MAX-FX engine DLLs, and 4 Visual C++ 6.0 runtime DLLs — **68,234 functions total, 0 failed**) are statically recompiled from x86/x87/MMX to C and compiled to a **14.5 MB Brotli-11 WebAssembly** module (`maxpayne.wasm.br`). `host/` (12,936 LoC C) and `web/` (7,848 LoC JS/HTML) stand in for Windows, Direct3D 8, DirectInput 8, and DirectSound 8.
+**Play it: [maxpayne.cc](https://maxpayne.cc)**. The original Max Payne (PC, 2001) in Chrome or Safari, on desktop or phone.
+No download, no install, no emulator: the page opens straight into the game's own main menu. Full story with the
+graphic-novel panels, bullet time, shootdodge, painkillers, music and voices, and saves that survive a page reload.
 
-- **Live:** [maxpayne.cc](https://maxpayne.cc)
-- **Technical write-up:** [Max Payne in a browser tab](https://angelmiranda.dev/updates/max-payne-in-the-browser/)
-- **Post-ship audit:** [Forensic Reconciliation Book](docs/forensic_reconciliation_book.md) ([web edition](https://angelmiranda.dev/updates/max-payne-reconciliations/))
+![The game's own main menu, in the browser](docs/screens/menu.jpg)
+
+| Part I: the fire escape | Part III: the garage |
+|---|---|
+| ![Fire escape](docs/screens/fire-escape.jpg) | ![Garage](docs/screens/garage.jpg) |
+| **Part III: the warehouse** | **Desktop: a comic page** |
+| ![Warehouse](docs/screens/warehouse.jpg) | ![Comic page](docs/screens/desktop-comic.jpg) |
 
 ![Phone: a level with the touch controls](docs/screens/phone-play.jpg)
 
-| Launcher: chapters | Desktop: a comic page |
-|---|---|
-| ![Chapters](docs/screens/chapters.jpg) | ![Comic page](docs/screens/desktop-comic.jpg) |
+- **Technical write-up:** [Max Payne in a browser tab](https://angelmiranda.dev/updates/max-payne-in-the-browser/)
+- **Post-ship audit:** [Forensic Reconciliation Book](docs/forensic_reconciliation_book.md) ([web edition](https://angelmiranda.dev/updates/max-payne-reconciliations/))
 
-## Architecture
+## How it works
+
+All **10 PE binaries** (`MaxPayne.exe`, 5 Remedy MAX-FX engine DLLs, and 4 Visual C++ 6.0 runtime DLLs, **68,234 functions total, 0 failed**) are statically recompiled from x86/x87/MMX to C and compiled to a **14.5 MB Brotli-11 WebAssembly** module (`maxpayne.wasm.br`). `host/` (12,936 LoC C) and `web/` (7,848 LoC JS/HTML) stand in for Windows, Direct3D 8, DirectInput 8, and DirectSound 8.
+
+### Architecture
 
 ```text
 10 PE binaries (MaxPayne.exe + 5 MAX-FX DLLs + 4 VC++ 6.0 DLLs)
@@ -57,7 +66,7 @@ Max Payne (PC, 2001, v1.05) running in Chrome and Safari, on desktop and phone �
 
 - `tools/recomp/`: static recompiler (`images.py`, `frontend.py`, `lift.py`, `build.py`, `patches.py`) and Unicorn oracle (`difftest.py`).
 - `host/`: C runtime replacing Win32, D3D8, SM1→WGSL, DInput8, DSound8, pthreads, RAS/OPFS I/O, widescreen hooks, and `RN_FASTCHECK` fast paths.
-- `web/`: browser frontend (launcher, WebGPU backend, AudioWorklet, OPFS Worker, touch HUD, telemetry).
+- `web/`: browser frontend (WebGPU backend, AudioWorklet, OPFS Worker, touch HUD, telemetry).
 - `rea/map/`: reverse engineering notes per subsystem (addresses and decisions).
 - `docs/hosting.md`: Cloudflare R2 static hosting contract (`COOP`/`COEP`/`CORP`).
 - `docs/forensic_reconciliation_book.md`: 5-layer, 4-wave post-ship forensic audit (89 named findings, 36 files).
