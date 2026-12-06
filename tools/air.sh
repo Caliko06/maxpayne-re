@@ -1,6 +1,6 @@
 #!/bin/bash
 # Offload heavy builds, browser E2E, and sweeps to a second machine over ssh so the main one stays responsive.
-# The machine comes from tools/air.env (gitignored): AIR_HOST=user@host, optional AIR_KEY, AIR_REPO, AIR_GAME.
+# The machine comes from tools/local.env (gitignored): AIR_HOST=user@host, optional AIR_KEY, AIR_REPO, AIR_GAME.
 # Usage:
 #   tools/air.sh status
 #   tools/air.sh sync
@@ -13,8 +13,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-if [ -f "$ROOT/tools/air.env" ]; then . "$ROOT/tools/air.env"; fi
-AIR_HOST="${AIR_HOST:?set AIR_HOST=user@host in tools/air.env}"
+if [ -f "$ROOT/tools/local.env" ]; then . "$ROOT/tools/local.env"; fi
+AIR_HOST="${AIR_HOST:?set AIR_HOST=user@host in tools/local.env}"
 AIR_KEY="${AIR_KEY:-$HOME/.ssh/id_ed25519}"
 AIR_REPO="${AIR_REPO:-mp/repo}"
 AIR_REPO="${AIR_REPO#\~/}"

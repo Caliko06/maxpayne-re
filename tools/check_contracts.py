@@ -7,8 +7,11 @@ Checks consistency across:
   3. Asset-skip parity across web/opfs.js, host/files.c, tools/build_public.py
   4. Publish/deploy owner gates and required public assets
   5. HANDOFF/gitignore hygiene and syntax (node --check + py_compile + inline scripts)
+  6. opsec: no home paths, private IPs, tokens/keys or words of the gitignored private/opsec-words.txt in tracked files
+  7. docs: every repo path cited in AGENTS.md, README.md, docs/*.md, rea/map/README.md exists
 
-Usage: python3 tools/check_contracts.py [--strict-fresh]
+Usage: python3 tools/check_contracts.py [--strict-fresh] [--only opsec,docs,...] [--root <git dir>]
+The pre-commit hook (tools/githooks) runs --only opsec,docs; tools/publish_snapshot.sh runs --only opsec on the snapshot.
 """
 import argparse
 import ast
@@ -778,18 +781,61 @@ process.stdout.write(JSON.stringify({{ phone: run('phone'), desktop: run('deskto
         fail("web/gpu.js:405", "missing WGSL bgra swizzle fallback for unorm8x4-bgra")
 
 
+OPSEC_RE = (r"/Users/[A-Za-z]|/home/[a-z]"                                    # a home path names its user
+            r"|(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}($|[^0-9.])"  # tailnet / LAN IPs
+            r"|gh[pousr]_[A-Za-z0-9]{20}|github_pat_|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|xox[bp]-")
+
+
+def check_opsec(root):
+    words = ROOT / "private/opsec-words.txt"   # gitignored: the maintainer's real name, emails, hosts (never committed)
+    pats = [OPSEC_RE]
+    if words.exists():
+        pats += [re.escape(w.strip()) for w in words.read_text().splitlines() if w.strip() and not w.startswith("#")]
+    r = subprocess.run(["git", "-C", str(root), "grep", "-nIiE", "|".join(f"({p})" for p in pats), "--", ".", ":!tools/check_contracts.py"], capture_output=True, text=True)
+    for line in r.stdout.splitlines()[:20]:
+        loc, _, rest = line.partition(":")
+        num, _, text = rest.partition(":")
+        fail(f"{loc}:{num}", f"opsec: personal or secret data in a tracked file: {text.strip()[:100]}")
+    if not words.exists():
+        warn("private/opsec-words.txt:1", "missing: names and emails are not checked (one word per line, gitignored)")
+
+
+DOC_PATH = re.compile(r"(?<![\w/.~-])((?:tools|host|web|census|rea|docs)/[A-Za-z0-9_./-]+)")
+
+
+def check_docs():
+    docs = [ROOT / "AGENTS.md", ROOT / "README.md", ROOT / "rea/map/README.md", *sorted((ROOT / "docs").glob("*.md"))]
+    for d in docs:
+        if d.name == "forensic_reconciliation_book.md":   # a dated audit: it names files that were later removed
+            continue
+        for n, line in enumerate(d.read_text().splitlines(), 1):
+            for m in DOC_PATH.finditer(line):
+                p = m.group(1).rstrip(".,:;)")
+                if not (ROOT / p).exists():
+                    fail(f"{d.relative_to(ROOT)}:{n}", f"docs: cites {p}, which does not exist")
+
+
+CHECKS = {
+    "memory": None, "telemetry": check_telemetry_contract, "assets": check_asset_skip_parity,
+    "editions": check_edition_and_mobile_contracts, "pool": check_thread_pool_contract,
+    "publish": check_publish_gates, "hygiene": check_hygiene_and_syntax, "opsec": None, "docs": check_docs,
+}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--strict-fresh", action="store_true", help="fail if web/out/maxpayne.wasm(.br) is missing or older than host/recomp sources")
+    ap.add_argument("--only", default=",".join(CHECKS), help="comma list of: " + ",".join(CHECKS))
+    ap.add_argument("--root", type=Path, default=ROOT, help="git checkout the opsec check reads (default: this repo)")
     args = ap.parse_args()
 
-    check_memory_contract(args.strict_fresh)
-    check_telemetry_contract()
-    check_asset_skip_parity()
-    check_edition_and_mobile_contracts()
-    check_thread_pool_contract()
-    check_publish_gates()
-    check_hygiene_and_syntax()
+    for name in args.only.split(","):
+        if name == "memory":
+            check_memory_contract(args.strict_fresh)
+        elif name == "opsec":
+            check_opsec(args.root)
+        else:
+            CHECKS[name]()
 
     for w in WARNINGS:
         print(w, file=sys.stderr)

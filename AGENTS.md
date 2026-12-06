@@ -3,6 +3,12 @@
 Rules for anyone, human or coding agent, working in this repository. If `AGENTS.local.md` exists, read it too: it holds
 the maintainer's own machines, workers and publishing targets, and it wins over this file where they differ.
 
+## First minute
+- `git config core.hooksPath tools/githooks` once per clone: pre-commit runs `tools/check_contracts.py --only opsec,docs`
+  (no personal data, secrets or dead doc paths in tracked files); post-checkout links the gitignored setup into new worktrees.
+- Gitignored, per machine: `AGENTS.local.md`, `CLAUDE.local.md`, `tools/local.env` (offload host, public repo),
+  `private/` (`private/opsec-words.txt`: names and emails the opsec check refuses).
+
 ## Goal
 Anyone opens a link and plays their own copy of Max Payne (PC 2001, v1.05) complete (Prologue, Parts I-III, final boss,
 credits) in Chrome and Safari, desktop and phone (iPhone Safari, Android Chrome), in English: 50 fps without stutter,
@@ -30,8 +36,12 @@ Current state and directions that were dropped: HANDOFF.md.
   one. Delete the path a new one replaces.
 - Dev web builds use `RN_BR=0` (Brotli q11 costs minutes); `RN_BR=11` for a build people play or any public upload.
   Bound every run (`RN_SECS`) and its output. Runs are not deterministic: compare by events, not by second.
-- Expensive traps: editing any `host/*.h` recompiles every web object (minutes instead of seconds); `part3_level7` at
-  30 fps phone pacing runs over 540 s through the ending and credits.
+- Traps that cost time before:
+  - editing, adding or removing any `host/*.h` recompiles every web object and makes the shipped wasm stale for
+    `--strict-fresh` (build.py stamps `host/*.c`, `host/*.h`, `census/fn/*`, `build/img/*`);
+  - `part3_level7` at 30 fps phone pacing runs over 540 s through the ending and credits;
+  - `git add` / `git rm` with one bad path (deleted, modified) stage nothing at all: stage explicit paths, read the status;
+  - a file with 0 references by name can still be live: census/fn/* is read by pattern, web files by `?v=` URLs.
 
 ## Which check can fail
 Run the first row the change can break, once.
@@ -51,7 +61,7 @@ Run the first row the change can break, once.
 - Setup and first build: README.md "Build it yourself" (images.py, then frontend.py per image, then build.py).
 - Build: `.venv/bin/python tools/recomp/build.py native` (bench) or `... build.py web` (needs emsdk).
 - Offload to a second machine over ssh: `tools/air.sh status | sync | build-web [--br 0|11] [--pull] | pull | test-e2e [--port 5196] | sweep <args...> | webgate "<query>" [secs] [port] | run <cmd...>`.
-  The machine comes from `tools/air.env` (gitignored, `AIR_HOST=user@host`). Worktrees share its repo: serialize builds.
+  The machine comes from `tools/local.env` (gitignored, `AIR_HOST=user@host`). Worktrees share its repo: serialize builds.
 - Serve: `python3 tools/serve.py <game dir> 5181`. Tests use another port with an empty `save-<port>/`.
 - Web gate: `node tools/webgate.mjs http://127.0.0.1:5186/ 120 build/webgate.png`. Its `gateStop` is the one list of
   gate lines (STOP, abort, JS error or rejection, failed save, refused pipeline, pool exceeded); webgate,
@@ -81,6 +91,7 @@ Run the first row the change can break, once.
 | Contract gate & compact E2E | tools/check_contracts.py, tools/test_compact_e2e.mjs |
 | Crash reports & analytics | tools/crash/{worker.js,deploy.sh,test_worker.mjs}, tools/analytics/{pull,phases,compare,cf_traffic}.py |
 | Public package & hosting | tools/build_public.py --cdn, tools/upload_r2.py, docs/hosting.md, web/notice.html |
+| Public source repo | tools/publish_snapshot.sh: HEAD -> one commit in a separate public clone, opsec-checked; push needs the owner's go |
 
 ## Code
 - Match the surrounding code. Short comments say why. Every value from the original carries its address (/* 0xADDR */).
@@ -105,4 +116,4 @@ Run the first row the change can break, once.
   Kill only processes you started, never by name.
 - Game files, saves and anything derived from the game install stay out of git.
 - No personal data in the repository: no real names, home paths, private hosts or IPs, keys or tokens. Machine
-  details go in gitignored files (AGENTS.local.md, tools/air.env, `~/.config/...`).
+  details go in gitignored files (AGENTS.local.md, tools/local.env, `~/.config/...`). The pre-commit hook enforces it.

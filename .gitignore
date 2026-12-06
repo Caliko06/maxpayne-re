@@ -19,4 +19,4 @@ web/launcher/art2/src/
 private/
 AGENTS.local.md
 CLAUDE.local.md
-tools/air.env
+tools/local.env

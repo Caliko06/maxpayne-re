@@ -1,0 +1,9 @@
+#!/bin/sh
+# A new worktree gets the main checkout's gitignored setup (AGENTS.local.md, CLAUDE.local.md, tools/local.env) by symlink.
+main="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+here="$(git rev-parse --show-toplevel)"
+[ "$main" = "$here" ] && exit 0
+for f in AGENTS.local.md CLAUDE.local.md tools/local.env; do
+  [ -e "$main/$f" ] && [ ! -e "$here/$f" ] && ln -s "$main/$f" "$here/$f"
+done
+exit 0
