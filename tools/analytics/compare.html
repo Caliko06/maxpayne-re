@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>maxpayne.cc compare</title>
+<style>
+/* Before vs after a deploy. Every number comes from compare_data.js (tools/analytics/compare.py); nothing typed by hand. */
+:root { --bg:#0b0d12; --panel:#141821; --ink:#eceff5; --ink2:#b3bac9; --ink3:#7c8496; --line:rgba(190,200,230,.12);
+  --a:#d0789c; --b:#5b8def; --good:#34d399; --bad:#ff6b5b; }
+* { box-sizing:border-box; margin:0; }
+body { color:var(--ink); background:var(--bg); font:15px/1.45 system-ui,sans-serif; min-height:100vh; }
+.wrap { max-width:1200px; margin:0 auto; padding:20px 16px 32px; display:grid; gap:14px; }
+h1 { font-size:26px; } .when { color:var(--ink3); font-size:13px; margin-top:4px; }
+h2 { font-size:16px; margin-bottom:10px; color:var(--ink2); }
+.panel { border-radius:14px; padding:16px 18px; border:1px solid var(--line); background:var(--panel); min-width:0; }
+.kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.kpi .lab { color:var(--ink2); font-size:14px; } .kpi .now { font-size:32px; font-weight:700; } .kpi .was { color:var(--ink3); }
+.kpi .was i, .key i { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+i.a { background:var(--a); } i.b { background:var(--b); }
+.d { display:inline-block; padding:2px 8px; border-radius:999px; font-size:13px; font-weight:600; margin-left:6px; }
+.good { color:var(--good); background:rgba(52,211,153,.12); } .bad { color:var(--bad); background:rgba(255,107,91,.12); } .flat { color:var(--ink2); background:rgba(190,200,230,.08); }
+.cols { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.pr { margin-top:10px; } .pr .h { display:flex; justify-content:space-between; gap:8px; } .pr .h small { color:var(--ink3); }
+.pr span { display:block; height:6px; margin-top:3px; border-radius:0 3px 3px 0; min-width:2px; }
+.pr span.a { background:var(--a); } .pr span.b { background:var(--b); }
+.key { display:flex; gap:16px; color:var(--ink2); font-size:13px; }
+.tw { overflow-x:auto; } table { border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; width:100%; }
+td,th { padding:5px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; } td:first-child,th:first-child { text-align:left; }
+tr.after td:first-child::before { content:"● "; color:var(--b); } tr.before td:first-child::before { content:"● "; color:var(--a); }
+footer { color:var(--ink3); font-size:12px; overflow-wrap:anywhere; }
+@media (max-width:800px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } .cols { grid-template-columns:1fr; } }
+@media (max-width:480px) { .kpis { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main class="wrap" id="app"><p>No data: compare_data.js is missing. Run <code>tools/analytics/compare.py</code>.</p></main>
+<script src="compare_data.js"></script>
+<script>
+(() => {
+const D = window.MP_DATA; if (!D || !D.cut) return;
+const A = D.a, B = D.b;
+const fmt = (n) => Math.round(n).toLocaleString('en-US'), n1 = (n) => n.toLocaleString('en-US', { maximumFractionDigits: 1 });
+const per = (a, b) => b ? 100 * a / b : 0;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const day = (t) => new Date(t).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'America/Mexico_City' });
+const reach = (c) => c.tel.real ? c.tel.real.rate : per(c.tel.runs, c.tel.sessions);
+const crash = (c) => per(c.crash.total, Math.max(1, c.tel.sessions));
+// better: 1 = up is good, -1 = down is good
+const delta = (a, b, better, tol, unit) => { const d = b - a, c = Math.abs(d) < tol ? 'flat' : d * better > 0 ? 'good' : 'bad';
+  return `<span class="d ${c}">${c === 'flat' ? 'same' : (d > 0 ? '▲ ' : '▼ ') + n1(Math.abs(d)) + unit}</span>`; };
+const kpis = [
+  ['Reach play, per 100', reach(A), reach(B), 1, .5, ' pts', n1],
+  ['Crash reports, per 100 starts', crash(A), crash(B), -1, .3, '', n1],
+  ['Load p50', A.tel.load.p50 / 1000, B.tel.load.p50 / 1000, -1, .3, ' s', (v) => n1(v) + ' s'],
+  ['Starts', A.tel.sessions, B.tel.sessions, 1, 1, '', fmt],
+];
+const pairs = (rows) => { const m = Math.max(1, ...rows.flatMap((r) => [r.a, r.b]));
+  return rows.map((r) => `<div class="pr"><div class="h"><span>${esc(r.name)}</span><small>${n1(r.a)} → <b>${n1(r.b)}</b>${r.extra ? ' · ' + esc(r.extra) : ''}</small></div>
+    <span class="a" style="width:${per(r.a, m)}%"></span><span class="b" style="width:${per(r.b, m)}%"></span></div>`).join(''); };
+const classes = [...new Set([...A.crash.cls, ...B.crash.cls].map((c) => c.k))].map((k) => {
+  const na = (A.crash.cls.find((c) => c.k === k) || { n: 0 }).n, nb = (B.crash.cls.find((c) => c.k === k) || { n: 0 }).n;
+  return { name: k.slice(2), a: per(na, A.tel.sessions), b: per(nb, B.tel.sessions), extra: `${na} before, ${nb} after` };
+});
+const dimRows = (k) => { const ga = Object.fromEntries(A.tel.dims[k].map((g) => [g.k, g])), gb = Object.fromEntries(B.tel.dims[k].map((g) => [g.k, g]));
+  return [...new Set([...Object.keys(ga), ...Object.keys(gb)])].map((v) => ({ name: v, a: ga[v] ? ga[v].rate : 0, b: gb[v] ? gb[v].rate : 0,
+    extra: `${ga[v] ? ga[v].run + ga[v].stop : 0} / ${gb[v] ? gb[v].run + gb[v].stop : 0} starts` })); };
+document.getElementById('app').innerHTML = `
+<header><h1>maxpayne.cc · before / after ${esc(D.cut.build)}</h1>
+  <p class="when">${D.hours} h, ${day(D.since)} to ${day(D.until)} (Mexico City). Cut ${day(D.cut.at)}. Live build ${esc(D.live)}. ${fmt(D.stale.n)} of ${fmt(D.stale.of)} beacons after the cut still came from an older build.</p>
+  <p class="key"><span><i class="a"></i>before: ${A.builds.map(esc).join(', ') || 'none'}</span><span><i class="b"></i>after: ${B.builds.map(esc).join(', ') || 'none'}</span></p></header>
+<section class="kpis">${kpis.map(([l, a, b, better, tol, unit, f]) => `<div class="panel kpi"><div class="lab">${l}</div><div class="now">${f(b)}${delta(a, b, better, tol, unit)}</div><div class="was"><i class="a"></i>before ${f(a)}</div></div>`).join('')}</section>
+<section class="cols">
+  <div class="panel"><h2>Crash classes, per 100 starts</h2>${pairs(classes) || '<p>No crash reports.</p>'}</div>
+  <div class="panel"><h2>Reach play by profile, %</h2>${pairs(dimRows('profile'))}</div>
+  <div class="panel"><h2>Reach play by device, %</h2>${pairs(dimRows('device'))}</div>
+  <div class="panel"><h2>Reach play by os, %</h2>${pairs(dimRows('os'))}</div>
+</section>
+<section class="panel"><h2>Build by build</h2><div class="tw"><table><tr><th>build</th><th>first</th><th>last</th><th>run</th><th>stop</th><th>reach %</th><th>load p50</th><th>crash</th></tr>
+  ${D.by_build.slice().reverse().map((b) => `<tr class="${b.after ? 'after' : 'before'}"><td>${esc(b.k)}${b.k === D.live ? ' (live)' : ''}</td><td>${day(b.first)}</td><td>${day(b.last)}</td><td>${fmt(b.run)}</td><td>${fmt(b.stop)}</td><td>${n1(b.rate)}</td><td>${n1(b.p50 / 1000)} s</td><td>${fmt(b.crash)}</td></tr>`).join('')}</table></div></section>
+<footer>Sources: ${Object.values(D.sources).map(esc).join(' · ')}</footer>`;
+})();
+</script>
+</body>
+</html>

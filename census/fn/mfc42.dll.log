@@ -1,0 +1,20 @@
+text_bytes: 630784
+functions: {'total': 7932, 'from_entry_and_calls': 1961, 'from_data_pointers': 5971}
+instructions: 151292
+distinct_mnemonics: 68
+text_coverage: 0.6884
+jump_tables: {'count': 22, 'targets': 445}
+indirect_jmp_unresolved: 103
+indirect_call: {'reg': 1145, 'mem': 3290}
+import_call_sites: 2281
+imports_called: 415
+x87_instructions: 51
+decode_failures: 0
+data_pointers_into_text: 5220
+data_pointers_mid_instruction: 244
+immediate_pointers_into_text: 1180
+unaligned_pointers_to_code: 1
+data_refs_followed: 6723
+eh_funclets: 0
+imports by dll: {'msvcrt.dll': 86, 'kernel32.dll': 120, 'gdi32.dll': 111, 'user32.dll': 195}
+groups: {'not64bitmode': 75309, 'fpu': 48}

@@ -1,0 +1,32 @@
+// Live maxpayne.cc in phone mode with this checkout's touch.js and gpu.js. A: no Fullscreen API (an iPhone): the guide shows
+// by itself, closes. B: Fullscreen API: the Full screen button makes the page full screen.
+import { readFileSync } from 'node:fs';
+import { launchGate } from '../webgate.mjs';
+const browser = await launchGate('https://maxpayne.cc/', { touch: true });
+const swap = async page => { if (process.env.RN_NOSWAP) return; for (const f of ['touch.js', 'gpu.js']) { const body = readFileSync('web/' + f, 'utf8');
+  await page.route(new RegExp('maxpayne\\.cc/' + f.replace('.', '\\.')), r => r.fulfill({ status: 200, contentType: 'text/javascript', body, headers: { 'Cross-Origin-Resource-Policy': 'same-origin' } })); } };
+const wait = s => new Promise(r => setTimeout(r, s * 1000));
+const A = browser.pages()[0] || await browser.newPage();
+await swap(A);
+await A.addInitScript(() => { delete Element.prototype.requestFullscreen; });
+A.on('console', m => { if (/STOP|error/i.test(m.text())) console.log('A ' + m.text().slice(0, 160)); });
+await A.goto('https://maxpayne.cc/');
+await wait(40);
+const shown = await A.evaluate(() => !document.getElementById('fsguide')?.hidden);
+await A.screenshot({ path: 'build/fs-guide.png' });
+await A.locator('#fsguide button').tap();
+await wait(1);
+const closed = await A.evaluate(() => document.getElementById('fsguide').hidden);
+const btnA = await A.evaluate(() => getComputedStyle(document.querySelector('#touch .fs')).display);
+await A.screenshot({ path: 'build/fs-menu.png' });
+await A.locator('#touch .fs').tap(); await wait(1);
+const reopened = await A.evaluate(() => !document.getElementById('fsguide').hidden);
+await A.close();
+const B = await browser.newPage();
+await swap(B);
+await B.goto('https://maxpayne.cc/');
+await wait(30);
+await B.locator('#touch .fs').tap(); await wait(1.5);
+const full = await B.evaluate(() => [!!document.fullscreenElement, getComputedStyle(document.querySelector('#touch .fs')).display]);
+console.log('FS ' + JSON.stringify({ shown, closed, btnA, reopened, full }));
+await browser.close();

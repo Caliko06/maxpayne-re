@@ -1,0 +1,20 @@
+text_bytes: 3969024
+functions: {'total': 45326, 'from_entry_and_calls': 11547, 'from_data_pointers': 33779}
+instructions: 1200275
+distinct_mnemonics: 154
+text_coverage: 0.9558
+jump_tables: {'count': 57, 'targets': 595}
+indirect_jmp_unresolved: 20
+indirect_call: {'reg': 4718, 'mem': 6787}
+import_call_sites: 16355
+imports_called: 736
+x87_instructions: 40243
+decode_failures: 52
+data_pointers_into_text: 28447
+data_pointers_mid_instruction: 641
+immediate_pointers_into_text: 5969
+unaligned_pointers_to_code: 532
+data_refs_followed: 29549
+eh_funclets: 0
+imports by dll: {'advapi32.dll': 1, 'dinput.dll': 1, 'gdi32.dll': 9, 'kernel32.dll': 18, 'mfc42.dll': 147, 'msvcp60.dll': 17, 'msvcrt.dll': 51, 'user32.dll': 36, 'e2mfc.dll': 276, 'grphmfc.dll': 17, 'ole32.dll': 2, 'rlmfc.dll': 209, 'sndmfc.dll': 70}
+groups: {'not64bitmode': 422372, 'fpu': 38230, 'privilege': 33, 'iret': 7, 'mmx': 1}
