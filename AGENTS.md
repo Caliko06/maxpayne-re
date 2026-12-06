@@ -100,7 +100,8 @@ Run the first row the change can break, once.
 - State with 3+ stages gets one named field (enum + switch) with one writer.
 
 ## Publishing
-- Shape: static files plus three response headers (COOP, COEP, CORP) over https; docs/hosting.md. Without them the
+- Shape: static files over https plus three headers on every response (`Cross-Origin-Opener-Policy: same-origin`,
+  `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`); docs/hosting.md. Without them the
   page does not boot (no shared memory).
 - The game tree goes up at `game/`, read with Range; saves stay in the visitor's browser (web/opfs.js). Never upload
   `save/` or anything outside the package.

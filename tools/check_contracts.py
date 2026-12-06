@@ -803,6 +803,15 @@ def check_opsec(root):
 DOC_PATH = re.compile(r"(?<![\w/.~-])((?:tools|host|web|census|rea|docs)/[A-Za-z0-9_./-]+)")
 
 
+def _doc_path_ok(p):
+    # exists, or gitignored (machine setup, build output), or written by tracked code (generated census/build files)
+    if (ROOT / p).exists():
+        return True
+    if subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", p]).returncode == 0:
+        return True
+    return subprocess.run(["git", "-C", str(ROOT), "grep", "-qF", p, "--", "tools", "host"]).returncode == 0
+
+
 def check_docs():
     docs = [ROOT / "AGENTS.md", ROOT / "README.md", ROOT / "rea/map/README.md", *sorted((ROOT / "docs").glob("*.md"))]
     for d in docs:
@@ -811,7 +820,7 @@ def check_docs():
         for n, line in enumerate(d.read_text().splitlines(), 1):
             for m in DOC_PATH.finditer(line):
                 p = m.group(1).rstrip(".,:;)")
-                if not (ROOT / p).exists():
+                if not _doc_path_ok(p):
                     fail(f"{d.relative_to(ROOT)}:{n}", f"docs: cites {p}, which does not exist")
 
 

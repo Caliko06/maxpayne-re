@@ -20,3 +20,4 @@ private/
 AGENTS.local.md
 CLAUDE.local.md
 tools/local.env
+web/plan/
