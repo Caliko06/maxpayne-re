@@ -197,6 +197,22 @@ if (typeof window === 'undefined') {
                 }
               } catch { /* per-file requests below */ }
             }));
+            // The boot pack (tools/level_pack.py boot): the exact bytes the engine reads from its start to the first GM_Init, in
+            // first-read order, a few brotli segments (~10 MB for 23 MB read) fetched here while the engine downloads, handed over as
+            // blob: URLs (host/files.c pk_fetch). It replaces ~52 MB of 1 MB gzip pieces and ranges; a byte it lacks is read as before.
+            const packs = {};
+            await (async () => {
+              const tsv = await fetch('/packs.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+              const row = tsv.split('\n').map(l => l.split('\t')).find(f => f[0] === 'boot' && f[1] === (hdPack('data/database') ? 'light' : 'hd'));
+              if (!row) return;
+              const base = '/packs/' + row[2] + '/', idx = await fetch(base + 'index.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+              const n = +(/^seg (\d+)/m.exec(idx) || [])[1] || 0;
+              const segs = await Promise.all(Array.from({ length: n }, (_, k) => fetch(base + k + '.br').then(r => r.ok ? r.blob() : null).catch(() => null)));
+              if (!n || segs.some(b => !b)) return;      // all or nothing: the engine asks the server for each segment itself
+              segs.forEach((b, k) => { const u = URL.createObjectURL(b); nextUrls.push(u); packs[base + k + '.br'] = u; });
+              packs[base + 'index.tsv'] = base + 'index.tsv';
+              window.MP_BOOTPACK = row[2];
+            })();
             const whole = all.filter(p => !blobs.has(p.slice('/game/'.length)));
             await Promise.all(Array.from({ length: 6 }, async () => {
               while (at < whole.length) {
@@ -209,7 +225,7 @@ if (typeof window === 'undefined') {
             }));
             window.MPCrash?.setMeta({ kb_of: Math.round(asked / 1024), kb: Math.round(got / 1024) });
             for (const e of game) if (blobs.has(e[0])) e[2] = blobs.get(e[0]);
-            const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game, save })], { type: 'application/json' }));
+            const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game, save, packs })], { type: 'application/json' }));
             nextUrls.push(manifest);
             revokeUrls(activeUrls); activeUrls = nextUrls;
             return manifest;

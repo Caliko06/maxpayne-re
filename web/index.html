@@ -594,6 +594,7 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     // starts, so its synchronous reads (host/files.c web_read) find them there. Nothing on a host without game-z.json.
     try {
       const nomusic = window.MP_NOMUSIC || new URLSearchParams(location.search).get('nomusic') === '1';
+      if (window.MP_BOOTPACK) return;      // the boot pack (web/opfs.js) holds those bytes
       const z = await (await fetch('/game-z.json')).json();
       await Promise.all((z.boot || []).filter(([f]) => !(nomusic && /x_music\.ras$/.test(f))).map(([, n]) => fetch('/game-z/' + n + '.gz').then(x => x.arrayBuffer())));
     } catch { /* the engine fetches them itself */ }

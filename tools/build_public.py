@@ -216,6 +216,12 @@ def build(game, dist, cdn=False, compact=False):
         write_json(dist / 'data-chunks.json', {'block': BLOCK, 'files': chunks})
     boot_bundles(dist, game, web / 'prefetch.json')
     write_json(dist / 'game-z.json', gzip_pieces(dist, files))
+    packs = ROOT / 'build/packs'   # tools/level_pack.py: packs.tsv + packs/<id>/ (index.tsv, <k>.br), content-addressed names
+    if (packs / 'packs.tsv').is_file():
+        shutil.copy2(packs / 'packs.tsv', dist / 'packs.tsv')
+        for line in (packs / 'packs.tsv').read_text().splitlines():
+            pid = line.split('\t')[2]
+            shutil.copytree(packs / pid, dist / 'packs' / pid)
     write_json(dist / 'game-files.json', [[rel, path.stat().st_size] for rel, path in files])
     write_json(dist / 'extra-files.json', [])
     write_json(dist / 'save-files.json', [])

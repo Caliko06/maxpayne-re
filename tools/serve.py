@@ -319,6 +319,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if route.startswith("/gamefont/"):
             self.send_gamefont(route)
             return
+        if route == "/packs.tsv" or route.startswith("/packs/"):     # level packs (tools/level_pack.py), stored brotli like the bucket's
+            self.send_pack(route)
+            return
         rng = self.headers.get("Range")
         path = self.translate_path(self.path)
         if rng and rng.startswith("bytes=") and "," not in rng and os.path.isfile(path):    # the game thread reads byte ranges
@@ -448,6 +451,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     left -= len(chunk)
         else:
             self.wfile.write(data[a:b + 1] if (a, b) != (0, size - 1) else data)
+
+    def send_pack(self, route):
+        top = os.environ.get("RN_PACKS", os.path.join(ROOT, "build", "packs"))
+        rel = urllib.parse.unquote(route)[7 if route.startswith("/packs/") else 1:]
+        path = os.path.join(top, os.path.normpath(rel).lstrip("/."))
+        if not os.path.isfile(path):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream" if path.endswith(".br") else "text/plain")
+        if path.endswith(".br"):
+            self.send_header("Content-Encoding", "br")
+        self.send_header("Content-Length", str(os.path.getsize(path)))
+        self._cache = "public, max-age=31536000, immutable" if route.startswith("/packs/") else "no-cache"
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
 
     def send_static(self, path):
         st = os.stat(path)

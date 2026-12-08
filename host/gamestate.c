@@ -106,6 +106,8 @@ enum { GSE_DEAD = 1, GSE_AI_ACTIVE = 2, GSE_NOHIT = 4, GSE_IMMORTAL = 8, GSE_INV
 enum { GSC_INPUT = 1, GSC_CAMERA = 2, GSC_OVERLAY = 4 };
 
 static GameState pub, gs;   // pub: what the page reads; gs: built here, then published under the seqlock
+void files_level_next(const char *level);   // host/files.c (level packs)
+void files_level_from_save(int slot, const char *path);
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -426,6 +428,17 @@ void gamestate_frame(Ctx *c) {
         gs.pending = rd(c, gm + 0xb4);
         uint32_t nx = rd(c, gm + 0xe0);             // GM_Init handler 0x4555f0/0x455890: name of the level asked for
         if (gs.pending == 1 && ok(c, nx, 32)) copy_str(c, gs.next_level, nx, (uint32_t)strnlen((char *)c->mem + nx, 31));
+        static char asked[32];      // host/files.c: the level's pack starts once per request
+        if (gs.pending == 1 && gs.next_level[0] && strcmp(asked, gs.next_level)) { snprintf(asked, sizeof asked, "%s", gs.next_level); files_level_next(asked); }
+        else if (gs.pending != 1) asked[0] = 0;
+        static int loading;         // a save load (request 2): host/files.c reads its level from the save
+        if (gs.pending == 2 && !loading) {
+            loading = 1;
+            char path[260] = "";
+            uint32_t slot = rd(c, gm + 0xb8);      // 0x451a8b: slot, or -1 and the path string at GM+0xbc (chars +4, length +8)
+            if (slot == 0xffffffffu) copy_str_n(c, path, rd(c, gm + 0xc0), rd(c, gm + 0xc4), 259);
+            files_level_from_save((int)slot, path);
+        } else if (gs.pending != 2) loading = 0;
         copy_str(c, gs.level, rd(c, gm + 0xd0), rd(c, gm + 0xd4));
         gs.bt_meter = ldf(c, gm + 0x12f0);          // 0x44c1b0, HUD 0x4aee20, save 0x454fa0
         gs.bt_active = c->mem[gm + 0x12f4];         // toggle 0x44ebb0

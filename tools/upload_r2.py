@@ -26,7 +26,7 @@ YEAR = 'Cache-Control: public, max-age=31536000, immutable'
 
 
 PAGE_REQUIRED = ('index.html', 'crash.js', 'coi-serviceworker.js', 'opfs.js')
-VALID_PASSES = {'game', 'gamez', 'assets', 'img', 'page', 'engine'}
+VALID_PASSES = {'game', 'gamez', 'packs', 'assets', 'img', 'page', 'engine'}
 
 
 def classify(rel):
@@ -42,6 +42,8 @@ def classify(rel):
         return 'engine', ''
     if rel.startswith('game-z/'):
         return 'gamez', ''
+    if rel.startswith('packs/') and suffix == '.br':
+        return 'packs', ''
     if rel.startswith('img/') and suffix == '.br':
         return 'img', ''
     if suffix == '.gz':
@@ -50,7 +52,7 @@ def classify(rel):
         return 'game', ''
     if rel == 'manifest.json':
         return None, 'internal build inventory; the page never fetches it'
-    if suffix in ('.html', '.js', '.css', '.json', '.webmanifest') or rel in ('robots.txt', 'sitemap.xml'):
+    if suffix in ('.html', '.js', '.css', '.json', '.webmanifest') or rel in ('robots.txt', 'sitemap.xml', 'packs.tsv'):
         return 'page', ''
     return 'assets', ''
 
@@ -91,6 +93,7 @@ def blueprint(dist, passes, skipped):
     rules = {
         'game': ('game/**', DAY, 'changed (--checksum); first, so a boot works mid-upload'),
         'gamez': ('game-z/<sha256>.gz (gzip pieces of the compressible game files)', YEAR + ', Content-Encoding: gzip', 'new names only (content-addressed)'),
+        'packs': ('packs/<level>-<profile>-<sha>/<k>.br (level packs, tools/level_pack.py)', YEAR + ', Content-Encoding: br, Content-Type: application/octet-stream', 'new names only (content-addressed)'),
         'assets': ('img, gamefile, fonts, launcher art, boot-*.bin…', DAY, 'changed (--checksum)'),
         'img': ('img/<name>.br = the Brotli bytes of each game image', DAY + ', Content-Encoding: br, Content-Type: application/octet-stream', 'changed (--checksum)'),
         'page': ('*.html, *.js, *.css, *.json (incl. launcher/*.json), *.webmanifest', NO, 'every time (--ignore-times): the header must reach unchanged bytes'),
@@ -140,6 +143,15 @@ def upload(bucket, dist, passes, only):
             listing = f.name
         rclone('copy', str(dist), remote, '--files-from-raw', listing, '--size-only', '--header-upload', YEAR,
                '--header-upload', 'Content-Encoding: gzip', '--header-upload', 'Content-Type: application/octet-stream', '--progress')
+        Path(listing).unlink()
+    # packs/<id>/<k>.br: level packs (tools/level_pack.py), named by their bytes like game-z, stored brotli, decoded by the
+    # browser. Before the page pass, which carries the packs.tsv that points at them; index.tsv goes up with the assets.
+    if 'packs' in only and passes.get('packs'):
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
+            f.write('\n'.join(rel for rel, _ in passes['packs']) + '\n')
+            listing = f.name
+        rclone('copy', str(dist), remote, '--files-from-raw', listing, '--size-only', '--header-upload', YEAR,
+               '--header-upload', 'Content-Encoding: br', '--header-upload', 'Content-Type: application/octet-stream', '--progress')
         Path(listing).unlink()
     copy_pass('assets', DAY, fresh=False)
     # img/*.br: the page asks for them by that name (img-files.json row[2]) and the browser decodes them: the edge sends .exe/.dll
@@ -270,7 +282,7 @@ def main():
     parser.add_argument('--verify-live', default='', help='read-only live check against https://domain (uploads nothing)')
     parser.add_argument('--compare-dist', action='store_true', help='with --verify-live, assert live wasm sha256 and RN_V match --dist')
     # --only page,engine: a page or engine change re-sends 15 MB, not the 2.3 GB game pass (each go names what goes up).
-    parser.add_argument('--only', default='game,gamez,assets,img,page,engine', help='comma list of passes to send')
+    parser.add_argument('--only', default='game,gamez,packs,assets,img,page,engine', help='comma list of passes to send')
     args = parser.parse_args()
     if args.verify_live:
         verify_live(args.verify_live, dist=args.dist.resolve(), compare_dist=args.compare_dist)

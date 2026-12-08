@@ -744,18 +744,30 @@ static int cache_limit(void) {
     }
     return limit;
 }
-// keep_pre: a helper never evicts a block the guest has yet to read (under blk_mu); NULL when every slot is one.
+// Eviction order: a free slot, else the least recently used block the guest has read; a prefetched block nobody has read goes
+// last (its request is paid for and its reader is coming: evicting it by age fetched 93 MB of part1_level1 twice on the phone,
+// 291 blocks, RN_FILELOG "refetch evict-unread"). keep_pre: a helper never evicts one at all (under blk_mu); NULL when every slot is one.
 static Block *block_slot(int keep_pre) {
-    Block *v = NULL;
+    Block *v = NULL, *pv = NULL;
     for (int i = 0; i < cache_limit(); i++) {
         Block *c = &blocks[i];
         if (c->state == BLK_FREE) return c;
-        if (keep_pre && c->state == BLK_PREFETCHED) continue;
+        if (c->state == BLK_PREFETCHED) { if (!keep_pre && (!pv || c->used < pv->used)) pv = c; continue; }
         if (!v || c->used < v->used) v = c;
     }
+    if (!v) v = pv;
+    if (v && v->state == BLK_PREFETCHED && filelog()) rn_log("refetch evict-unread blk %llu", (unsigned long long)v->blk);
     if (v) block_state(v, BLK_FREE);
     return v;
 }
+// Blocks the guest has already read from the server (hashed on file and block, under blk_mu; 2^20 bits = 128 KB). The level hint is
+// in file order, the guest reads in its own: a helper that brought a block the guest already read and lost to the LRU paid the
+// request twice. A hash collision only makes a helper skip a block the guest then fetches itself.
+#define SEEN_BITS (1u << 20)
+static uint32_t seen_bits[SEEN_BITS / 32];
+static unsigned seen_h(uint64_t key, uint64_t blk) { return (unsigned)(((key ^ (blk * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull) >> 44); }
+static void seen_set(uint64_t key, uint64_t blk) { unsigned h = seen_h(key, blk); seen_bits[h >> 5] |= 1u << (h & 31); }
+static int seen_get(uint64_t key, uint64_t blk) { unsigned h = seen_h(key, blk); return seen_bits[h >> 5] >> (h & 31) & 1; }
 // The block b of the file (BLOCK bytes, fewer at its end): from the cache, else one request; the least recently used one makes room.
 // Read-ahead: a miss on the block after the file's last miss doubles the run fetched in that one request (1, 2, 4 .. RA_MAX
 // blocks), as a disk read-ahead does. Over the internet a load is request count x round trip (rea/map/load.md), and a level
@@ -766,7 +778,7 @@ static Block *block_get(GFile *g, uint64_t b) {
     Block *c;
     for (;;) {      // a helper or concurrent guest reader has this block on its way: wait for it without holding the GIL
         c = block_find(key, b);
-        if (c) { c->used = ++block_clock; block_state(c, BLK_USED); return c; }
+        if (c) { c->used = ++block_clock; block_state(c, BLK_USED); seen_set(key, b); return c; }
         if (!in_flight(key, b)) break;
         pthread_mutex_unlock(&blk_mu);
         gil_release();
@@ -824,6 +836,7 @@ static Block *block_get(GFile *g, uint64_t b) {
             v->used = ++block_clock;
             block_state(v, BLK_USED);
         }
+        seen_set(key, b + k);
         if (!first) first = v;
     }
     if (own_buf) free(buf);
@@ -834,7 +847,8 @@ static Block *block_get(GFile *g, uint64_t b) {
 // ---- web: the chosen level's files come ahead of the game (RN_LEVELHINT=<level id>, web/index.html) ----------------------------
 // Port of RE-NFSU host/files.c pre_main/pre_spawn (NPRE helper threads on a request queue). /level_hint.tsv has lines
 // "level \t path \t offset \t length [\t phone|desktop]". Helpers fetch them in order into blocks[]; the guest's reads then hit.
-// Budget: the helpers stop while unread prefetched blocks fill half the cache, and never evict one (block_slot keep_pre), so
+// Budget: the helpers stop while unread prefetched blocks fill a quarter of the cache (the rest is the guest's working set: at half,
+// part1_level1 on the phone re-read 26 MB of blocks it had read and lost), and never evict one (block_slot keep_pre), so
 // the guest's use frees room and nothing is evicted before it is read (RE-NFSU 0ab0b2d: the hint must fit the cache).
 #define NPRE 4
 #define PCHUNK 8                   // blocks per request (2 MB)
@@ -893,7 +907,7 @@ static void *pre_main(void *first) {
         if (workers < 1) workers = 1;
         if (workers > NPRE) workers = NPRE;
         rn_log("files: level prefetch %s: %u requests, %u KB, budget %u KB, %ld workers",
-               lv, pq_tail, (unsigned)kb, cache_limit() / 2 * (BLOCK >> 10), pq_tail ? workers : 0);
+               lv, pq_tail, (unsigned)kb, cache_limit() / 4 * (BLOCK >> 10), pq_tail ? workers : 0);
         pthread_mutex_unlock(&blk_mu);
         free(hint_text);
         for (int k = 1; k < workers && pq_tail; k++) pre_start(NULL);
@@ -910,13 +924,16 @@ static void *pre_main(void *first) {
             web_warm(real, (double)(b0 * BLOCK), (double)((b1 - b0 + 1) * BLOCK));
             continue;
         }
-        uint32_t cap = cache_limit() / 2;
+        uint32_t cap = cache_limit() / 4;
         if (cap < PCHUNK) cap = PCHUNK;     // a tiny cache: still one chunk at a time, never a wait that cannot end
         if ((uint32_t)pre_count + PCHUNK > cap) { pthread_mutex_unlock(&blk_mu); usleep(20000); continue; }
-        pq_head++;
         uint64_t key = path_key(pq[q].real), b0 = pq[q].b0, b1 = pq[q].b1;
-        while (b0 <= b1 && (block_find(key, b0) || in_flight(key, b0))) b0++;        // the guest or another helper got there first
-        while (b1 >= b0 && (block_find(key, b1) || in_flight(key, b1))) b1--;
+#define PRE_HAVE(x) (block_find(key, x) || in_flight(key, x) || seen_get(key, x))   // the guest or another helper got there first
+        while (b0 <= b1 && PRE_HAVE(b0)) b0++;
+        uint64_t e = b0;
+        while (e < b1 && !PRE_HAVE(e + 1)) e++;      // one request covers a run of missing blocks, never blocks it already has
+        if (e < b1) pq[q].b0 = e + 1; else pq_head++;    // the rest of the chunk stays queued
+        b1 = b0 <= b1 ? e : b1;
         int slot = -1;
         for (int i = 0; i < 4 && b0 <= b1; i++) if (!inflight[i].on) { slot = i; break; }
         if (b0 > b1 || slot < 0) {      // nothing to bring, or all four lanes busy (cannot happen with NPRE 4 threads)
@@ -925,6 +942,7 @@ static void *pre_main(void *first) {
         inflight[slot].key = key; inflight[slot].b0 = b0; inflight[slot].b1 = b1; inflight[slot].on = 1;
         char real[256]; snprintf(real, sizeof real, "%s", pq[q].real);
         pthread_mutex_unlock(&blk_mu);
+        if (filelog()) rn_log("refetch helper %s blk %llu-%llu", real, (unsigned long long)b0, (unsigned long long)b1);
         int r = web_read(real, (double)(b0 * BLOCK), buf, (int)((b1 - b0 + 1) * BLOCK));   // not timed_read: rn_telem is the guest's
         pthread_mutex_lock(&blk_mu);
         for (uint64_t k = 0; r > 0 && k <= b1 - b0 && k * BLOCK < (uint64_t)r; k++) {
@@ -944,12 +962,303 @@ static void *pre_main(void *first) {
     rn_threads_live(-1, "prefetch");
     return 0;
 }
+
+// ---- web: level packs (tools/level_pack.py) ---------------------------------------------------------------------------------
+// Entering part1_level1 the engine reads 102 MB (HD) / 58 MB (light) of sparse extents of a few archives; as 256 KB blocks plus
+// the hint above that cost 164 / 217 MB in ~520 / 560 requests. A pack is exactly those extents, recorded once per level and
+// profile in first-read order, concatenated and cut into segments; each segment is one brotli object the browser decodes
+// (Content-Encoding: br, Chrome and Safari; no DecompressionStream). /packs.tsv: "level \t hd|light \t id";
+// /packs/<id>/index.tsv: "seg <count> <size>", "file <path>", "e <file> <off> <len>" in stream order; /packs/<id>/<k>.br.
+// gf_read serves a byte inside an extent from its segment and every other byte from the block cache. Two helpers fetch the
+// segments in order while the unread ones hold at most half the block cache's budget (16 MB on a phone); a segment is freed
+// once every extent in it was read, or once the guest reads PK_LAG segments past it.
+#define PK_LAG 4
+typedef struct { uint64_t key, off, pos; uint32_t len; uint8_t done; } PkExt;
+enum PkState { PK_NONE, PK_FLIGHT, PK_HERE, PK_GONE };
+typedef struct { uint8_t *p; uint32_t len; int refs; enum PkState state; } PkSeg;
+static pthread_mutex_t pk_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    volatile int on;
+    int slot;                      // 0 the boot pack (engine start to the first GM_Init), 1 the level pack
+    unsigned gen;
+    char id[80], level[64];
+    PkExt *e; int ne; int *by;     // by: extent indexes sorted by (key, off)
+    PkSeg *s; int ns; uint32_t seg; int next, top;
+    int armed;                     // the engine named the level (GM_Init, a save); before, a boot read never takes from it
+    int handed;                    // the page fetched every segment before the engine started (web/opfs.js): no request of ours
+    uint64_t held, peak, hit_b, miss_b, gone_b; unsigned hit, miss, gone;   // gone: in the pack, but its segment was let go
+    void *old[3];                  // the previous pack's arrays: a reader may still hold them, freed one start later
+} Pack;
+static Pack packs[2] = { { .slot = 0 }, { .slot = 1 } };
+// web/opfs.js fetched the boot pack while the engine downloaded and hands its segments over as blob: URLs (manifest "packs").
+EM_JS(int, pk_handed, (const char *url), {
+    var p = Module.rnFiles && Module.rnFiles.packs;
+    return p && p[UTF8ToString(url >>> 0)] ? 1 : 0;
+});
+EM_JS(int, pk_fetch, (const char *url, uint8_t *dst, int cap), {
+    var u = UTF8ToString(url >>> 0), p = Module.rnFiles && Module.rnFiles.packs;
+    if (p && p[u]) u = p[u];
+    dst >>>= 0;
+    for (var t = 0; t < 4; t++) {
+        try {
+            var x = new XMLHttpRequest();
+            x.open('GET', u, false);
+            x.responseType = 'arraybuffer';
+            x.send();
+            if (x.status === 200 && x.response.byteLength <= cap) { HEAPU8.set(new Uint8Array(x.response), dst); return x.response.byteLength; }
+            err('files: ' + u + ': HTTP ' + x.status + ', ' + (x.response ? x.response.byteLength : 0) + ' B, try ' + (t + 1));
+        } catch (e) { err('files: ' + u + ': ' + e.message + ', try ' + (t + 1)); }
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300 << t); } catch (e) {}
+    }
+    return -1;
+});
+static char *pk_text(const char *url) {
+    int sz = web_text_fetch(url);
+    char *t = sz >= 0 ? malloc((size_t)sz + 1) : NULL;
+    if (!t) { if (sz >= 0) web_text_copy(NULL, 0); return NULL; }
+    web_text_copy(t, sz + 1);
+    return t;
+}
+static PkExt *pk_cmp_e;
+static int pk_cmp(const void *a, const void *b) {
+    const PkExt *x = &pk_cmp_e[*(const int *)a], *y = &pk_cmp_e[*(const int *)b];
+    return x->key != y->key ? (x->key < y->key ? -1 : 1) : x->off < y->off ? -1 : x->off > y->off;
+}
+static void pk_report(Pack *P, const char *why) {     // under pk_mu
+    if (P->id[0]) rn_log("files: pack %s %s: %u reads %.1f MB from the pack, %u reads %.1f MB not in it, %u reads %.1f MB let go, peak %.1f MB held",
+                         P->level, why, P->hit, P->hit_b / 1048576.0, P->miss, P->miss_b / 1048576.0, P->gone, P->gone_b / 1048576.0, P->peak / 1048576.0);
+}
+static void pk_free_seg(Pack *P, PkSeg *s) {           // under pk_mu
+    if (s->state == PK_HERE) { free(s->p); s->p = NULL; P->held -= s->len; }
+    s->state = PK_GONE;
+}
+static void *pk_main(void *arg);
+// The level about to load has a pack: start it (1), else 0. Runs on the thread that names the level; two small requests.
+static int pk_start(int slot, const char *level, int armed) {
+    Pack *P = &packs[slot];
+    files_load();                  // pk_fetch asks Module.rnFiles for the page's copy of a segment
+    const char *prof = getenv("RN_NOHD") ? "light" : "hd";
+    static char *map;
+    static int map_done;
+    if (!map_done) { map_done = 1; map = pk_text("/packs.tsv"); }
+    char id[80] = "";
+    for (char *l = map; l && *l; ) {
+        char lv[64], pf[16], x[80];
+        if (sscanf(l, "%63[^\t]\t%15[^\t]\t%79[^\t\n]", lv, pf, x) == 3 && !strcasecmp(lv, level) && !strcmp(pf, prof)) { snprintf(id, sizeof id, "%s", x); break; }
+        l = strchr(l, '\n'); if (l) l++;
+    }
+    pthread_mutex_lock(&pk_mu);
+    int whole = 1;                  // asked again (boot hint, then GM_Init): keep it unless a segment was already let go
+    for (int k = 0; k < P->ns && whole; k++) whole = P->s[k].state != PK_GONE;
+    if (id[0] && !strcmp(id, P->id) && P->on && (whole || !P->armed)) { P->armed = armed; pthread_mutex_unlock(&pk_mu); return 1; }
+    pk_report(P, "replaced");
+    for (int k = 0; k < P->ns; k++) pk_free_seg(P, &P->s[k]);
+    for (int k = 0; k < 3; k++) free(P->old[k]);
+    P->old[0] = P->e; P->old[1] = P->by; P->old[2] = P->s;
+    P->on = 0; P->gen++; P->id[0] = 0; P->e = NULL; P->by = NULL; P->s = NULL; P->ne = P->ns = 0;
+    pthread_mutex_unlock(&pk_mu);
+    if (!id[0]) return 0;
+    char url[160];
+    snprintf(url, sizeof url, "/packs/%s/index.tsv", id);
+    int handed = pk_handed(url);
+    char *t = pk_text(url);
+    if (!t) return 0;
+    int ns = 0, ne = 0, nf = 0, cap = 0, fcap = 0, bad = 0;
+    uint32_t seg = 0;
+    uint64_t *keys = NULL, pos = 0;
+    PkExt *e = NULL;
+    for (char *l = t; *l; ) {
+        char path[300]; unsigned long long a, b; int f;
+        if (sscanf(l, "seg %d %u", &ns, &seg) == 2) {}
+        else if (sscanf(l, "file %299[^\n]", path) == 1) {
+            if (nf == fcap) keys = realloc(keys, sizeof *keys * (fcap = fcap ? fcap * 2 : 64));
+            keys[nf++] = path_key(path);
+        } else if (sscanf(l, "e %d %llu %llu", &f, &a, &b) != 3 || f < 0 || f >= nf) bad++;   // every extent counts, or the stream positions shift
+        else {
+            if (ne == cap) e = realloc(e, sizeof *e * (cap = cap ? cap * 2 : 4096));
+            e[ne++] = (PkExt){ keys[f], a, pos, (uint32_t)b, 0 };
+            pos += b;
+        }
+        l = strchr(l, '\n'); if (!l) break; l++;
+    }
+    free(t); free(keys);
+    if (bad || !ne || !ns || !seg || (uint64_t)ns * seg < pos || (uint64_t)(ns - 1) * seg >= pos) { free(e); rn_log("files: pack %s: bad index (%d lines)", id, bad); return 0; }
+    int *by = malloc(sizeof *by * ne);
+    PkSeg *s = calloc((size_t)ns, sizeof *s);
+    for (int k = 0; k < ne; k++) by[k] = k;
+    pk_cmp_e = e; qsort(by, ne, sizeof *by, pk_cmp);
+    for (int k = 0; k < ns; k++) s[k].len = (uint32_t)((uint64_t)(k + 1) * seg <= pos ? seg : pos - (uint64_t)k * seg);
+    for (int k = 0; k < ne; k++) for (uint64_t j = e[k].pos / seg; j <= (e[k].pos + e[k].len - 1) / seg; j++) s[j].refs++;
+    pthread_mutex_lock(&pk_mu);
+    snprintf(P->id, sizeof P->id, "%s", id); snprintf(P->level, sizeof P->level, "%s", level);
+    P->e = e; P->ne = ne; P->by = by; P->s = s; P->ns = ns; P->seg = seg; P->next = 0; P->top = 0; P->armed = armed; P->handed = handed;
+    P->held = P->peak = P->hit_b = P->miss_b = P->gone_b = 0; P->hit = P->miss = P->gone = 0;
+    unsigned gen = P->gen;
+    P->on = 1;
+    pthread_mutex_unlock(&pk_mu);
+    rn_log("files: pack %s %s: %d extents, %.1f MB in %d segments%s", level, prof, ne, pos / 1048576.0, ns, handed ? ", from the page" : "");
+    for (int k = 0; k < (slot ? 2 : 0); k++) {     // the boot pack's segments come when the guest reads them (from the page's copy)
+        pthread_t th; pthread_attr_t at;
+        pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
+        rn_threads_live(1, "pack");
+        if (pthread_create(&th, &at, pk_main, (void *)(uintptr_t)(gen << 1 | (unsigned)slot))) rn_threads_live(-1, "pack");
+        pthread_attr_destroy(&at);
+    }
+    return 1;
+}
+// Segment k into memory (under pk_mu, which it may drop): the caller's thread brings it when no helper is on it. NULL: gone.
+static PkSeg *pk_get(Pack *P, int k, unsigned gen, int guest) {
+    for (;;) {
+        if (P->gen != gen) return NULL;
+        PkSeg *s = &P->s[k];
+        if (s->state == PK_HERE) return s;
+        if (s->state == PK_GONE) return NULL;
+        if (s->state == PK_FLIGHT) {
+            pthread_mutex_unlock(&pk_mu);
+            if (guest) gil_release();
+            usleep(1000);
+            if (guest) gil_acquire();
+            pthread_mutex_lock(&pk_mu);
+            continue;
+        }
+        s->state = PK_FLIGHT;
+        P->held += s->len; if (P->held > P->peak) P->peak = P->held;
+        uint32_t len = s->len;
+        uint8_t *p = malloc(len);
+        char url[160]; snprintf(url, sizeof url, "/packs/%s/%d.br", P->id, k);
+        pthread_mutex_unlock(&pk_mu);
+        if (guest) gil_release();
+        int r = p ? pk_fetch(url, p, (int)len) : -1;
+        if (guest) gil_acquire();
+        pthread_mutex_lock(&pk_mu);
+        if (P->gen != gen) { free(p); return NULL; }
+        if (r != (int)len) { free(p); P->held -= len; s->state = PK_GONE; rn_log("files: pack segment %s: %d of %u B", url, r, len); return NULL; }
+        s->p = p; s->state = PK_HERE;
+    }
+}
+static void *pk_main(void *arg) {
+    Pack *P = &packs[(uintptr_t)arg & 1];
+    unsigned gen = (unsigned)((uintptr_t)arg >> 1);
+    files_load();
+    uint64_t budget = (uint64_t)cache_limit() / 2 * BLOCK;
+    pthread_mutex_lock(&pk_mu);
+    while (P->gen == gen) {
+        while (P->next < P->ns && P->s[P->next].state != PK_NONE) P->next++;
+        if (P->next >= P->ns) break;
+        // Before the engine names the level (the boot hint), only while the boot pack comes from the page's memory, never ahead
+        // of it on the line: on the 20 Mbit line the level pack's 45 MB queued ahead of the boot's own reads (level start
+        // 49.6 s vs 27.0 s, public package, part1_level1 desktop).
+        // And at most 16 MB ahead of its level: on desktop the whole 45 MB queued ahead of the boot's last reads (menu 33.3 s vs 24.8).
+        uint64_t cap = P->armed ? budget : budget < (16u << 20) ? budget : (16u << 20);
+        int wait = !P->armed && packs[0].on && !packs[0].handed;
+        if (wait || (P->held && P->held + P->s[P->next].len > cap)) { pthread_mutex_unlock(&pk_mu); usleep(20000); pthread_mutex_lock(&pk_mu); continue; }
+        pk_get(P, P->next, gen, 0);
+    }
+    pthread_mutex_unlock(&pk_mu);
+    rn_threads_live(-1, "pack");
+    return NULL;
+}
+// The read at of the file key: bytes copied out of the pack (0 = not in it; *end = where the pack's next extent of the file starts).
+static uint32_t pk_read(Pack *P, uint64_t key, uint64_t at, uint8_t *dst, uint32_t want, uint64_t *end) {
+    pthread_mutex_lock(&pk_mu);
+    PkExt *e = P->e;
+    unsigned gen = P->gen;
+    if (!P->armed) { pthread_mutex_unlock(&pk_mu); return 0; }
+    int lo = 0, hi = P->ne - 1, i = -1;
+    while (lo <= hi) {                      // last extent at or before (key, at)
+        int m = (lo + hi) / 2; PkExt *x = &e[P->by[m]];
+        if (x->key < key || (x->key == key && x->off <= at)) { i = m; lo = m + 1; } else hi = m - 1;
+    }
+    PkExt *x = i >= 0 && e[P->by[i]].key == key ? &e[P->by[i]] : NULL;
+    if (!x || at >= x->off + x->len) {
+        int j = i + 1;
+        if (j < P->ne && e[P->by[j]].key == key && e[P->by[j]].off < *end) *end = e[P->by[j]].off;
+        uint64_t n = *end - at < want ? *end - at : want;
+        if (P->on && P->gen == gen) { P->miss++; P->miss_b += n; }
+        pthread_mutex_unlock(&pk_mu);
+        return 0;
+    }
+    uint32_t n = x->off + x->len - at < want ? (uint32_t)(x->off + x->len - at) : want, got = 0;
+    uint64_t p = x->pos + (at - x->off);
+    while (got < n) {
+        int k = (int)((p + got) / P->seg);
+        PkSeg *s = pk_get(P, k, gen, 1);
+        if (!s) { if (P->gen == gen) { P->gone++; P->gone_b += n - got; } break; }
+        uint32_t o = (uint32_t)(p + got - (uint64_t)k * P->seg), m = s->len - o < n - got ? s->len - o : n - got;
+        memcpy(dst + got, s->p + o, m);
+        got += m;
+        if (k > P->top) {
+            P->top = k;
+            // Only over the budget: the read order differs from the recording's (a chapter pick through web/ffwd.js read
+            // segment 19 early), and freeing everything PK_LAG behind sent 17.6 MB of the pack back to the server as pieces.
+            if (P->held > (uint64_t)cache_limit() / 2 * BLOCK)
+                for (int j = 0; j < k - PK_LAG; j++) if (P->s[j].state == PK_HERE) pk_free_seg(P, &P->s[j]);
+        }
+    }
+    if (P->gen == gen && got) {
+        P->hit++; P->hit_b += got;
+        if (at + got == x->off + x->len && !x->done) {
+            x->done = 1;
+            for (uint64_t j = x->pos / P->seg; j <= (x->pos + x->len - 1) / P->seg; j++)
+                if (--P->s[j].refs <= 0 && P->s[j].state == PK_HERE) pk_free_seg(P, &P->s[j]);
+            int left = 0;
+            for (int j = 0; j < P->ns && !left; j++) left = P->s[j].state != PK_GONE && P->s[j].refs > 0;
+            if (!left) pk_report(P, "read");
+        }
+        if (filelog() && P->hit % 200 == 0) pk_report(P, "so far");
+    }
+    pthread_mutex_unlock(&pk_mu);
+    return got;
+}
 static void level_prefetch_start(void) {
+    pk_start(0, "boot", 1);        // the boot pack, then the level's
     const char *e = getenv("RN_LEVELHINT");
     if (!e || !*e) return;
+    if (pk_start(1, e, 0)) return; // a pack replaces the hint
     pre_start((void *)e);
 }
 #endif
+// GM_Init names the next level (host/gamestate.c: [GM+0xb4] == 1, name at [GM+0xe0], handlers 0x4555f0 / 0x455890): its pack
+// starts now, for every way into a level that goes through GM_Init (New Game, a chapter, the next level, the co-op follow).
+void files_level_next(const char *level) {
+#ifdef __EMSCRIPTEN__
+    pk_start(1, level, 1);
+#else
+    (void)level;
+#endif
+}
+// A save is about to load ([GM+0xb4] == 2: slot [GM+0xb8], or slot -1 and the path at [GM+0xbc], executor 0x451960 -> 0x40fff0):
+// the level is the name in its chunk 0x10 (rea/map/files.md), "part<n>_level<n>[b]", the first such string in the file (chunk 1
+// before it holds the description and a TGA thumbnail). The page's own copy of the save answers (save_bytes), so this is one
+// scan of ~300 KB on the game thread, then the pack's two small requests.
+void files_level_from_save(int slot, const char *path) {
+#ifdef __EMSCRIPTEN__
+    char name[64];
+    const char *b = path && *path ? strrchr(path, '\\') : NULL;
+    if (path && *path) snprintf(name, sizeof name, "%s", b ? b + 1 : path);
+    else snprintf(name, sizeof name, "savegame%03d.mps", slot);           /* 0x868318 "%s\\savegame%03i.mps" */
+    save_index();
+    size_t nl = strlen(name);
+    for (int k = 0; k < nsaves; k++) {
+        size_t rl = strlen(saves[k].rel);
+        if (saves[k].dir || rl < nl || strcasecmp(saves[k].rel + rl - nl, name) || (rl > nl && saves[k].rel[rl - nl - 1] != '/')) continue;
+        if (save_bytes(&saves[k])) return;
+        const uint8_t *d = saves[k].data;
+        for (uint64_t i = 0; i + 12 < saves[k].size; i++) {
+            if (memcmp(d + i, "part", 4) || !isdigit(d[i + 4]) || memcmp(d + i + 5, "_level", 6) || !isdigit(d[i + 11])) continue;
+            char lv[32]; int n = 0;
+            while (n < 31 && i + n < saves[k].size && (isalnum(d[i + n]) || d[i + n] == '_')) { lv[n] = (char)d[i + n]; n++; }
+            lv[n] = 0;
+            rn_log("files: save %s holds %s", name, lv);
+            pk_start(1, lv, 1);
+            return;
+        }
+        return;
+    }
+#else
+    (void)slot; (void)path;
+#endif
+}
 int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
 #ifdef __EMSCRIPTEN__
     // Cached archive reads also separate long stretches of level initialization.
@@ -968,6 +1277,13 @@ int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
     while (done < n) {
         uint64_t at = off + done;
         uint32_t want = n - done;
+        if (packs[0].on || packs[1].on) {   // the packs first; a byte they lack comes below, up to their next extent
+            uint64_t end = UINT64_MAX, key = path_key(real);
+            uint32_t got = 0;
+            for (int k = 0; k < 2 && !got; k++) if (packs[k].on) got = pk_read(&packs[k], key, at, dst + done, want, &end);
+            if (got) { done += got; continue; }
+            if (end - at < want) want = (uint32_t)(end - at);
+        }
         if (want >= BLOCK) {        // large reads go straight to the destination, up to the first block a helper brought or is bringing
             uint64_t key = path_key(real), b = at / BLOCK, e = (at + want - 1) / BLOCK, k = b;
             pthread_mutex_lock(&blk_mu);
@@ -975,6 +1291,10 @@ int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
             pthread_mutex_unlock(&blk_mu);
             if (k == b) goto cached;    // without this the prefetched level came twice (desk_after2: Part1_Level1.ldb 101 MB for 51)
             if (k <= e) want = (uint32_t)(k * BLOCK - at);
+            if (filelog()) rn_log("refetch direct %s at %llu want %u", real, (unsigned long long)at, want);
+            pthread_mutex_lock(&blk_mu);
+            for (uint64_t x = b; x <= (at + want - 1) / BLOCK; x++) seen_set(key, x);
+            pthread_mutex_unlock(&blk_mu);
             int r = timed_read(real, at, dst + done, want);
             if (r <= 0) return -1;
             done += (uint32_t)r;
