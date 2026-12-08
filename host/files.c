@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include "host.h"
 #include "silent_music.inc"
+#include "menu_patch.inc"
 #ifdef __EMSCRIPTEN__
 #include <pthread.h>
 static void level_prefetch_start(void);
@@ -25,6 +26,158 @@ void d3d_load_checkpoint(void);
 #define NBLOCKS 640                // 160 MB; RN_FILECACHE_MB lowers it on a phone profile (web/index.html)
 #define SILENT_MUSIC_NAME "x_rn_silent.ras"
 #define SILENT_MUSIC_PATH "@x_rn_silent.ras"
+#define VIRTUAL_MENU_REL  "data/menu/menu.txt"
+#define VIRTUAL_MENU_PATH "@data/menu/menu.txt"
+static uint8_t *virtual_menu;
+static uint64_t virtual_menu_size;
+static int virtual_menu_state; // 0 = untried, 1 = ready, -1 = unavailable
+
+// Decrypt in-place using R_File::decryptWithSeed (rlmfc.dll 0x100134a0; matches tools/ras.py decrypt()).
+static void ras_decrypt(uint8_t *buf, size_t n, int32_t seed) {
+    int32_t s = seed ? seed : 1;
+    for (size_t i = 0; i < n; i++) {
+        int32_t q = s / 0xb1;
+        s = (int32_t)((uint32_t)s * 0xabu + (uint32_t)q * (uint32_t)(-0x763d));
+        uint8_t r = (uint8_t)(i % 5u);
+        uint8_t k = (uint8_t)(((i + 3u) * 6u) & 0xffu);
+        uint8_t a = (uint8_t)((uint32_t)s & 0xffu);
+        uint8_t b = buf[i];
+        b = (uint8_t)((b << r) | (b >> (8u - r)));
+        buf[i] = (uint8_t)((k ^ b) + a);
+    }
+}
+
+static uint32_t u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int read_exact(int fd, uint64_t off, uint8_t *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        int64_t r = gf_read(fd, off + got, buf + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+// Synthesize loose data/menu/menu.txt in memory from the user's own x_data.ras + menu_patch.inc.
+// R_File::load (0x10011e20) tries loose fopen before *.RAS, so this overrides x_data's menu.txt with zero
+// CDN/edge-cache mismatch (versioned by maxpayne.wasm / RN_V) and works identically on web, OPFS, and native.
+static int virtual_menu_ensure(void) {
+    if (virtual_menu_state != 0) return virtual_menu_state > 0 ? 0 : -1;
+    virtual_menu_state = -1;
+    int fd = gf_open("C:/MaxPayne/x_data.ras");
+    if (fd < 0) { rn_log("files: virtual menu skipped (x_data.ras open=%d)", fd); virtual_menu_state = 0; return -1; }
+    uint8_t hdr[0x2c];
+    if (read_exact(fd, 0, hdr, sizeof hdr) < 0 || memcmp(hdr, "RAS\0", 4) != 0) { gf_close(fd); return -1; }
+    int32_t seed = (int32_t)u32le(hdr + 4);
+    ras_decrypt(hdr + 8, 0x24, seed);
+    uint32_t nfiles = u32le(hdr + 8), ndirs = u32le(hdr + 12), ftsize = u32le(hdr + 16), dtsize = u32le(hdr + 20);
+    if (!nfiles || !ftsize || ftsize > (16u << 20) || dtsize > (16u << 20)) { gf_close(fd); return -1; }
+    uint8_t *ft = malloc(ftsize), *dt = dtsize ? malloc(dtsize) : NULL;
+    if (!ft || (dtsize && !dt)) { free(ft); free(dt); gf_close(fd); return -1; }
+    if (read_exact(fd, 0x2c, ft, ftsize) < 0 || (dtsize && read_exact(fd, (uint64_t)0x2c + ftsize, dt, dtsize) < 0)) {
+        free(ft); free(dt); gf_close(fd); return -1;
+    }
+    ras_decrypt(ft, ftsize, seed);
+    if (dt) ras_decrypt(dt, dtsize, seed);
+    // Find \data\menu\ directory index dynamically (falls back to 349 if dt scan misses; supports localized archives too).
+    int32_t menu_dir = 349;
+    if (dt) {
+        size_t dp = 0;
+        for (uint32_t d = 0; d < ndirs && dp < dtsize; d++) {
+            uint8_t *nul = memchr(dt + dp, 0, dtsize - dp);
+            if (!nul) break;
+            if (!strcasecmp((const char *)(dt + dp), "\\data\\menu\\")) { menu_dir = (int32_t)d; break; }
+            dp = (size_t)(nul - dt) + 17;
+        }
+        free(dt);
+    }
+    uint64_t base = (uint64_t)0x2c + ftsize + dtsize, rel = 0, menu_off = 0;
+    uint32_t menu_sz = 0, menu_method = 0;
+    size_t p = 0;
+    for (uint32_t i = 0; i < nfiles && p < ftsize; i++) {
+        uint8_t *nul = memchr(ft + p, 0, ftsize - p);
+        if (!nul) break;
+        size_t e = (size_t)(nul - ft);
+        if (e + 0x29 > ftsize) break;
+        uint32_t orig = u32le(ft + e + 1), stored = u32le(ft + e + 5), dir = u32le(ft + e + 13), method = u32le(ft + e + 21);
+        if (!strcasecmp((const char *)(ft + p), "menu.txt") && (int32_t)dir == menu_dir) {
+            menu_off = base + rel;
+            menu_sz = orig;
+            menu_method = method;
+            break;
+        }
+        rel += stored;
+        p = e + 0x29;
+    }
+    free(ft);
+    if (!menu_sz || menu_method != 3 || menu_sz > (1u << 20)) {
+        rn_log("files: virtual menu skipped (menu.txt dir=%d sz=%u method=%u)", menu_dir, menu_sz, menu_method);
+        gf_close(fd);
+        return -1;
+    }
+    char *orig = malloc(menu_sz + 1);
+    if (!orig) { gf_close(fd); return -1; }
+    if (read_exact(fd, menu_off, (uint8_t *)orig, menu_sz) < 0) { free(orig); gf_close(fd); return -1; }
+    gf_close(fd);
+    orig[menu_sz] = 0;
+
+    // Same transforms and order as tools/ras.py cheats_menu(): menu center (header), difficulties unlocked (OnInit),
+    // Chapters before Load Game, Co-op + Cheats before Credits. A missing center line only keeps the retail value.
+    const char *p_off = strstr(orig, MENU_PATCH_OFFSET_OLD);
+    const char *p_on = strstr(orig, MENU_PATCH_ONINIT_ANCHOR);
+    const char *p_ch = strstr(orig, MENU_PATCH_CHAPTERS_ANCHOR);
+    const char *p_cr = strstr(orig, MENU_PATCH_ANCHOR);
+    size_t off_old_len = sizeof(MENU_PATCH_OFFSET_OLD) - 1, off_new_len = sizeof(MENU_PATCH_OFFSET_NEW) - 1;
+    size_t on_anchor_len = sizeof(MENU_PATCH_ONINIT_ANCHOR) - 1;
+    if (!p_on || !p_ch || !p_cr || p_on + on_anchor_len > p_ch || p_ch > p_cr) {
+        rn_log("files: virtual menu skipped (anchors not found in x_data.ras menu.txt)");
+        free(orig);
+        return -1;
+    }
+    if (p_off && p_off + off_old_len > p_on) p_off = NULL;
+    if (!p_off) rn_log("files: virtual menu keeps retail MenuTextOffsetY (line not found before OnInit)");
+    size_t on_extra_len = sizeof(MENU_PATCH_ONINIT_EXTRA) - 1;
+    size_t chap_len = sizeof(MENU_PATCH_CHAPTERS_PAGE) - 1;
+    size_t pages_len = sizeof(MENU_PATCH_PAGES) - 1;
+    size_t total = menu_sz - (p_off ? off_old_len : 0) + (p_off ? off_new_len : 0) + on_extra_len + chap_len + pages_len;
+    uint8_t *out = malloc(total + 1);
+    if (!out) { free(orig); return -1; }
+    uint8_t *w = out;
+    const char *r = orig;
+#define MENU_COPY(src, n) do { size_t n_ = (size_t)(n); memcpy(w, (src), n_); w += n_; } while (0)
+    if (p_off) {
+        MENU_COPY(r, p_off - r);
+        MENU_COPY(MENU_PATCH_OFFSET_NEW, off_new_len);
+        r = p_off + off_old_len;
+    }
+    MENU_COPY(r, (p_on + on_anchor_len) - r);
+    MENU_COPY(MENU_PATCH_ONINIT_EXTRA, on_extra_len);
+    r = p_on + on_anchor_len;
+    MENU_COPY(r, p_ch - r);
+    MENU_COPY(MENU_PATCH_CHAPTERS_PAGE, chap_len);
+    r = p_ch;
+    MENU_COPY(r, p_cr - r);
+    MENU_COPY(MENU_PATCH_PAGES, pages_len);
+    r = p_cr;
+    MENU_COPY(r, (orig + menu_sz) - r);
+#undef MENU_COPY
+    if ((size_t)(w - out) != total) {
+        rn_log("files: virtual menu skipped (size %zu != %zu)", (size_t)(w - out), total);
+        free(out);
+        free(orig);
+        return -1;
+    }
+    *w = 0;
+    free(orig);
+    virtual_menu = out;
+    virtual_menu_size = (uint64_t)(w - out);
+    virtual_menu_state = 1;
+    rn_log("files: virtual %s ready (%llu B from x_data.ras)", VIRTUAL_MENU_REL, (unsigned long long)virtual_menu_size);
+    return 0;
+}
 // Save files live whole in memory (data): changed there, written back whole by gf_flush and gf_close.
 typedef struct {
     int used, refs, save, dirty, snap;      // snap: a read-only handle whose bytes were all read at open (a save)
@@ -377,6 +530,12 @@ static int lookup(const char *gpath, char *real, size_t n, uint64_t *size) {
         *size = sizeof silent_music;
         return 0;
     }
+    // Virtual loose menu.txt (Co-op + Cheats + unlocked difficulties), spliced from the user's x_data.ras.
+    if (!save && !strcasecmp(rel, VIRTUAL_MENU_REL) && virtual_menu_ensure() == 0) {
+        snprintf(real, n, "%s", VIRTUAL_MENU_PATH);
+        *size = virtual_menu_size;
+        return 0;
+    }
     if (!save && omitted(rel)) {
         if (filelog()) rn_log("files: omitted %s", rel);
         return -1;
@@ -450,6 +609,7 @@ int gf_open(const char *gpath) {
         if (g->used) continue;
         memset(g, 0, sizeof *g);
         if (!strcmp(real, SILENT_MUSIC_PATH)) g->literal = silent_music;
+        else if (!strcmp(real, VIRTUAL_MENU_PATH)) g->literal = virtual_menu;
 #ifndef __EMSCRIPTEN__
         if (!g->literal) {
             g->f = fopen(real, "rb");
@@ -492,13 +652,16 @@ void gf_close(int id) {
 }
 // Reads up to n bytes at off; returns the count (short at the end of the file), -1 on an I/O error.
 #ifdef __EMSCRIPTEN__
-// One request to the server, counted for the telemetry (the callers hold the GIL).
+// One request to the server, counted for the telemetry (callers hold the GIL and no mutex).
 static int timed_read(const char *real, uint64_t at, uint8_t *dst, uint32_t n) {
     files_load();
     uint64_t t0 = now_us();
+    gil_release();
     int r = web_read(real, (double)at, dst, (int)n);
-    if (filelog()) { static int k; if (k++ < 40000) rn_log("fetch %s off %llu n %u -> %d %.1f ms", real, (unsigned long long)at, n, r, (double)(now_us() - t0) / 1000); }
-    rn_telem.read_ms += (double)(now_us() - t0) / 1000;
+    uint64_t dt = now_us() - t0;
+    gil_acquire();
+    if (filelog()) { static int k; if (k++ < 40000) rn_log("fetch %s off %llu n %u -> %d %.1f ms", real, (unsigned long long)at, n, r, (double)dt / 1000); }
+    rn_telem.read_ms += (double)dt / 1000;
     rn_telem.reads++;
     rn_telem.read_kb += (r > 0 ? (uint32_t)r : 0) >> 10;
     return r;
@@ -511,9 +674,10 @@ typedef struct { uint64_t key, blk, used; uint8_t *p; uint32_t len; enum BlkStat
 // blk_mu, a request to the server never does (pattern of RE-NFSU host/files.c blk_mu, Blk pieces).
 static pthread_mutex_t blk_mu = PTHREAD_MUTEX_INITIALIZER;
 static int pre_count;                                  // BLK_PREFETCHED blocks (under blk_mu)
-static struct { uint64_t key, b0, b1; int on; } inflight[5];   // requests on their way (under blk_mu): 0-3 the helpers, 4 the guest
+#define NINFLIGHT 12
+static struct { uint64_t key, b0, b1; int on; } inflight[NINFLIGHT];   // requests on their way (under blk_mu): 0-3 the helpers, 4+ guests
 static int in_flight(uint64_t key, uint64_t b) {
-    for (int i = 0; i < 5; i++) if (inflight[i].on && inflight[i].key == key && b >= inflight[i].b0 && b <= inflight[i].b1) return 1;
+    for (int i = 0; i < NINFLIGHT; i++) if (inflight[i].on && inflight[i].key == key && b >= inflight[i].b0 && b <= inflight[i].b1) return 1;
     return 0;
 }
 static Block blocks[NBLOCKS];
@@ -596,40 +760,73 @@ static Block *block_slot(int keep_pre) {
 // Read-ahead: a miss on the block after the file's last miss doubles the run fetched in that one request (1, 2, 4 .. RA_MAX
 // blocks), as a disk read-ahead does. Over the internet a load is request count x round trip (rea/map/load.md), and a level
 // streams its archives mostly in order (2026-11-19: 72 of 175 archive reads to the menu started where the last one ended).
-#define RA_MAX 16                  // 4 MB per request at most
+#define RA_MAX 16                  // 4 MB per request at most (1 MB when cache_limit() <= 128 blocks / 32 MB)
 static Block *block_get(GFile *g, uint64_t b) {
     uint64_t key = path_key(g->real);
     Block *c;
-    for (;;) {      // a helper has this block on its way: wait for it, not a second request
+    for (;;) {      // a helper or concurrent guest reader has this block on its way: wait for it without holding the GIL
         c = block_find(key, b);
         if (c) { c->used = ++block_clock; block_state(c, BLK_USED); return c; }
         if (!in_flight(key, b)) break;
-        pthread_mutex_unlock(&blk_mu); usleep(1000); pthread_mutex_lock(&blk_mu);
+        pthread_mutex_unlock(&blk_mu);
+        gil_release();
+        usleep(1000);
+        gil_acquire();
+        pthread_mutex_lock(&blk_mu);
     }
+    int ra_max = cache_limit() <= 32 * 4 ? 4 : RA_MAX;
     static uint64_t last_key, last_blk, run = 1;
-    run = key == last_key && b == last_blk + 1 ? (run * 2 > RA_MAX ? RA_MAX : run * 2) : 1;
+    run = key == last_key && b == last_blk + 1 ? (run * 2 > (uint64_t)ra_max ? (uint64_t)ra_max : run * 2) : 1;
     uint64_t at = b * BLOCK, nb = 1;
     while (nb < run && (b + nb) * BLOCK < g->size && !block_find(key, b + nb) && !in_flight(key, b + nb)) nb++;   // a helper's blocks are not asked twice
     uint64_t want = g->size - at < nb * BLOCK ? g->size - at : nb * BLOCK;
-    static uint8_t *buf;
-    if (!buf && !(buf = malloc(RA_MAX * BLOCK))) return NULL;
-    inflight[4].key = key; inflight[4].b0 = b; inflight[4].b1 = b + nb - 1; inflight[4].on = 1;   // the helpers skip it (desk_after: 233 MB vs 137 MB unique by 70 s)
+    int slot = -1;
+    for (int i = 4; i < NINFLIGHT; i++) if (!inflight[i].on) { slot = i; break; }
+    static uint8_t *slot4_buf;
+    static int slot4_cap;
+    uint8_t *buf;
+    int own_buf = 0;
+    if (slot == 4) {
+        if (!slot4_buf || slot4_cap < ra_max) {
+            uint8_t *nbuf = realloc(slot4_buf, (size_t)ra_max * BLOCK);
+            if (!nbuf) return NULL;
+            slot4_buf = nbuf;
+            slot4_cap = ra_max;
+        }
+        buf = slot4_buf;
+    } else {
+        buf = malloc((size_t)want);
+        if (!buf) return NULL;
+        own_buf = 1;
+    }
+    if (slot >= 0) {
+        inflight[slot].key = key; inflight[slot].b0 = b; inflight[slot].b1 = b + nb - 1; inflight[slot].on = 1;   // the helpers skip it (desk_after: 233 MB vs 137 MB unique by 70 s)
+    }
+    char real[512];
+    snprintf(real, sizeof real, "%s", g->real);
     pthread_mutex_unlock(&blk_mu);
-    int r = timed_read(g->real, at, buf, (uint32_t)want);
+    int r = timed_read(real, at, buf, (uint32_t)want);
     pthread_mutex_lock(&blk_mu);
-    inflight[4].on = 0;
-    if (r <= 0) return NULL;
+    if (slot >= 0) inflight[slot].on = 0;
+    if (r <= 0) { if (own_buf) free(buf); return NULL; }
     last_key = key; last_blk = b + nb - 1;
     Block *first = NULL;
     for (uint64_t k = 0; k < nb && k * BLOCK < (uint64_t)r; k++) {
-        Block *v = block_slot(0);
-        if (!v->p && !(v->p = malloc(BLOCK))) return NULL;
-        uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
-        memcpy(v->p, buf + k * BLOCK, len);
-        v->key = key; v->blk = b + k; v->len = len; v->used = ++block_clock;
-        block_state(v, BLK_USED);
+        Block *v = block_find(key, b + k);
+        if (!v) {
+            v = block_slot(0);
+            if (!v->p && !(v->p = malloc(BLOCK))) { if (own_buf) free(buf); return NULL; }
+            uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
+            memcpy(v->p, buf + k * BLOCK, len);
+            v->key = key; v->blk = b + k; v->len = len; v->used = ++block_clock;
+            block_state(v, BLK_USED);
+        } else {
+            v->used = ++block_clock;
+            block_state(v, BLK_USED);
+        }
         if (!first) first = v;
     }
+    if (own_buf) free(buf);
     if (first) first->used = ++block_clock;     // the block asked for is the newest
     return first;
 }
@@ -765,18 +962,20 @@ int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
     if (g->literal) { memcpy(dst, g->literal + off, n); return n; }
     if (g->save || g->snap) { memcpy(dst, g->data + off, n); return n; }
 #ifdef __EMSCRIPTEN__
+    char real[512];
+    snprintf(real, sizeof real, "%s", g->real);
     uint32_t done = 0;
     while (done < n) {
         uint64_t at = off + done;
         uint32_t want = n - done;
         if (want >= BLOCK) {        // large reads go straight to the destination, up to the first block a helper brought or is bringing
-            uint64_t key = path_key(g->real), b = at / BLOCK, e = (at + want - 1) / BLOCK, k = b;
+            uint64_t key = path_key(real), b = at / BLOCK, e = (at + want - 1) / BLOCK, k = b;
             pthread_mutex_lock(&blk_mu);
             while (k <= e && !block_find(key, k) && !in_flight(key, k)) k++;
             pthread_mutex_unlock(&blk_mu);
             if (k == b) goto cached;    // without this the prefetched level came twice (desk_after2: Part1_Level1.ldb 101 MB for 51)
             if (k <= e) want = (uint32_t)(k * BLOCK - at);
-            int r = timed_read(g->real, at, dst + done, want);
+            int r = timed_read(real, at, dst + done, want);
             if (r <= 0) return -1;
             done += (uint32_t)r;
             continue;
@@ -866,7 +1065,7 @@ int gf_create(const char *gpath, int disp, int *existed) {
     g->used = g->refs = g->save = 1;
     snprintf(g->real, sizeof g->real, "%s", real);
     g->cap = size > 4096 ? size : 4096;
-    g->data = calloc(1, g->cap);
+    if (!(g->data = calloc(1, g->cap))) { g->used = g->refs = g->save = g->cap = 0; return -1; }
     if (r == 0 && disp != 2 && disp != 5) {                   // keep the contents
 #ifdef __EMSCRIPTEN__
         SaveEnt *e = save_get(real + 5);
@@ -890,10 +1089,14 @@ int gf_is_save(int id) { return files[id].save; }
 int64_t gf_write(int id, uint64_t off, const uint8_t *src, uint32_t n) {
     GFile *g = &files[id];
     if (!g->save) return -1;
+    // A save is small; guard off and n separately so off+n cannot wrap uint64_t around g->cap or loop cap*=2 to 0.
+    if (off > (1ull << 31) || n > (1ull << 31) - off) return -1;
     if (off + n > g->cap) {
-        uint64_t cap = g->cap;
+        uint64_t cap = g->cap ? g->cap : 4096;
         while (off + n > cap) cap *= 2;
-        g->data = realloc(g->data, cap);
+        uint8_t *d = realloc(g->data, cap);
+        if (!d) return -1;                                    // the old buffer stays valid and owned by g
+        g->data = d;
         memset(g->data + g->cap, 0, cap - g->cap);
         g->cap = cap;
     }
@@ -935,6 +1138,7 @@ int gf_copy(const char *src, const char *dst, int fail_if_exists, int move) {
     if (in < 0) return -1;
     uint64_t n = gf_size(in);
     uint8_t *buf = malloc(n ? n : 1);
+    if (!buf) { gf_close(in); return -2; }
     int64_t got = n ? gf_read(in, 0, buf, (uint32_t)n) : 0;
     gf_close(in);
     int existed = 0, out = got == (int64_t)n ? gf_create(dst, fail_if_exists ? 1 : 2, &existed) : -1, r = 0;

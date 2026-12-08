@@ -63,3 +63,10 @@ mb = ecx on entry; a page's +0xc is its `id =`, so Cheats gets `id = 6;` (after 
 
 ## 8. Unknown
 X_MenuSave 0x7d4c8c / X_MenuLoad 0x7d4ccc per-slot enabling, and what 0x421ab0 checks, were not read. The rest is from code, the shipped scripts or the OWNER's data. No browser, game or build was run.
+
+## 9. Live menu mutation & X_MenuPage layout (2026-12-07)
+Verified in Ghidra corpus (`rea/c/MaxPayne.exe/00634080.c`, `00633fe0.c`, `00636710.c`, `00635be0.c`) and implemented in `host/cheats.c`:
+- Submenu entries built by `0x634080` use `operator_new(0x4a)` and `X_MenuPage` ctor `0x633fe0`, which runs `X_MenuLine` ctor `0x636710` on the same object before writing vtable `0x7d4a64`. Submenu pages therefore share `P_Text*` at `+0x04`, `ID` at `+0x0c`, and `toolTip` (`std::rs`) at `+0x11` with ordinary lines (`in_mem(..., 0x24)` covers both).
+- Page refresh (`0x635be0`) only sets color fields (`+0x168`, `+0x18c`) and adjusts focus; it never reprints child text, and refreshing `g_root_page` disrupts focus. Live labels (`Co-op (N Open)`, `Open Games (N)`) call `P_Text::print` directly on `[line+0x04]` without refreshing the Root page.
+- `ID = 21` collides between the `Open Games` submenu page and the `Ready` toggle (`host/cheats.c`). Match submenu lines by exact page pointer (`g_coop_page` in Root, `g_lobbies_page` in Co-op), never by `ID` alone.
+- The `Co-op` submenu fits 10 lines before column clipping, so Line `100` mutates contextually (`Quick Join` / `Invite <CODE>` / `Kick Partner`) instead of adding rows.

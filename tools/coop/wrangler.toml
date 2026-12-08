@@ -1,0 +1,22 @@
+# Online co-op relay (tools/coop/worker.js + Durable Objects CoopRoom & CoopDirectory).
+# Only maxpayne.cc/ws/* goes through it; every other path stays on the R2 site.
+name = "maxpayne-coop"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+routes = [{ pattern = "maxpayne.cc/ws/*", zone_name = "maxpayne.cc" }]
+
+[[durable_objects.bindings]]
+name = "COOP"
+class_name = "CoopRoom"
+
+[[durable_objects.bindings]]
+name = "LOBBIES"
+class_name = "CoopDirectory"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoopRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["CoopDirectory"]

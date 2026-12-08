@@ -84,3 +84,11 @@ UNKNOWN: wall-clock load gain; this load (10.6 s referee) is not comparable to t
 Dropped A (same run): web/gpu.js showQueued's 2 ms gate `t < nextShow - 2` was suspected of skipping
 ready frames. A counter for frames the old gate would have held read early=0 for the whole run, so the
 gate is not the cause of "vsync wait (missed beat)" frames; the change was reverted.
+
+## Mid-frame presents (2026-12-06)
+
+FACT: at the 16 ms cadence (b15f72e) the checkpoint, called from draw_cmd and texture uploads inside a frame, presented a
+cleared or half-drawn backbuffer whenever a frame took over 16 ms: every 30 fps phone frame in the menu and loads. Live
+headless probe, ?device=phone: per-rAF canvas luminance alternated 17/0 (black frames had 0 draws). Desktop at 60 fps hid it.
+Decision: `dev.drawn` (set by Clear and draws, reset by Present); the checkpoint only re-presents a finished frame.
+After, same probe on the fixed build: 0 black rAFs of 240 (level and Esc menu, with and without ?level).

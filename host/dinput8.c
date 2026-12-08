@@ -240,11 +240,14 @@ static uint32_t IDirectInputDevice8A_Unacquire(Ctx *c) {
     mouse_hold();
     return DI_OK;
 }
+void coop_poll(Ctx *c);
+
 static uint32_t IDirectInputDevice8A_GetDeviceState(Ctx *c) {
     SELF(I_DEV);
     uint32_t n = ARG(1), p = ARG(2);
     input_poll();
     jump_poll(c);                                         // RN_JUMP (host/jump.c), test only
+    coop_poll(c);
     if (!o->acquired) return DIERR_NOTACQUIRED;
     if (!p || n != o->data_size) return DIERR_INVALIDPARAM;
     memset(G(p), 0, n);
@@ -615,6 +618,14 @@ void dinput8_button(int b, int down) {
         o->buttons[b] = down ? 0x80 : 0;
         for (int j = 0; j < o->nf; j++) if (o->f[j].what == 0x100u + b) push(o, o->f[j].ofs, o->buttons[b], 0);
     }
+}
+int dinput8_button_down(int b) {
+    if (b < 0 || b >= 8) return 0;
+    for (int k = 0; k < nobjs; k++) {
+        Obj *o = &objs[k];
+        if (o->iface == I_DEV && o->kind == MOUSE && o->acquired && (o->buttons[b] & 0x80)) return 1;
+    }
+    return 0;
 }
 void dinput8_motion(int32_t dx, int32_t dy, int32_t dz) {
     int32_t d[3] = {dx, dy, dz};

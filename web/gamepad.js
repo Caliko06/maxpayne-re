@@ -10,32 +10,64 @@ function startGamepad(input) {
   const MENU = { 0: K.ENTER, 1: K.ESC, 9: K.ESC, 12: K.UP, 13: K.DOWN, 14: K.LEFT, 15: K.RIGHT };
   const pressed = new Map();         // button index -> the action it holds down, so a release matches its press across modes
   function act(a, down) {
+    if (down) window.__mpCoop?.notifyActive?.();
     if (a === 'fire') input.button(0, down);
     else if (a === 'time') input.button(1, down);
     else if (a === 'next' || a === 'prev') { if (down) input.wheel(a === 'next' ? -120 : 120); }
     else input.key(a, down);
   }
-  let moved = 0, seen = false;
-  function tick() {
-    requestAnimationFrame(tick);
-    const pad = [...navigator.getGamepads()].find(p => p?.connected && p.mapping === 'standard');
-    if (!pad) { if (seen) { for (const [i, a] of pressed) { act(a, false); pressed.delete(i); } if (moved) { [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if (moved & b) input.key(k, false); }); moved = 0; } seen = false; } return; }
-    seen = true;
-    const play = input.mode() === 3, map = play ? PLAY : MENU;
-    pad.buttons.forEach((b, i) => {
-      const on = b.pressed || b.value > 0.5, had = pressed.get(i);
-      if (on && had === undefined && map[i] !== undefined) { pressed.set(i, map[i]); act(map[i], true); }
-      else if (!on && had !== undefined) { pressed.delete(i); act(had, false); }
-    });
-    // Sticks: left walks (the game moves by keys), right aims. In a menu the left stick stays off: the D-pad moves.
-    const [lx, ly, rx, ry] = pad.axes;
-    const next = !play ? 0 : (ly < -0.4 ? 1 : 0) | (ly > 0.4 ? 2 : 0) | (lx < -0.4 ? 4 : 0) | (lx > 0.4 ? 8 : 0);
-    [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if ((next ^ moved) & b) input.key(k, !!(next & b)); });
-    moved = next;
-    if (play) {
-      const curve = v => Math.abs(v) < DEAD ? 0 : Math.sign(v) * ((Math.abs(v) - DEAD) / (1 - DEAD)) ** 2 * LOOK;
-      input.move(curve(rx), curve(ry));
-    }
+  let moved = 0, seen = false, rafId = 0;
+  function hasGamepad(dropped) {
+    try {
+      const pads = navigator.getGamepads?.();
+      return !!(pads && [...pads].some(p => p && p !== dropped && p.connected !== false));
+    } catch { return false; }
   }
-  requestAnimationFrame(tick);
+  function releaseAll() {
+    for (const [i, a] of pressed) { act(a, false); pressed.delete(i); }
+    if (moved) { [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if (moved & b) input.key(k, false); }); moved = 0; }
+    seen = false;
+  }
+  function stopLoop() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (seen) releaseAll();
+  }
+  function startLoop() {
+    if (!rafId) rafId = requestAnimationFrame(tick);
+  }
+  addEventListener('blur', releaseAll);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+  function tick() {
+    rafId = 0;
+    if (!document.hidden) {
+      let pads;
+      try { pads = navigator.getGamepads(); } catch { pads = null; }
+      const pad = pads && [...pads].find(p => p?.connected && p.mapping === 'standard');
+      if (!pad) {
+        if (seen) releaseAll();
+        if (!pads || ![...pads].some(p => p && p.connected !== false)) return;
+      } else {
+        seen = true;
+        const play = input.mode() === 3, map = play ? PLAY : MENU;
+        pad.buttons.forEach((b, i) => {
+          const on = b.pressed || b.value > 0.5, had = pressed.get(i);
+          if (on && had === undefined && map[i] !== undefined) { pressed.set(i, map[i]); act(map[i], true); }
+          else if (!on && had !== undefined) { pressed.delete(i); act(had, false); }
+        });
+        // Sticks: left walks (the game moves by keys), right aims. In a menu the left stick stays off: the D-pad moves.
+        const [lx = 0, ly = 0, rx = 0, ry = 0] = pad.axes || [];
+        const next = !play ? 0 : (ly < -0.4 ? 1 : 0) | (ly > 0.4 ? 2 : 0) | (lx < -0.4 ? 4 : 0) | (lx > 0.4 ? 8 : 0);
+        [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if ((next ^ moved) & b) input.key(k, !!(next & b)); });
+        moved = next;
+        if (play) {
+          const curve = v => Math.abs(v) < DEAD ? 0 : Math.sign(v) * ((Math.abs(v) - DEAD) / (1 - DEAD)) ** 2 * LOOK;
+          input.move(curve(rx), curve(ry));
+        }
+      }
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+  addEventListener('gamepadconnected', startLoop);
+  addEventListener('gamepaddisconnected', e => { if (!hasGamepad(e?.gamepad)) stopLoop(); });
+  if (hasGamepad()) startLoop();
 }

@@ -13,30 +13,35 @@ telemetry (web/telemetry.js) to build/telemetry.ndjson (headless Chrome: build/w
 Usage: python3 tools/serve.py <game dir> [port]     (default port 5181)
 """
 from datetime import datetime, timezone
-import gzip, hashlib, http.server, json, os, re, shutil, sys, threading, urllib.parse
+import gzip, hashlib, http.server, json, os, re, select, shutil, socket, sys, threading, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN_LOCK = threading.Lock()
+USAGE = "usage: python3 tools/serve.py <game dir> [port]   (default port 5181)"
+if len(sys.argv) < 2:
+    sys.exit(USAGE)
 GAME = os.path.abspath(sys.argv[1])
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5181
+try:
+    PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5181
+except ValueError:
+    sys.exit(f"serve: port must be a number, got {sys.argv[2]!r}\n{USAGE}")
+if not os.path.isdir(GAME):          # a typo here used to serve an empty tree and fail later inside the page
+    sys.exit(f"serve: game folder not found: {GAME}\n  it is the original Max Payne install (x_data.ras, MaxPayne.exe)")
+if not os.path.isfile(os.path.join(ROOT, "web", "index.html")):
+    sys.exit(f"serve: {ROOT}/web/index.html missing: this is not the repo root layout tools/serve.py expects")
 # The OWNER's saves (port 5181) live in save/; every test port gets its own save-<port>/, so a slice run never rewrites them.
 SAVE = os.path.join(os.path.dirname(GAME), "save" if PORT == 5181 else f"save-{PORT}")
 SWEEP = os.environ.get("RN_SWEEP_DIR")
-if SWEEP and PORT not in range(5190, 5200):
-    raise ValueError("sweep requires port 5190–5199")
-# Extra game files the OWNER's install does not hold (read-only): a_cheats.ras = x_data's menu.txt with a Cheats page (tools/ras.py).
-# It sorts before x_data.ras, so the game's *.RAS glob (host/files.c) searches it first. Served as /game/a_cheats.ras, listed in
-# /game-files.json and, for the page's OPFS copy (web/opfs.js), in /extra-files.json.
+if SWEEP and not (5190 <= PORT < 5200 or 5300 <= PORT < 5400):   # test ports only, never the OWNER's 5181
+    raise ValueError("sweep requires port 5190–5199 or 5300–5399")
+# Extra game files served alongside the read-only install (currently empty: menu.txt is synthesized virtually in host/files.c
+# from x_data.ras so it stays versioned with maxpayne.wasm and avoids edge-cache mismatches).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EXTRA = {}
 import launcher_assets
 GAMEFILES = launcher_assets.GameFiles(GAME)
-if os.path.isfile(os.path.join(GAME, "x_data.ras")):
-    import ras
-    EXTRA["a_cheats.ras"] = os.path.join(SWEEP or os.path.join(ROOT, "build", "extra"), "a_cheats.ras")
-    os.makedirs(os.path.dirname(EXTRA["a_cheats.ras"]), exist_ok=True)
-    with open(EXTRA["a_cheats.ras"], "wb") as f:
-        f.write(ras.cheats_archive(GAME))
+if not os.path.isfile(os.path.join(GAME, "x_data.ras")):
+    print(f"serve: warning: no x_data.ras in {GAME}: game data is missing or incomplete", file=sys.stderr)
 
 
 # Static files (web/, /img/) go out compressed and revalidated (NFSU2-web ships its wasm brotli-compressed, Chrome keeps it):
@@ -80,6 +85,8 @@ def listing(top, dirs=False):
         if dirs:                            # the save folder's index keeps empty directories too (size -1, host/files.c)
             files += [[os.path.relpath(os.path.join(d, n), top), -1] for n in subs]
         for n in names:
+            if top == GAME and n.lower() == "a_cheats.ras":
+                continue  # virtual data/menu/menu.txt in host/files.c replaced a_cheats.ras
             p = os.path.join(d, n)
             files.append([os.path.relpath(p, top), os.path.getsize(p)])
     if top == GAME:
@@ -92,6 +99,68 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     # reuse one connection. Every answer below has a Content-Length or no body (204/304).
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True          # headers and body are two writes: with keep-alive, Nagle + delayed ACK cost 40 ms each
+
+    def do_GET(self):
+        # Same-origin proxy for /ws/lobbies (HTTP JSON list from local co-op relay; never hijack Upgrade requests).
+        if self.headers.get("Upgrade", "").lower() != "websocket" and (self.path == "/ws/lobbies" or self.path.startswith("/ws/lobbies?")):
+            import urllib.request
+            try:
+                port = int(os.environ.get("RN_COOP_RELAY_PORT", "5189"))
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/ws/lobbies", timeout=3) as resp:
+                    body = resp.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                body = b'{"ok":false,"lobbies":[]}'
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            return
+        # Same-origin WebSocket endpoint for TLS terminators such as Tailscale Serve. The local relay owns
+        # room semantics; this handler only tunnels /ws/<room> and leaves its handshake/protocol intact.
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            if not re.fullmatch(r"/ws/[\w-]{1,64}(?:\?[\w=&%-]*)?", self.path):
+                self.send_error(404)
+                return
+            upgraded = False
+            try:
+                relay = socket.create_connection(("127.0.0.1", int(os.environ.get("RN_COOP_RELAY_PORT", "5189"))), timeout=5)
+                relay.settimeout(None)
+                request = [f"{self.command} {self.path} HTTP/1.1\r\n"]
+                for name, value in self.headers.items():
+                    request.append(f"{name}: {value}\r\n")
+                relay.sendall(("".join(request) + "\r\n").encode("latin-1"))
+                response = bytearray()
+                while not response.endswith(b"\r\n\r\n"):
+                    chunk = relay.recv(1)
+                    if not chunk:
+                        raise ConnectionError("co-op relay closed before WebSocket handshake")
+                    response += chunk
+                    if len(response) > 16384:
+                        raise ConnectionError("co-op relay handshake too large")
+                self.connection.sendall(response)
+                upgraded = True
+                self.close_connection = True
+                while True:
+                    readable, _, _ = select.select((self.connection, relay), (), ())
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        (relay if source is self.connection else self.connection).sendall(data)
+            except (OSError, ConnectionError) as exc:
+                if not upgraded and not self.wfile.closed:
+                    self.send_error(502, f"co-op relay unavailable: {exc}")
+            finally:
+                if 'relay' in locals():
+                    relay.close()
+            return
+        self._do_get_content()
 
     def do_PUT(self):
         self._cache = None
@@ -224,7 +293,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self._cache = None
         super().do_HEAD()
 
-    def do_GET(self):
+    def _do_get_content(self):
         self._cache = None
         route = self.path.split("?", 1)[0]
         if route == "/extra-files.json":
@@ -435,7 +504,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 
 Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml"}
-with http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+try:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+except OSError as exc:                  # another serve.py (or any process) owns the port: say which, do not dump a traceback
+    sys.exit(f"serve: cannot listen on 127.0.0.1:{PORT}: {exc}\n  another server holds it; pick another port, e.g. "
+             f"{PORT + 1} (test ports use their own save-{PORT + 1}/)")
+with server:
     if SWEEP and os.path.lexists(SAVE):
         if os.path.islink(SAVE):
             os.unlink(SAVE)

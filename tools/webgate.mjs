@@ -10,13 +10,13 @@ import { pathToFileURL } from 'node:url';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const envTouch = !!process.env.RN_TOUCH && process.env.RN_TOUCH !== '0';   // RN_TOUCH=0 is off, not a truthy string
-export function launchGate(url, { touch = envTouch } = {}) {
+export function launchGate(url, { touch = envTouch, ignoreHTTPSErrors = false, profileTag = '' } = {}) {
   const mac = process.platform === 'darwin';
   const args = (process.env.RN_GPU_ARGS || (mac ? '--use-angle=metal --ignore-gpu-blocklist --enable-unsafe-webgpu'
     : '--use-angle=vulkan --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan --use-vulkan=native --ignore-gpu-blocklist --enable-unsafe-webgpu')).split(' ');
   const lean = ['--mute-audio', '--no-first-run', '--disable-extensions', '--disable-sync', '--disable-default-apps',
     '--disable-component-update', '--disable-background-networking', '--disable-features=Translate,MediaRouter,OptimizationHints'];
-  const profile = `build/chrome-gate-${new URL(url).port || 80}`;
+  const profile = `build/chrome-gate-${new URL(url).port || 80}${profileTag}`;
   const botChrome = join(homedir(), '.local/bin/chrome-bot');
   let executablePath = process.env.RN_CHROME || undefined;
   if (!executablePath && mac && existsSync(botChrome)) executablePath = botChrome;
@@ -25,7 +25,8 @@ export function launchGate(url, { touch = envTouch } = {}) {
     try { pwPath = chromium.executablePath(); } catch {}
     if ((!pwPath || !existsSync(pwPath)) && existsSync(botChrome)) executablePath = botChrome;
   }
-  return chromium.launchPersistentContext(profile, { headless: true, args: [...args, ...lean],
+  return chromium.launchPersistentContext(profile, { headless: true, ignoreHTTPSErrors,
+    args: [...args, ...lean, ...(ignoreHTTPSErrors ? ['--ignore-certificate-errors'] : [])],
     executablePath, viewport: process.env.RN_VIEW ? Object.fromEntries(['width', 'height'].map((k, i) => [k, +process.env.RN_VIEW.split('x')[i]]))   // RN_VIEW=390x844: a portrait phone
       : touch ? { width: 844, height: 390 } : { width: 1280, height: 900 },
     hasTouch: touch, isMobile: touch,

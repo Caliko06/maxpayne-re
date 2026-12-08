@@ -85,15 +85,19 @@
       values: values([1024, 2048, 4096]), def: '4096' },
     // Cheats: console aliases of x_data 2_console.txt run as RN_JUMP lines once the level is up with control (host/jump.c:121-122).
     // One statement per line ('|'), commas written '~' (jump.c:119 turns them back; the web ?env= list splits on ',').
-    { id: 'dios', group: 'cheats', label: 'God mode', hint: 'Immortal, full health.', type: 'toggle',
+    // Unlock all: launcher chapters past the furthest save, and the three difficulties the original opens only after the ending
+    // (registry Game Level nightmare/hell/timedmode, read by 0x421b10 -> 0x44c050 for menu ids 7..10; web/launcher-controls.js writes them).
+    { id: 'desbloquear', group: 'cheats', section: 'Progress', label: 'Unlock all', hint: 'Every chapter and every difficulty (Nightmare, Hell, New York Minute) open from the start. Off: as in the original, you open them by playing.', type: 'toggle',
+      values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '1' },
+    { id: 'dios', group: 'cheats', section: 'In game', label: 'God mode', hint: 'Immortal, full health.', type: 'toggle',
       values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '0' },
-    { id: 'armas', group: 'cheats', label: 'All weapons', hint: 'Every weapon, with ammo.', type: 'toggle',
+    { id: 'armas', group: 'cheats', section: 'In game', label: 'All weapons', hint: 'Every weapon, with ammo.', type: 'toggle',
       values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '0' },
-    { id: 'municion', group: 'cheats', label: 'Infinite ammo', hint: 'Ammo never runs out.', type: 'toggle',
+    { id: 'municion', group: 'cheats', section: 'In game', label: 'Infinite ammo', hint: 'Ammo never runs out.', type: 'toggle',
       values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '0' },
-    { id: 'bala', group: 'cheats', label: 'Free bullet time', hint: 'Bullet time whenever you want.', type: 'toggle',
+    { id: 'bala', group: 'cheats', section: 'In game', label: 'Free bullet time', hint: 'Bullet time whenever you want.', type: 'toggle',
       values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '0' },
-    { id: 'noclip', group: 'cheats', label: 'No clipping', hint: 'Walk through walls and objects.', type: 'toggle',
+    { id: 'noclip', group: 'cheats', section: 'In game', label: 'No clipping', hint: 'Walk through walls and objects.', type: 'toggle',
       values: [{ v: '0', label: 'Off' }, { v: '1', label: 'On' }], def: '0' },
     // group 'newgame': no option maps to anything the boot reads. Difficulty (normal/nightmare/hell/timedmode) is chosen by the game's
     // own New Game menu; at boot it would need `gm_setgamelevel(` in jump.c's `sys` test (see the report), so it is left out.
@@ -144,11 +148,14 @@
     return out;
   }
   async function slotsFromServer() {
-    const list = await (await fetch('/save-files.json', { cache: 'no-store' })).json();
+    const res = await fetch('/save-files.json', { cache: 'no-store' });
+    if (!res.ok) return [];
+    const list = await res.json();
     return list.map(([rel]) => [rel, /(?:^|\/)savegame(\d+)\.mps$/i.exec(rel)]).filter(([, m]) => m).map(([rel, m]) => ({
       slot: +m[1], when: 0,
       read: async (a, b) => {
         const r = await fetch('/save/' + rel.split('/').map(encodeURIComponent).join('/'), { headers: { Range: `bytes=${a}-${b - 1}` }, cache: 'no-store' });
+        if (!r.ok) throw new Error('save read: HTTP ' + r.status);
         const u = new Uint8Array(await r.arrayBuffer());
         return r.status === 206 ? u : u.subarray(a, b);
       } }));
@@ -197,6 +204,7 @@
     while (thumbUrls.length) URL.revokeObjectURL(thumbUrls.pop());
     try {
       const dir = await opfsDir().catch(() => null);
+      if (!dir && globalThis.RN_PUBLIC) return [];
       const slots = dir ? await slotsFromOpfs(dir) : await slotsFromServer();
       const rows = (await Promise.all(slots.sort((a, b) => a.slot - b.slot).map(s => describe(s).catch(() => null)))).filter(Boolean);
       return rows;
@@ -228,7 +236,7 @@
     if (nomusic) env.RN_NOMUSIC = '1';
     // chapter: gm_init + s_modeswitch(game) is the pair runtime-proven from the menu (host/jump.c:5-9, tools/ghost/ghost.mjs:906 route()).
     if (choice.mode === 'chapter' && LEVELS.some(l => l.id === choice.level))
-      jump.push(`maxpayne_gamemode->gm_init(${choice.level});`, 'x_modeswitch->s_modeswitch(game);', '!@skipcomic');   // '!': ends at the level's first steady frame (its opening camera), host/jump.c
+      jump.push(`maxpayne_gamemode->gm_init(${choice.level});`, 'x_modeswitch->s_modeswitch(game);', '!@skipcomic', ...loadoutLine(choice.level));   // '!': ends at the level's first steady frame (its opening camera), host/jump.c
     // continue / save: queue the load, then switch to the game (see HOST_LOADS above).
     else if (HOST_LOADS && (choice.mode === 'continue' || choice.mode === 'save') && /^\d+$/.test(String(choice.save)))
       jump.push(`x_modeswitch->S_LoadGame(${choice.save});`, 'x_modeswitch->s_modeswitch(game);');
@@ -240,7 +248,8 @@
     if (o.texturas !== '') env.RN_TEXDETAIL = o.texturas;
     const note = (choice.mode === 'continue' || choice.mode === 'save') && !HOST_LOADS ? 'menu' : '';   // the player picks Load in the game's menu
     const ff = choice.mode === 'chapter' && choice.step >= 0 ? { level: choice.level, step: choice.step } : null;
-    return { profile: pickedProfile, nomusic, env, files: null, note, ff, video, scale: +o.escala / 100, aspect: o.proporcion, controls: Object.fromEntries(Object.entries(choice.opts || {}).filter(([id]) => MPControls.init().some(x => x.id === id))) };
+    return { profile: pickedProfile, nomusic, env, files: null, note, ff, video, scale: +o.escala / 100, aspect: o.proporcion, controls: Object.assign(Object.fromEntries(Object.entries(choice.opts || {}).filter(([id]) => MPControls.init().some(x => x.id === id))),
+      { unlockAll: o.desbloquear === '0' ? '0' : '1' }) };
   }
 
   // The renderer's output (web/gpu.js) for the edition that actually boots, which can be smaller than the one picked (the browser
@@ -256,5 +265,12 @@
     return v;
   }
 
-  window.MPLaunch = { OPTIONS, PRESETS, LEVELS, MILE_EN, saves, apply, video, HOST_LOADS };
+  // A chapter entered directly gets the inventory the chapters before it left (web/loadout.js, generated by tools/loadout_table.py; rea/map/loadout.md).
+  // One host line (host/jump.c '@inv:'), sent once the level is up, under its opening camera too ('!'); [] when the level's own start strips Max.
+  // Only for a fresh character: from a running game the engine keeps the player's own inventory (0x451e70 reuses [GM+0x1080]+8).
+  function loadoutLine(level) {
+    const t = window.MP_LOADOUT?.[level]; if (!t) return [];
+    return ['!@inv:' + t.own.join('~') + ':' + Object.entries(t.ammo).map(([w, n]) => w + '=' + n).join('~') + ':' + t.inf.join('~')];
+  }
+  window.MPLaunch = { OPTIONS, PRESETS, LEVELS, MILE_EN, saves, apply, video, HOST_LOADS, loadoutLine };
 })();

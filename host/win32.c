@@ -1483,6 +1483,7 @@ static void reg_load(void) {
         if (!f[3]) continue;
         uint32_t len = (uint32_t)strlen(f[3]) / 2;
         uint8_t *d = malloc(len + 1);
+        if (!d) continue;
         for (uint32_t i = 0; i < len; i++) { unsigned x = 0; sscanf(f[3] + 2 * i, "%2x", &x); d[i] = (uint8_t)x; }
         value_set(f[0], f[1], (uint32_t)strtoul(f[2], NULL, 10), d, len, 0);
         free(d);

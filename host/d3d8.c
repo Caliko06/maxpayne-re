@@ -393,6 +393,7 @@ static struct {
     float xf[512][16];
     Viewport vp;
     int in_scene;
+    int drawn;                          // a Clear or draw since the last Present: the backbuffer holds a frame in progress
     uint32_t frames;
     uint32_t vs, ps, ib, base_vertex, tex[8];   // vs: an FVF (even) or a shader handle (odd); others object index + 1
     struct { uint32_t vb, stride; } stream[16];
@@ -602,6 +603,7 @@ static uint32_t IDirect3DDevice8_Clear(Ctx *c) {
         uint32_t w[10] = {rt->gpu, ds ? ds->gpu : 0, flags, color, z, stencil,
                           (uint32_t)a0, (uint32_t)b0, (uint32_t)a1, (uint32_t)b1};
         gpu_cmd(GPU_CLEAR, 10, w);
+        dev.drawn = 1;
     }
     return D3D_OK;
 }
@@ -615,27 +617,36 @@ static void hand_off(int present) {
     rn_telem.vsync_ms += vsync;
 }
 static void flush_big(void) { if (gpu_full()) hand_off(0); }
+// True while the game slot is the current mode and its level is not up yet (or the loading fade is on). False in the menu
+// slot, in comics and other modes, and in live play. One predicate for the load checkpoints and for Present's pacing.
+static int level_loading(Ctx *c) {
+    uint32_t ms = ld(c, 0x8a6400, 4);                 /* 0x40b3a2: theApp's mode switch */
+    if (!ms) return 0;
+    uint32_t cur = ld(c, ms + 0x19, 4);               /* 0x724b90: current mode */
+    uint32_t gm = ld(c, ms + 0x80, 4);                /* 0x415dc0: game slot */
+    if (!cur || !gm || cur != gm) return 0;           /* 0x415dc0: menu slot has cur == ms + 0x7c, never gm */
+    return !(ld(c, gm + 0xd4, 4) &&                   /* 0x44fda0: level name length */
+             ld(c, gm + 0x1074, 4) &&                 /* 0x44fda0: level ready */
+             ld(c, gm + 0x1080, 4) &&                 /* 0x451e50: player wrapper */
+             ld(c, ms + 0x0d, 1) != 3);               /* 0x601250: loading fade */
+}
+static int in_menu_slot(Ctx *c) {
+    uint32_t ms = ld(c, 0x8a6400, 4), cur = ms ? ld(c, ms + 0x19, 4) : 0;
+    return !cur || cur == ld(c, ms + 0x7c, 4);        /* 0x415dc0: menu slot */
+}
 // BRIDGE: level init (0x44fda0) uploads whole texture batches between guest Presents.
 // Present the loading backbuffer between chunks, without reentering guest rendering or settings.
 void d3d_load_checkpoint(void) {
 #ifdef __EMSCRIPTEN__
     if (!render_thread || !dev.backbuf || !last_present_us) return;
+    // Only a finished frame goes up again. Called from draws and uploads inside a frame, this presented a cleared or half-drawn
+    // backbuffer whenever a frame took over 16 ms: every 30 fps phone frame in menus and loads blinked black.
+    if (dev.drawn) return;
     uint64_t now = now_us();
     // A loading checkpoint costs little; a 100 ms cadence itself misses the frame budget.
     if (now - last_present_us < 16000) return;
     Ctx *c = g_ctx;
-    uint32_t ms = ld(c, 0x8a6400, 4);                 /* 0x40b3a2: theApp's mode switch */
-    if (ms) {
-        uint32_t cur = ld(c, ms + 0x19, 4);           /* 0x724b90: current mode */
-        uint32_t gm = ld(c, ms + 0x80, 4);            /* 0x415dc0: game slot */
-        if (cur && cur != ld(c, ms + 0x7c, 4)) {     /* 0x415dc0: menu slot */
-            if (!gm || cur != gm) return;
-            if (ld(c, gm + 0xd4, 4) &&               /* 0x44fda0: level name length */
-                ld(c, gm + 0x1074, 4) &&             /* 0x44fda0: level ready */
-                ld(c, gm + 0x1080, 4) &&             /* 0x451e50: player wrapper */
-                ld(c, ms + 0x0d, 1) != 3) return;    /* 0x601250: loading fade */
-        }
-    }
+    if (!level_loading(c) && !in_menu_slot(c)) return;   // menus and loads show checkpoints; comics and live play do not
     // A loading frame is only worth showing when the screen has room for it: waiting a vsync for one cost 18.9 of
     // 96.6 s of load in the 21-map chain (out/n50_chain). Skipped here, the next checkpoint tries again.
     if (!gpu_screen_free()) return;
@@ -676,7 +687,16 @@ static uint32_t IDirect3DDevice8_Present(Ctx *c) {
     }
     Obj *b = obj_k(dev.backbuf);
     uint32_t w[3] = {b->gpu, b->w, b->h};
+#ifdef __EMSCRIPTEN__
+    // A level load: nobody needs these frames paced. Show one when the screen has room, drop the rest, never wait for vsync.
+    static int keep_vsync = -1;   // RN_LOADVSYNC=1: pace load frames like menus (the old behaviour), to measure before/after
+    if (keep_vsync < 0) { const char *e = getenv("RN_LOADVSYNC"); keep_vsync = e && atoi(e); }
+    int loading = !keep_vsync && render_thread && level_loading(c), sent = !loading || gpu_screen_free();
+    if (sent) gpu_cmd(GPU_PRESENT, 3, w);
+#else
     gpu_cmd(GPU_PRESENT, 3, w);
+#endif
+    dev.drawn = 0;
     dev.frames++;
     rn_telem.presents++;
     settings_frame(c);                         // host/win32.c: the game's settings save while a menu is up (a page never quits)
@@ -686,6 +706,16 @@ static uint32_t IDirect3DDevice8_Present(Ctx *c) {
     if (stack_at == -2) { const char *e = getenv("RN_STACK_AT"); stack_at = e ? atoi(e) : -1; }
     if ((int)dev.frames == stack_at) rn_backtrace(c);
     last_present_us = now_us();
+#ifdef __EMSCRIPTEN__
+    if (loading) {   // as d3d_load_checkpoint: submit, wait only for a free packet slot, not for box.shown (vsync)
+        gpu_submit(sent); gil_release();
+        uint64_t t0 = now_us();
+        gpu_wait_slot();
+        gil_acquire();
+        rn_telem.gpu_wait_ms += (double)(now_us() - t0) / 1000;
+        return D3D_OK;
+    }
+#endif
     hand_off(1);
     return D3D_OK;
 }
@@ -717,10 +747,43 @@ static uint32_t IDirect3DDevice8_GetTextureStageState(Ctx *c) {
     st(c, ARG(3), dev.tss[ARG(1)][ARG(2)], 4);
     return D3D_OK;
 }
+// Co-op camera for web/coop.js (partner marker): the last 3D camera the game set. dev.xf[] holds each D3DMATRIX as the game
+// passed it, row-major (m[4*r+c] = _rc), row vectors (mat_mul, ffp_vs_state: W*V*P). A perspective projection has _34 != 0
+// and _44 = 0 (m[11], m[15]); the HUD's orthographic one has _34 = 0, _44 = 1. Captured on VIEW (2) and PROJECTION (3) while
+// xf[3] is perspective, so a projection set once and a view set every frame both land. seq is a seqlock (odd = writing).
+typedef struct { uint32_t seq, frame; float view[16], proj[16], vp[4]; } CoopCam;
+_Static_assert(sizeof(CoopCam) == 152, "CoopCam layout shared with web/coop.js");
+static CoopCam coop_cam;
+static float coop_view_override[16];
+static int coop_has_view;
+uint32_t rn_coop_cam(void) { return (uint32_t)(uintptr_t)&coop_cam; }
+void coop_cam_set_view(const float v[16]) {
+    memcpy(coop_view_override, v, sizeof coop_view_override);
+    coop_has_view = 1;
+    if (coop_cam.frame) {
+        uint32_t s = __atomic_load_n(&coop_cam.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&coop_cam.seq, s + 1, __ATOMIC_SEQ_CST);
+        memcpy(coop_cam.view, coop_view_override, sizeof coop_cam.view);
+        __atomic_store_n(&coop_cam.seq, s + 2, __ATOMIC_RELEASE);
+    }
+}
+static void coop_cam_capture(uint32_t ts) {
+    const float *P = dev.xf[3];
+    if ((ts != 2 && ts != 3) || !(fabsf(P[11]) > 1e-4f) || fabsf(P[15]) > .05f * fabsf(P[11]) ||
+        !(fabsf(P[0]) > .1f) || !(fabsf(P[5]) > .1f)) return;
+    uint32_t s = __atomic_load_n(&coop_cam.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&coop_cam.seq, s + 1, __ATOMIC_SEQ_CST);
+    ++coop_cam.frame;
+    memcpy(coop_cam.view, coop_has_view ? coop_view_override : dev.xf[2], sizeof coop_cam.view);
+    memcpy(coop_cam.proj, P, sizeof coop_cam.proj);
+    coop_cam.vp[0] = (float)dev.vp.x; coop_cam.vp[1] = (float)dev.vp.y; coop_cam.vp[2] = (float)dev.vp.w; coop_cam.vp[3] = (float)dev.vp.h;
+    __atomic_store_n(&coop_cam.seq, s + 2, __ATOMIC_RELEASE);
+}
 static uint32_t IDirect3DDevice8_SetTransform(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetTransform, 3, 2, 64);
     if (ARG(1) >= 512 || !ARG(2)) return D3DERR_INVALIDCALL;
     for (int k = 0; k < 16; k++) dev.xf[ARG(1)][k] = ldf(c, ARG(2) + 4 * k);
+    coop_cam_capture(ARG(1));
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetTransform(Ctx *c) {
@@ -744,6 +807,7 @@ static uint32_t IDirect3DDevice8_MultiplyTransform(Ctx *c) {
     float m[16];
     for (int k = 0; k < 16; k++) m[k] = ldf(c, ARG(2) + 4 * k);
     mat_mul(m, dev.xf[ARG(1)], dev.xf[ARG(1)]);
+    coop_cam_capture(ARG(1));
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_SetViewport(Ctx *c) {
@@ -1787,6 +1851,7 @@ static void draw_cmd(Ctx *c, uint32_t type, uint32_t count, uint32_t vbase, uint
                      uint32_t ib, int i32) {
     // The first scene builds geometry and shaders after the last archive/texture checkpoint.
     d3d_load_checkpoint();
+    dev.drawn = 1;
     if (!draw_supported(c)) return;
     if (type == 1) { static int once; if (!once++) rn_log("d3d8: point draws are skipped (not drawn yet)"); return; }
     uint32_t uoff;

@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 : "${PUB_DIR:?set PUB_DIR in tools/local.env}" "${PUB_REPO:?set PUB_REPO}" "${PUB_AUTHOR:?set PUB_AUTHOR}"
 name="${PUB_AUTHOR% <*}"; email="${PUB_AUTHOR#*<}"; email="${email%>}"
 
-[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no -- . ':!docs/forensic_reconciliation_book.md' | head -1)" ] ||
+[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no | head -1)" ] ||
   echo "publish_snapshot: note: uncommitted changes are not in the snapshot (it is HEAD)" >&2
 
 cd "$PUB_DIR"

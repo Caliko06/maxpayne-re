@@ -1,0 +1,39 @@
+# Co-op damage evidence, Air M5, part1_level1, RN_DMG=1 on both peers (console lines + god mode set the stage, strikes are real input).
+# branch mp-coop-dmg. bullet+grenade: one session each (final.log). melee: run8.log (bullet+melee session, same C code).
+
+## bullet
+  client| COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=bullet mode=0 via_hit=1 att=17cba200 local=17cba200 hp=12.00 request=7.00 after=7.00 emit=ENEMY_DMG
+  client| COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=bullet mode=0 via_hit=1 att=17cba200 local=17cba200 hp=12.00 request=7.00 after=7.00 emit=ENEMY_DMG
+  client| COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=bullet mode=0 via_hit=1 att=17cba200 local=17cba200 hp=12.00 request=7.00 after=7.00 emit=ENEMY_DMG
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1a77de10 p2-hit-on-host
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=12.00->2.00
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1a77de10 p2-hit-on-host
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=2.00->0.00
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1a77de10 p2-hit-on-host
+DMG_SUMMARY {"bullet":{"id":"5ba67e45","srcs":["bullet"],"clientCommits":3,"hostApplied":2,"hostNative":0,"clientHp":0,"hostHp":0}}
+
+## grenade
+[client] COOP_DMG gate role=2 victim=1aebc3f0 attacker=17cba200 friendly-fire
+[client] COOP_DMG gate role=2 victim=1aebc3f0 attacker=17cba200 friendly-fire
+[client] COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=explosion mode=4 via_hit=1 att=17cba200 local=17cba200 hp=12.00 request=4.70 after=4.70 emit=ENEMY_DMG
+[host] COOP_DMG gate role=1 victim=1a77de10 attacker=1a77de10 p2-hit-on-host
+[host] COOP_DMG gate role=1 victim=1a77de10 attacker=1a77de10 p2-hit-on-host
+[host] COOP_DMG gate role=1 victim=17cba200 attacker=1a77de10 friendly-fire
+  client| COOP_DMG gate role=2 victim=1aebc3f0 attacker=17cba200 friendly-fire
+  client| COOP_DMG gate role=2 victim=1aebc3f0 attacker=17cba200 friendly-fire
+  client| COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=explosion mode=4 via_hit=1 att=17cba200 local=17cba200 hp=12.00 request=4.70 after=4.70 emit=ENEMY_DMG
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=12.00->4.70
+  host  | COOP_DMG gate role=1 victim=1a77de10 attacker=1a77de10 p2-hit-on-host
+  host  | COOP_DMG gate role=1 victim=1a77de10 attacker=1a77de10 p2-hit-on-host
+  host  | COOP_DMG gate role=1 victim=17cba200 attacker=1a77de10 friendly-fire
+DMG_SUMMARY {"grenade":{"id":"5ba67e45","srcs":["explosion"],"clientCommits":1,"hostApplied":1,"hostNative":0,"clientHp":4.7,"hostHp":4.7}}
+
+## melee (run8)
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=12.00->7.00
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=7.00->2.00
+  client| COOP_DMG commit role=2 actor=13d48e70 id=5ba67e45 src=explosion mode=0 via_hit=1 att=17cba200 local=17cba200 hp=3.00 request=-12.01 after=0.10 emit=ENEMY_DMG
+  host  | COOP_DMG remote_set role=1 actor=13d48e70 id=5ba67e45 hp=3.00->0.00
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1b2bb690 p2-hit-on-host
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1b2bb690 p2-hit-on-host
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1b2bb690 p2-hit-on-host
+  host  | COOP_DMG gate role=1 victim=13d48e70 attacker=1b2bb690 p2-hit-on-host

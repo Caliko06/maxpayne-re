@@ -619,7 +619,13 @@ def check_hygiene_and_syntax():
         ROOT / "web/audio.js",
         ROOT / "web/input.js",
         ROOT / "web/coi-serviceworker.js",
+        ROOT / "web/coop.js",
         ROOT / "tools/crash/worker.js",
+        ROOT / "tools/coop_relay.mjs",
+        ROOT / "tools/coop/worker.js",
+        ROOT / "tools/check_coop.mjs",
+        ROOT / "tools/coop_e2e.mjs",
+        ROOT / "tools/coop_menu_e2e.mjs",
         ROOT / "tools/sweep.mjs",
         ROOT / "tools/test_compact_e2e.mjs",
         ROOT / "tools/crash/test_worker.mjs",
@@ -657,6 +663,9 @@ def check_hygiene_and_syntax():
         ROOT / "tools/build_public.py",
         ROOT / "tools/upload_r2.py",
         ROOT / "tools/check_contracts.py",
+        # local tooling the page and the cold start depend on: a syntax error here is otherwise only found by running it
+        ROOT / "tools/serve.py", ROOT / "tools/ras.py", ROOT / "tools/static_server.py",
+        ROOT / "tools/launcher_assets.py", ROOT / "tools/loadout_table.py",
     ]
     r = subprocess.run([sys.executable, "-m", "py_compile", *(str(p) for p in py_files)], capture_output=True, text=True)
     if r.returncode != 0:
@@ -781,6 +790,19 @@ process.stdout.write(JSON.stringify({{ phone: run('phone'), desktop: run('deskto
         fail("web/gpu.js:405", "missing WGSL bgra swizzle fallback for unorm8x4-bgra")
 
 
+def check_coop_contract():
+    coop_c = ROOT / "host/coop.c"
+    coop_script = ROOT / "tools/check_coop.mjs"
+    if not coop_c.exists():
+        return
+    if not coop_script.exists():
+        fail("tools/check_coop.mjs", "missing co-op contract verifier while host/coop.c is present")
+        return
+    r = subprocess.run(["node", str(coop_script)], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("tools/check_coop.mjs", (r.stderr or r.stdout or "failed").strip()[:400])
+
+
 OPSEC_RE = (r"/Users/[A-Za-z]|/home/[a-z]"                                    # a home path names its user
             r"|(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}($|[^0-9.])"  # tailnet / LAN IPs
             r"|gh[pousr]_[A-Za-z0-9]{20}|github_pat_|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|xox[bp]-")
@@ -792,6 +814,8 @@ def check_opsec(root):
     if words.exists():
         pats += [re.escape(w.strip()) for w in words.read_text().splitlines() if w.strip() and not w.startswith("#")]
     r = subprocess.run(["git", "-C", str(root), "grep", "-nIiE", "|".join(f"({p})" for p in pats), "--", ".", ":!tools/check_contracts.py"], capture_output=True, text=True)
+    if r.returncode not in (0, 1):        # 1 = no match; anything else means the scan never ran and PASS would be a lie
+        fail(f"{root}:1", f"opsec scan did not run (git grep exited {r.returncode}): {r.stderr.strip()[:200]}")
     for line in r.stdout.splitlines()[:20]:
         loc, _, rest = line.partition(":")
         num, _, text = rest.partition(":")
@@ -815,8 +839,6 @@ def _doc_path_ok(p):
 def check_docs():
     docs = [ROOT / "AGENTS.md", ROOT / "README.md", ROOT / "rea/map/README.md", *sorted((ROOT / "docs").glob("*.md"))]
     for d in docs:
-        if d.name == "forensic_reconciliation_book.md":   # a dated audit: it names files that were later removed
-            continue
         for n, line in enumerate(d.read_text().splitlines(), 1):
             for m in DOC_PATH.finditer(line):
                 p = m.group(1).rstrip(".,:;)")
@@ -826,7 +848,7 @@ def check_docs():
 
 CHECKS = {
     "memory": None, "telemetry": check_telemetry_contract, "assets": check_asset_skip_parity,
-    "editions": check_edition_and_mobile_contracts, "pool": check_thread_pool_contract,
+    "editions": check_edition_and_mobile_contracts, "coop": check_coop_contract, "pool": check_thread_pool_contract,
     "publish": check_publish_gates, "hygiene": check_hygiene_and_syntax, "opsec": None, "docs": check_docs,
 }
 
@@ -838,7 +860,9 @@ def main():
     ap.add_argument("--root", type=Path, default=ROOT, help="git checkout the opsec check reads (default: this repo)")
     args = ap.parse_args()
 
-    for name in args.only.split(","):
+    for name in (n.strip() for n in args.only.split(",") if n.strip()):
+        if name not in CHECKS:            # a typo used to die with a bare KeyError and no list of what exists
+            ap.error(f"unknown check {name!r}; choose from {', '.join(CHECKS)}")
         if name == "memory":
             check_memory_contract(args.strict_fresh)
         elif name == "opsec":

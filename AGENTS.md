@@ -41,7 +41,9 @@ Current state and directions that were dropped: HANDOFF.md.
     `--strict-fresh` (build.py stamps `host/*.c`, `host/*.h`, `census/fn/*`, `build/img/*`);
   - `part3_level7` at 30 fps phone pacing runs over 540 s through the ending and credits;
   - `git add` / `git rm` with one bad path (deleted, modified) stage nothing at all: stage explicit paths, read the status;
-  - a file with 0 references by name can still be live: census/fn/* is read by pattern, web files by `?v=` URLs.
+  - a file with 0 references by name can still be live: census/fn/* is read by pattern, web files by `?v=` URLs;
+  - a file under `game/` that changes bytes under the same name breaks live boots: the edge cache serves the old ones
+    (a_cheats.ras, 2026-12-06). Synthesize it in host/files.c (menu.txt does) or give it a new name.
 
 ## Which check can fail
 Run the first row the change can break, once.
@@ -55,6 +57,7 @@ Run the first row the change can break, once.
 | allocator, D3D8 object lifetime, guest memory layout | one chain of 25 maps in one session with RN_HEAPPEAK |
 | frontend.py seeding, census/fn | per image, classify every dropped entry; webgate + 25-map sweep, 0 "no lifted function" |
 | a host thread, web/index.html rnPool | `python3 tools/check_contracts.py` (pool contract) + `tools/test_compact_e2e.mjs`; RN_THREADLOG=1 for the peak |
+| online co-op (host/coop*.c, host/cheats.c menu, web/coop.js, relay) | `node tools/check_coop.mjs` (no browser, <3 s); the flow it touches: `tools/coop_menu_e2e.mjs` (menu, lobbies) or `tools/coop_e2e.mjs` (sync), two headless peers |
 | only Safari can break it (AudioWorklet, input.js, gpu.js, br/gzip) | Safari once, at the end of the stretch |
 
 ## Commands
@@ -89,6 +92,7 @@ Run the first row the change can break, once.
 | REA batches | tools/rea/q.mjs; Ghidra for everything; Hopper for the DLLs only (on MaxPayne.exe it finds 7 procedures) |
 | Binaries | build/img/ (MaxPayne.exe md5 cda1650af370e50f12e500831a834783) |
 | Contract gate & compact E2E | tools/check_contracts.py, tools/test_compact_e2e.mjs |
+| Online co-op | docs/coop.md (design), docs/coop_open.md (open items); relay tools/coop_relay.mjs (local), tools/coop/worker.js (Cloudflare, owner-gated deploy.sh) |
 | Crash reports & analytics | tools/crash/{worker.js,deploy.sh,test_worker.mjs}, tools/analytics/{pull,phases,compare,cf_traffic}.py |
 | Public package & hosting | tools/build_public.py --cdn, tools/upload_r2.py, docs/hosting.md, web/notice.html |
 | Public source repo | tools/publish_snapshot.sh: HEAD -> one commit in a separate public clone, opsec-checked; push needs the owner's go |
@@ -107,7 +111,8 @@ Run the first row the change can break, once.
   `save/` or anything outside the package.
 - Before: `RN_BR=11` build, `tools/build_public.py --cdn`, `tools/upload_r2.py <bucket> --dry-run`. `upload_r2.py` and
   `tools/crash/deploy.sh` refuse without `MP_OWNER_GO=1` AND `--owner-go`: only the owner of the deployment uploads.
-  After: `tools/upload_r2.py <bucket> --verify-live <url> --compare-dist`, then play one level.
+  After: `tools/upload_r2.py <bucket> --verify-live <url> --compare-dist`, then play one level: verify-live does not boot
+  the game (on 2026-12-06 it passed while the live boot was broken). Commit first: the upload is built from HEAD, never a dirty tree.
 - web/notice.html (fan project, not affiliated, takedown contact) is linked from the boot screen and goes in every upload.
   A fork puts its own takedown contact there.
 

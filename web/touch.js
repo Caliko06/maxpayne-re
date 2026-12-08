@@ -16,7 +16,8 @@ function startTouch(input, canvas) {
   const forced = new URLSearchParams(location.search).has('touch');
   if (!forced && window.MP_DEVICE === 'desktop') return;
   for (const t of ['gesturestart', 'gesturechange']) document.addEventListener(t, e => e.preventDefault(), { passive: false });   // Safari ignores user-scalable=no
-  document.addEventListener('touchstart', e => { if (e.target === canvas || e.target.closest?.('#touch')) e.preventDefault(); }, { passive: false });   // no synthetic mouse, no pointer lock
+  const blockTouch = e => e.preventDefault();
+  canvas.addEventListener('touchstart', blockTouch, { passive: false });   // no synthetic mouse, no pointer lock
   canvas.style.touchAction = 'none';
 
   // A current mobile shooter's HUD (CoD Mobile, Fortnite; OWNER chose "clúster compacto" 2026-11-20): six controls in view at
@@ -37,11 +38,9 @@ function startTouch(input, canvas) {
                 border: 1.5px solid var(--hud-line); background: var(--hud-glass); -webkit-tap-highlight-color: transparent; opacity: var(--hud-rest);
                 transition: transform 100ms var(--E-std), background-color 100ms linear, color 100ms linear, opacity 100ms linear; }
     #touch .b::after { content: ""; position: absolute; inset: -8px; border-radius: inherit; }
-    #touch .b svg { width: 46%; height: 46%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
-                    filter: drop-shadow(0 1px 1.5px var(--hud-shade)); }
+    #touch .b svg { width: 46%; height: 46%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     #touch .b:focus-visible { outline: 2px solid var(--hud-glyph); outline-offset: 3px; }
     #touch .b.on { opacity: 1; background: var(--hud-glyph); color: var(--ink); border-color: var(--hud-glyph); transform: scale(.94); }
-    #touch .b.on svg { filter: none; }
     #touch .fire { opacity: .8; border: 2px solid var(--hud-fire-line); background: color-mix(in srgb, var(--hud-fire) 26%, transparent); }
     #touch .fire svg { width: 48%; height: 48%; stroke-width: 1.75; }
     #touch .fire.on { background: var(--hud-fire); color: var(--hud-glyph); border-color: var(--hud-fire-line); }
@@ -49,7 +48,7 @@ function startTouch(input, canvas) {
     #touch .bar { position: absolute; pointer-events: none; display: flex; align-items: stretch; height: calc(var(--h) * var(--k));
                   border: 1.5px solid var(--hud-line); background: var(--hud-glass); color: var(--hud-glyph); opacity: var(--hud-rest);
                   transition: opacity 100ms linear; }
-    #touch .bar:has(.on), #touch .bar.open { opacity: 1; }
+    #touch .bar.on, #touch .bar.open { opacity: 1; }
     #touch .bar .b { position: relative; width: calc(var(--h) * var(--k) - 3px); height: auto; border: 0; border-radius: 0; background: transparent; opacity: 1; }
     #touch .bar .b + .b, #touch .bar .slot + .b { border-inline-start: 1px solid var(--hud-line); }
     #touch .bar .b.on { background: var(--hud-glyph); color: var(--ink); transform: none; }
@@ -59,11 +58,13 @@ function startTouch(input, canvas) {
     #touch .menu-bar { border-radius: calc(20px * var(--k)); overflow: hidden; }
     #touch .tray { display: none; }
     #touch .menu-bar.open .tray { display: grid; }
-    #touch #stick { position: absolute; display: none; width: ${STICK * 2}px; height: ${STICK * 2}px; margin: -${STICK}px 0 0 -${STICK}px; border-radius: 50%;
+    #touch #stick { position: absolute; left: 0; top: 0; opacity: 0; pointer-events: none; will-change: transform, opacity; width: ${STICK * 2}px; height: ${STICK * 2}px; margin: -${STICK}px 0 0 -${STICK}px; border-radius: 50%;
                     border: 1.5px solid var(--hud-line); background: var(--hud-glass); }
     #touch #nub { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px; border-radius: 50%; background: var(--hud-line);
                   border: 1.5px solid var(--hud-glyph); }
     #touch.menu .play { display: none; }
+    #touch.menu:not(.novel) .pause { display: none; }
+    #touch.menu.full:not(.novel) .menu-bar { display: none; }
     #touch.full .fs { display: none; }
     #touch .fs { opacity: 1; border-color: var(--hud-glyph); }
     #fsguide { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; pointer-events: auto; touch-action: none;
@@ -110,6 +111,8 @@ function startTouch(input, canvas) {
   const root = document.createElement('div');
   root.id = 'touch';
   root.innerHTML = '<div id="stick"><div id="nub"></div></div>';
+  root.addEventListener('touchstart', blockTouch, { passive: false });
+  document.getElementById('menupad')?.addEventListener('touchstart', blockTouch, { passive: false });
   document.body.append(root);
   const stick = root.querySelector('#stick'), nub = root.querySelector('#nub');
 
@@ -182,7 +185,9 @@ function startTouch(input, canvas) {
     touch.tapActive = true;
     syncTouchState();
     try {
-      const r = canvas.getBoundingClientRect(), s = Math.min(r.width / canvas.width, r.height / canvas.height);
+      const r = canvas.getBoundingClientRect();
+      if (!r.width || !r.height || !canvas.width || !canvas.height) return;
+      const s = Math.min(r.width / canvas.width, r.height / canvas.height);
       const w = canvas.width * s, h = canvas.height * s;
       const portrait = r.height > r.width;       // object-position in the page: top when upright, centred when sideways
       const w43 = Math.min(w, h * 4 / 3);        // the 640x480 menus stay centered 4:3 on a wide buffer
@@ -217,7 +222,7 @@ function startTouch(input, canvas) {
           if (touch.stickId !== null) return;
           touch.stickId = id;
           const rec = { state: T_STICK, ox: e.clientX, oy: e.clientY };
-          stick.style.display = 'block'; stick.style.left = rec.ox + 'px'; stick.style.top = rec.oy + 'px';
+          stick.style.transform = `translate3d(${rec.ox}px, ${rec.oy}px, 0)`; stick.style.opacity = '1';
           touch.pointers.set(id, rec);
           updateStick(rec, e);
           break;
@@ -230,6 +235,7 @@ function startTouch(input, canvas) {
           const pending = touch.upTimers.get(btn.el);
           if (pending) { clearTimeout(pending.id); touch.upTimers.delete(btn.el); }
           btn.el.classList.add('on');
+          btn.el.closest('.bar')?.classList.add('on');
           btn.down();
           touch.pointers.set(id, { state: T_BUTTON, btn, x: e.clientX, y: e.clientY, t0: performance.now() });
           break;
@@ -256,15 +262,23 @@ function startTouch(input, canvas) {
       touch.pointers.delete(id);
       switch (rec.state) {
         case T_STICK:
-          if (touch.stickId === id) { touch.stickId = null; setWasd(0); stick.style.display = 'none'; nub.style.transform = ''; }
+          if (touch.stickId === id) { touch.stickId = null; setWasd(0); stick.style.opacity = '0'; nub.style.transform = ''; }
           break;
         case T_LOOK:
           break;
         case T_BUTTON: {
           const btn = rec.btn;
+          // Another finger may still hold the same button: only release once the last pointer on it lifts.
+          let stillHeld = false;
+          for (const other of touch.pointers.values()) if (other.state === T_BUTTON && other.btn === btn) { stillHeld = true; break; }
+          if (stillHeld) break;
           btn.el.classList.remove('on');
+          const barEl = btn.el.closest('.bar');
+          if (barEl && !barEl.querySelector('.b.on')) barEl.classList.remove('on');
           // The game reads keys once a frame and acts on the change: a very short tap must still span a game frame.
           if (btn.up) {
+            const pending = touch.upTimers.get(btn.el);
+            if (pending) { clearTimeout(pending.id); touch.upTimers.delete(btn.el); }
             const rem = action === 'cancel' ? 0 : Math.max(0, MIN_PRESS - (performance.now() - rec.t0));
             if (rem > 0) {
               const tid = setTimeout(() => { touch.upTimers.delete(btn.el); btn.up(); }, rem);
@@ -292,7 +306,7 @@ function startTouch(input, canvas) {
     b.type = 'button'; b.className = 'b ' + cls; b.setAttribute('aria-label', name); b.innerHTML = svg(ICON[icon]);
     const btn = { el: b, down, up, look, after };
     b.addEventListener('pointerdown', e => {
-      e.preventDefault(); b.setPointerCapture(e.pointerId);
+      e.preventDefault(); try { b.setPointerCapture?.(e.pointerId); } catch {}
       dispatchTouch('down', e.pointerId, e, { state: T_BUTTON, btn });
     });
     return b;
@@ -323,11 +337,11 @@ function startTouch(input, canvas) {
   const tray = [make('Painkillers', 'pill', 'tray play', key(TK.TAB), false, close), make('Zoom', 'zoom', 'tray play', key(TK.Q), false, close),
     make('Quick save', 'save', 'tray play', key(0x3f), false, close)];
   const fsBtn = make('Full screen', 'full', 'fs', [() => {}, null], false, () => goFull());
-  const menu = bar('menu-bar', 40, [['left', 16], ['top', 12]], [fsBtn, make('Pause', 'pause', '', key(TK.ESC), false, close), make('More', 'more', 'play', toggle), ...tray]);
+  const menu = bar('menu-bar', 40, [['left', 16], ['top', 12]], [fsBtn, make('Pause', 'pause', 'pause', key(TK.ESC), false, close), make('More', 'more', 'play', toggle), ...tray]);
 
   canvas.addEventListener('pointerdown', e => {
     if (e.pointerType !== 'touch' && !forced) return;
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture?.(e.pointerId); } catch {}
     const mode = input.mode();
     // Graphic novel: its cursor speed depends on the frame time (0x49b6d0), so a tap cannot aim at its small buttons. Its keys
     // do the same work: right half next page, left half previous; ESC stops, then leaves (rea/map/graphicnovel.md 3).
@@ -353,11 +367,19 @@ function startTouch(input, canvas) {
   const canFullscreen = typeof document.documentElement.requestFullscreen === 'function';
   const asApp = matchMedia('(display-mode: fullscreen), (display-mode: standalone)');
   const isFull = () => !!document.fullscreenElement || asApp.matches || navigator.standalone === true;
-  function fullscreenOnce() {
-    if (forced || !canFullscreen || document.fullscreenElement) return;
+  let lastFsTry = 0;
+  const FS_COOLDOWN = 1200;
+  function requestFs() {
+    if (!canFullscreen || document.fullscreenElement) return;
+    lastFsTry = performance.now();
     document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
   }
-  if (canFullscreen) addEventListener('pointerup', e => { if (e.pointerType === 'touch') fullscreenOnce(); }, true);
+  function onTouchFs(e) {
+    if (e.pointerType !== 'touch' || forced || !canFullscreen || document.fullscreenElement) return;
+    if (performance.now() - lastFsTry <= FS_COOLDOWN) return;
+    requestFs();
+  }
+  if (canFullscreen) addEventListener('pointerup', onTouchFs, true);
   // The Full screen button (top left, hidden once full): where the browser allows it, one tap; an iPhone only goes full screen
   // from the Home Screen (Safari has no fullscreen for a page there), so the button opens a three-step guide to add it.
   const SHARE = svg('<path d="M12 3.5v11M7.5 8 12 3.5 16.5 8"/><path d="M8 11.5H5.5v9h13v-9H16"/>');
@@ -375,8 +397,27 @@ function startTouch(input, canvas) {
   document.body.append(guide);
   function goFull() {
     if (canFullscreen) {
-      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
+      if (document.fullscreenElement || performance.now() - lastFsTry < 100) return;
+      requestFs();
     } else guide.hidden = false;
+  }
+  const rotateEl = document.getElementById('rotate');
+  if (rotateEl && canFullscreen) {
+    if (!rotateEl.querySelector('.rot-tap')) {
+      const hint = document.createElement('span');
+      hint.className = 'rot-tap';
+      hint.textContent = 'Tap to enter fullscreen landscape';
+      rotateEl.append(hint);
+    }
+    let lastRotTap = 0;
+    const onRotateTap = () => {
+      const now = performance.now();
+      if (now - lastRotTap < 400) return;
+      lastRotTap = now;
+      goFull();
+    };
+    rotateEl.addEventListener('pointerup', onRotateTap);
+    rotateEl.addEventListener('click', onRotateTap);
   }
   const syncFull = () => root.classList.toggle('full', isFull());
   document.addEventListener('fullscreenchange', syncFull);
@@ -393,14 +434,28 @@ function startTouch(input, canvas) {
     wake();
     if (document.visibilityState !== 'visible') dispatchTouch('reset');   // no finger or tap stays pressed across an app switch
   });
+  addEventListener('blur', () => dispatchTouch('reset'));                 // iOS Control Center / system alerts blur without visibilitychange
   wake();
 
   const portrait = matchMedia('(orientation: portrait)');
-  const place = () => { canvas.style.objectPosition = portrait.matches ? '50% 0' : ''; };
-  portrait.addEventListener('change', place);
+  let placeTimer = 0;
+  const place = () => {
+    const isPortrait = innerWidth && innerHeight ? innerHeight > innerWidth : portrait.matches;
+    canvas.style.objectPosition = isPortrait ? '50% 0' : '';
+  };
+  const onOrient = () => {
+    place();
+    clearTimeout(placeTimer);
+    placeTimer = setTimeout(place, 120);
+  };
+  portrait.addEventListener('change', onOrient);
+  addEventListener('orientationchange', onOrient);
+  addEventListener('resize', onOrient);
+  window.visualViewport?.addEventListener('resize', onOrient);
   place();
   function syncMode() {
-    const inMenu = input.mode() !== 3;
+    const mode = input.mode(), inMenu = mode !== 3;
+    root.classList.toggle('novel', mode === 2);
     if (root.classList.toggle('menu', inMenu)) close();
     else if (touch.tapActive) cancelTap();
   }

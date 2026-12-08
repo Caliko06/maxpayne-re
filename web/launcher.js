@@ -27,7 +27,6 @@
   };
   const norm = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const audio = (fn, ...a) => { try { const m = window.MPAudio; return m && m[fn] ? m[fn](...a) : undefined; } catch { return undefined; } };
-  const partEs = p => p;
   const chapEs = l => !l ? '' : l.id === 'tutorial' ? 'Tutorial' : l.ord ? `Chapter ${l.ord}` : 'Prologue';
   const ago = ms => {
     if (!ms) return ''; const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
@@ -43,8 +42,9 @@
     const STORY = LEVELS.filter(l => l.id !== 'tutorial');
     const lv = id => LEVELS.find(l => l.id === id);
     const reducedQ = matchMedia('(prefers-reduced-motion: reduce)');
-    let RM = reducedQ.matches; reducedQ.addEventListener?.('change', e => { RM = e.matches; });
-    const seed = q.has('seed') ? +q.get('seed') : undefined, freezeAt = q.has('t') ? +q.get('t') : null;
+    let RM = reducedQ.matches;
+    const onReduced = e => { RM = e.matches; };
+    reducedQ.addEventListener?.('change', onReduced);
     const startState = q.get('state') || 'cold';
     const TOUCH = window.MP_DEVICE && MP_DEVICE !== 'desktop';     // phone or tablet (web/index.html): taps, no keyboard legend
 
@@ -130,10 +130,18 @@
     }
     const optVal = o => o.values.find(x => x.v === ui.opts[o.id]) || o.values.find(x => x.v === o.def) || o.values[0];
     const cheatCount = () => OPTIONS.filter(o => o.group === 'cheats' && optVal(o).v === '1').length;
+    const cheatOpts = () => OPTIONS.filter(o => o.group === 'cheats');
+    const allOn = () => cheatOpts().every(o => optVal(o).v === '1');
+    // Unlock all off: chapters past the furthest save stay closed, as in the original (the Prologue is always open).
+    const isLocked = id => optVal(OPTIONS.find(o => o.id === 'desbloquear') || { values: [{ v: '1' }] }).v === '0' && ordOf(id) > Math.max(1, ui.progress?.furthest || 0);
+    // The cheat keys in the running game (web/input.js:20-26 -> host/cheats.c F3/F4/F6), named as this keyboard prints them.
+    const CHEAT_KEY = { dios: ['Backquote', 'the key left of 1'], armas: ['Minus', 'the key right of 0'], noclip: ['Equal', 'the second key right of 0'] };
+    const keyName = id => { const k = CHEAT_KEY[id]; if (!k) return ''; const c = ui.layout?.get(k[0]); return c ? `the ${c.toUpperCase()} key` : k[1]; };
+    navigator.keyboard?.getLayoutMap?.().then(m => { ui.layout = m; }).catch(() => {});
     const persist = () => store.set({ opts: ui.opts });
     const fixedByUrl = o => o.id === 'perfil' && q.has('profile');
     const titleOf = id => ui.titles[id] || chapEs(lv(id));
-    const whereOf = id => { const l = lv(id); return l ? `${partEs(l.part)}, ${chapEs(l)}` : ''; };
+    const whereOf = id => { const l = lv(id); return l ? `${l.part}, ${chapEs(l)}` : ''; };
 
     // ---- rows of each screen ----------------------------------------------------------------------------------------------------
     function rowsFor(screen) {
@@ -145,9 +153,9 @@
         if (n >= 2) R.push({ id: 'cargar', kind: 'nav', label: 'Load Game', to: 'saves' });
         R.push({ id: 'capitulos', kind: 'nav', label: 'Chapters', to: 'chapters' });
         R.push({ id: 'opciones', kind: 'nav', label: 'Options', to: 'options' });
-        R.push({ id: 'trucos', kind: 'nav', label: 'Cheats', to: 'cheats' });
+        R.push({ id: 'trucos', kind: 'nav', label: 'Cheats', to: 'cheats', tag: cheatCount() ? `${cheatCount()} on` : '' });
       } else if (screen === 'chapters') {
-        for (const l of STORY) R.push({ id: 'level:' + l.id, kind: 'play', label: titleOf(l.id), cell: true, level: l.id, part: l.part, ord: l.ord, choice: { mode: 'chapter', level: l.id } });
+        for (const l of STORY) R.push({ id: 'level:' + l.id, kind: 'play', label: titleOf(l.id), cell: true, level: l.id, part: l.part, ord: l.ord, disabled: isLocked(l.id), choice: { mode: 'chapter', level: l.id } });
       } else if (screen === 'options') {
         if (!TOUCH) R.push({ id: 'controles', kind: 'nav', label: 'Mouse and Keys', to: 'controls' });
         for (const o of OPTIONS.filter(x => x.group === 'options')) R.push({ id: 'opt:' + o.id, kind: 'option', label: o.label, opt: o, disabled: fixedByUrl(o) });
@@ -157,7 +165,8 @@
       } else if (screen === 'keys') {
         MPControls.actions.forEach((label, i) => R.push({ id: 'keys' + i, kind: 'nav', label, to: 'keys' + i }));
       } else if (screen === 'cheats') {
-        for (const o of OPTIONS.filter(x => x.group === 'cheats')) R.push({ id: 'cheat:' + o.id, kind: 'toggle', label: o.label, opt: o });
+        R.push({ id: 'cheat-all', kind: 'all', label: allOn() ? 'Turn all off' : 'Turn all on' });
+        for (const o of cheatOpts()) R.push({ id: 'cheat:' + o.id, kind: 'toggle', label: o.label, opt: o });
       } else if (screen === 'saves') {
         for (const s of ui.saves) R.push({ id: 'save:' + s.id, kind: 'play', label: s.label, save: s, choice: { mode: 'save', save: s.id } });
       }
@@ -174,8 +183,9 @@
       if (d.cell) {
         el.classList.add('cell');
         const src = ui.covers[d.level];
-        el.append(src ? h('img', { src, alt: '', loading: 'lazy', draggable: 'false' }) : null, h('span', { class: 'num' }, d.ord ? String(d.ord) : 'P'));
+        el.append(src ? h('img', { src, alt: '', loading: 'lazy', draggable: 'false' }) : '', h('span', { class: 'num' }, d.ord ? String(d.ord) : 'P'));
         if (!isReached(d.level)) el.dataset.fresh = '1';
+        if (d.disabled) el.dataset.locked = '1';
         if (ui.progress && ui.progress.current === d.level) el.dataset.current = '1';
       } else if (d.save) {
         el.classList.add('save');
@@ -203,8 +213,13 @@
         }
       } else if (d.kind === 'toggle') {
         el.classList.add('opt');
-        el.append(lab, h('span', { class: 'sw' }, h('i')));
-      } else el.append(lab);
+        r.state = h('span', { class: 'st' });
+        el.append(lab, r.state, h('span', { class: 'sw' }, h('i')));
+      } else if (d.kind === 'all') {
+        el.classList.add('opt', 'all');
+        r.state = h('span', { class: 'st' });
+        el.append(lab, r.state);
+      } else el.append(lab, d.tag ? h('small', { class: 'tag' }, d.tag) : '');   // '' and not null: append(null) writes the text "null"
       if (d.kind === 'play') el.dataset.play = '1';
       if (d.disabled) el.setAttribute('aria-disabled', 'true');
       if (d.opt && fixedByUrl(d.opt)) { el.setAttribute('aria-disabled', 'true'); lab.append(h('small', { class: 'locked' }, 'Set by the URL')); }
@@ -218,8 +233,12 @@
         el.setAttribute('aria-label', `${d.label}: ${v.label}`);
         if (r.range) { r.range.value = v.v; r.range.style.setProperty('--fill', (+v.v / 100) + '%'); r.value.textContent = v.label; r.range.setAttribute('aria-valuetext', v.label); }
       } else if (d.kind === 'toggle') {
-        const on = optVal(d.opt).v === '1'; el.classList.toggle('on', on);
+        const on = optVal(d.opt).v === '1'; el.classList.toggle('on', on); r.state.textContent = on ? 'On' : 'Off';
         el.setAttribute('aria-checked', on ? 'true' : 'false'); el.setAttribute('aria-label', `${d.label}: ${on ? 'on' : 'off'}`);
+      } else if (d.kind === 'all') {
+        const n = cheatOpts().filter(o => optVal(o).v === '1').length;
+        d.label = allOn() ? 'Turn all off' : 'Turn all on'; r.lab.textContent = d.label; r.state.textContent = `${n} of ${cheatOpts().length} on`;
+        el.setAttribute('aria-label', `${d.label}, ${n} of ${cheatOpts().length} on`);
       }
     }
     function build(screen) {
@@ -227,7 +246,7 @@
       ui.rows = rowsFor(screen).map(mkRow);
       const kids = [blade]; let part = null, section = null;
       for (const r of ui.rows) {                                    // the strip of chapters: one label per Part
-        if (r.d.cell && r.d.part !== part) { part = r.d.part; kids.push(h('span', { class: 'sep' }, partEs(part))); }
+        if (r.d.cell && r.d.part !== part) { part = r.d.part; kids.push(h('span', { class: 'sep' }, part)); }
         if (r.d.opt?.section && r.d.opt.section !== section) {
           section = r.d.opt.section; kids.push(h('span', { class: 'opt-section' }, section));
         }
@@ -239,7 +258,7 @@
       list.toggleAttribute('data-fail', ui.failed);
       ui.active = { id: null, source: ui.active.source }; list.removeAttribute('data-has-active');
       heading.textContent = HEADINGS[screen] || '';
-      headSub.textContent = screen === 'chapters' && ui.progress ? `${ui.progress.reached.length} of ${STORY.length} reached` : screen === 'main' ? '' : `${ui.rows.length} ${screen === 'saves' ? 'saves' : screen === 'keys' ? 'actions' : 'options'}`;
+      headSub.textContent = screen === 'chapters' && ui.progress ? `${ui.progress.reached.length} of ${STORY.length} reached` : screen === 'main' ? '' : screen === 'cheats' ? `${cheatOpts().length} cheats, remembered on this device` : `${ui.rows.length} ${screen === 'saves' ? 'saves' : screen === 'keys' ? 'actions' : 'options'}`;
       paintLegend(); setHint('');
     }
     function setHint(t) { if (tip.textContent !== t) tip.textContent = t; }
@@ -326,18 +345,24 @@
     function cardFor(d) {
       const nw = ui.newest, cheats = OPTIONS.filter(o => o.group === 'cheats');
       if (d.cell) return { pic: ui.covers[d.level], kick: whereOf(d.level), title: d.label,
-        lines: [ui.progress && ui.progress.current === d.level ? 'Your last game' : isReached(d.level) ? 'Played' : 'Not played yet'], body: ui.narrText[d.level] || '', miles: true };
+        lines: [d.disabled ? 'Locked: play up to it, or turn on Unlock all in Cheats' : ui.progress && ui.progress.current === d.level ? 'Your last game' : isReached(d.level) ? 'Played' : 'Not played yet'], body: ui.narrText[d.level] || '', miles: !d.disabled };
       if (d.save) return { pic: d.save.thumb ? d.save.thumb() : ui.covers[d.save.level], photo: true, kick: 'Saved game', title: d.save.level ? titleOf(d.save.level) : d.label, lines: [whereOf(d.save.level), d.save.date] };
       if (d.kind === 'option') return { kick: d.label, title: optVal(d.opt).label, body: d.disabled ? 'Set by the URL' : d.opt.hint };
-      if (d.kind === 'toggle') return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint, lines: ['In game: key left of 1 = god mode, key right of 0 = all weapons, F skip ahead'] };
+      if (d.kind === 'toggle') {
+        const id = d.opt.id, key = !TOUCH && keyName(id);
+        return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint,
+          lines: [id === 'desbloquear' ? 'Remembered on this device' : 'Applies to New Game, Chapters and Load Game. Remembered on this device',
+            key ? `In game: press ${key} to switch it` : ''].filter(Boolean) };
+      }
+      if (d.kind === 'all') return { kick: `${cheatCount()} of ${cheatOpts().length} on`, title: d.label, body: 'Every cheat on this page in one press. Each one stays as you leave it.' };
       if (d.to === 'controls' || d.to === 'keys' || /^keys\d+$/.test(d.to || '')) return { kick: 'Controls', title: d.label, body: 'Sensitivity, invert and four bindings per action, saved when the game starts. Esc and the function keys keep their use; F and N are kept for skipping ahead.' };
       switch (d.id) {
         case 'continuar': return { pic: nw?.thumb ? nw.thumb() : ui.covers[nw?.level], photo: true, kick: 'Where you left off', title: nw?.level ? titleOf(nw.level) : 'Last game', lines: [[whereOf(nw?.level), ago(nw?.when)].filter(Boolean).join(' · ')], ticks: true };
-        case 'nueva': return { pic: ui.covers.part0_level1, kick: 'From the start', title: 'New York, three years ago', lines: ['The game asks for the difficulty'] };
+        case 'nueva': return { pic: ui.covers.part0_level1, kick: 'From the start', title: 'New York, three years ago', lines: [optVal(OPTIONS.find(o => o.id === 'desbloquear') || { values: [{ v: '1' }] }).v === '1' ? 'The game asks for the difficulty: all four are open' : 'The game asks for the difficulty'] };
         case 'cargar': return { pic: nw?.thumb ? nw.thumb() : null, photo: true, kick: `${ui.saves.length} saves`, title: 'Your saved games', lines: ui.saves.slice(0, 3).map(s => s.label) };
         case 'capitulos': { const next = STORY[Math.min(STORY.length - 1, ui.progress?.furthest ?? 0)]; return { pic: ui.covers[next.id], kick: 'The whole story', title: `${STORY.length} chapters`, lines: ['Jump to any chapter or checkpoint'], ticks: true }; }
         case 'opciones': return { kick: 'Before you play', title: 'Options', lines: OPTIONS.filter(o => o.group === 'options').map(o => `${o.label}: ${optVal(o).label}`) };
-        case 'trucos': { const on = cheats.filter(o => optVal(o).v === '1'); return { kick: on.length ? `${on.length} on` : 'None on', title: 'Cheats', lines: on.length ? on.map(o => o.label) : ['God mode, weapons, ammo, bullet time'] }; }
+        case 'trucos': { const on = cheats.filter(o => optVal(o).v === '1'); return { kick: on.length ? `${on.length} on` : 'None on', title: 'Cheats', lines: on.length ? on.map(o => o.label) : ['Unlock all, god mode, weapons, ammo, bullet time'] }; }
       }
       return {};
     }
@@ -350,7 +375,8 @@
       heroMeta.replaceChildren();
       if (d.opt?.reg) {
         const o = d.opt, def = o.values.find(v => v.v === o.def)?.label || 'Game value';
-        const range = o.other || o.values.length <= 3 ? o.values.map(v => v.label).join(' / ') : `${o.values[0].label} – ${o.values[20].label}`;
+        const hi = o.values[Math.min(20, o.values.length - 1)];
+        const range = o.other || o.values.length <= 3 ? o.values.map(v => v.label).join(' / ') : `${o.values[0].label} – ${hi.label}`;
         for (const [label, value] of [['Range', range], ['Default', def], ['Registry', o.reg]]) heroMeta.append(h('dt', {}, label), h('dd', {}, value));
       }
       const selected = rowOf(d.id);
@@ -426,6 +452,7 @@
         return;
       }
       if (d.kind === 'toggle') { toggle(r); return; }
+      if (d.kind === 'all') { setAll(!allOn()); press(r); return; }
       ui.pressing = true; setTimeout(() => { ui.pressing = false; }, 140);
       press(r); audio('ui', 'select');
       setTimeout(() => {
@@ -444,6 +471,7 @@
       go(d.to, d.to === 'chapters' ? 'page' : 'soft', { firstId: firstOf(d.to) });
     }
     function back() {
+      if (ui.pressing) return;
       if (!interactive()) { if (ui.mode === 'transition') ui.queue = () => back(); return; }
       if (ui.screen === 'main') { const r = rowOf(ui.active.id); if (r && !RM) r.lab.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-4px)' }, { transform: 'translateX(0)' }], { duration: 120 }); return; }
       audio('ui', 'back');
@@ -464,11 +492,13 @@
       blade.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 80, fill: 'forwards' }).onfinish = e => e.target.cancel();
       hero.removeAttribute('data-show'); stopVoiceUI();
       await sleep(RM ? 70 : soft ? 120 : 210);
+      if (closed || ui.mode === 'exit') return;
       swapImg(backdrop, null);
       build(next);
       const rows = ui.rows.slice(0, 12);
       if (!RM) rows.forEach((r, i) => r.el.animate([{ transform: next === 'chapters' ? 'translateY(16px)' : 'translateX(-18px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: soft ? 180 : 280, delay: 0, easing: EASE.std, fill: 'backwards' }));
       await new Promise(requestAnimationFrame);
+      if (closed || ui.mode === 'exit') return;
       const first = (o.firstId && rowOf(o.firstId)) ? o.firstId : ui.rows[0]?.d.id;
       setActive(first, ui.device === 'pad' ? 'pad' : ui.device === 'key' ? 'key' : 'pointer', { silent: true, force: true });
       if (soft && !RM) {
@@ -478,6 +508,7 @@
       announce(HEADINGS[next] || 'Main menu');
       layout();
       await sleep(Math.max(0, total - (performance.now() - T)));
+      if (closed || ui.mode === 'exit') return;
       if (ui.mode === 'transition') mode('idle');
       const f = ui.queue; ui.queue = null; if (f) f();
     }
@@ -503,9 +534,14 @@
     }
     function toggle(r, force) {
       const o = r.d.opt, on = force != null ? force : optVal(o).v !== '1';
-      ui.opts[o.id] = on ? '1' : '0'; persist(); paintValues(r); paintHero(r.d, false);
+      ui.opts[o.id] = on ? '1' : '0'; persist(); ui.rows.forEach(paintValues); paintHero(r.d, false);
       audio('ui', on ? 'on' : 'off');
       announce(`${r.d.label}: ${on ? 'on' : 'off'}`);
+    }
+    function setAll(on) {
+      for (const o of cheatOpts()) ui.opts[o.id] = on ? '1' : '0';
+      persist(); ui.rows.forEach(paintValues); paintHero(rowOf(ui.active.id)?.d || {}, false);
+      audio('ui', on ? 'on' : 'off'); announce(on ? 'All cheats on' : 'All cheats off');
     }
     function adjust(dir, source) {            // Left/Right
       const r = rowOf(ui.active.id); if (!r || !interactive()) return;
@@ -613,6 +649,7 @@
         if (e.repeat) { e.preventDefault(); return; }
         e.preventDefault(); e.stopImmediatePropagation();
         const r = rowOf(ui.capture);
+        if (!r) { ui.capture = null; return; }
         if (e.key === 'Escape') { ui.capture = null; paintValues(r); paintHero(r.d, false); setHint(r.d.opt.hint); return; }
         const v = e.key === 'Backspace' ? '0:0' : '1:' + DIK[e.code];
         const n = r.d.opt.values.findIndex(x => x.v === v);
@@ -650,7 +687,7 @@
       audio('mute', !!on); muteBtn.setAttribute('aria-pressed', audio('muted') ? 'true' : 'false'); muteBtn.textContent = audio('muted') ? 'muted' : 'sound';
       muteBtn.setAttribute('aria-label', audio('muted') ? 'Sound off' : 'Sound on'); announce(audio('muted') ? 'Muted' : 'Sound on');
     }
-    let ptrRaf = 0, ptrN = null;
+    let ptrRaf = 0;
     function onPointerMove(e) {
       gate.ptr = { x: e.clientX, y: e.clientY };
       if (!ptrRaf) ptrRaf = requestAnimationFrame(() => {
@@ -668,7 +705,7 @@
     }
     function onClick(e) {
       if (closed) return;
-      if (ui.capture) { const r = rowOf(ui.capture); ui.capture = null; paintValues(r); setHint(r.d.opt.hint); }
+      if (ui.capture) { const r = rowOf(ui.capture); ui.capture = null; if (r) { paintValues(r); setHint(r.d.opt.hint); } }
       if (performance.now() < (ui.eatClick || 0)) { e.preventDefault(); return; }
       if (e.target === muteBtn) { setMute(!audio('muted')); return; }
       if (!interactive() || !e.target.closest) return;
@@ -694,7 +731,11 @@
     }
     function onContext(e) { e.preventDefault(); if (ui.mode !== 'cold' && ui.mode !== 'intro' && ui.mode !== 'reveal') back(); }
     let cursorHideT = 0;
-    function showCursor(on) { if (on) { mpl.removeAttribute('data-nocursor'); clearTimeout(cursorHideT); } else if (!cursorHideT || true) { clearTimeout(cursorHideT); cursorHideT = setTimeout(() => mpl.setAttribute('data-nocursor', ''), 2500); } }
+    function showCursor(on) {
+      clearTimeout(cursorHideT); cursorHideT = 0;
+      if (on) mpl.removeAttribute('data-nocursor');
+      else cursorHideT = setTimeout(() => { cursorHideT = 0; mpl.setAttribute('data-nocursor', ''); }, 2500);
+    }
     // Gamepad (standard mapping): polled in our own rAF only while the launcher is open (spec 3.6)
     let padRaf = 0;
     function padLoop() {
@@ -725,7 +766,7 @@
     }
 
     // ---- menu picture, cursor ------------------------------------------------------------------------------------------------------------------
-    let unsub = [];
+    let promptT = 0, promptFallbackT = 0;
     function useStill() {
       still.onload = () => { setAttr('data-still', 'on'); };
       still.onerror = () => { setAttr('data-still', 'none'); };
@@ -734,17 +775,19 @@
     }
     // The 2D scene is gone (OWNER 2026-11-09): the game's own menu picture holds the screen until web/index.html shows the live level (showLive).
     async function startScene() { useStill(); }
+    const onPageHide = () => { audio('stop'); };
     function unlisten() {
       removeEventListener('resize', layout); document.removeEventListener('keydown', onKey, true); document.removeEventListener('pointerdown', onGest, true);
       document.removeEventListener('touchend', onGest, true); document.removeEventListener('visibilitychange', onVis);
-      cancelAnimationFrame(padRaf); unsub.forEach(f => { try { f(); } catch { /* old */ } }); clearTimeout(cursorHideT);
+      window.removeEventListener('pagehide', onPageHide); reducedQ.removeEventListener?.('change', onReduced);
+      cancelAnimationFrame(padRaf); cancelAnimationFrame(ptrRaf);
+      if (timeline) clearInterval(timeline.timer);
+      clearTimeout(cursorHideT); clearTimeout(dlHide); clearTimeout(promptT); clearTimeout(promptFallbackT);
       if (ui.cursorUrl) URL.revokeObjectURL(ui.cursorUrl);
     }
-    const onGest = e => { if (e.type === 'pointerdown' && e.target === muteBtn) { gesture(e); return; } gesture(e); };
-    let hiddenAt = 0;
+    const onGest = e => { gesture(e); };
     function onVis() {
-      if (document.hidden) { hiddenAt = performance.now(); audio('hidden', true); }
-      else audio('hidden', false);
+      audio('hidden', document.hidden);
     }
     async function makeCursor() {
       try {
@@ -809,11 +852,10 @@
       await Promise.all([t, ready]);
       makeCursor();
       if (startState !== 'cold') { await jumpTo(startState); return; }
-      const wait = Math.max(0, 500 - 0);
-      setTimeout(showPrompt, wait);
+      promptT = setTimeout(showPrompt, 500);
     })();
-    setTimeout(showPrompt, 4000);                           // not ready after 4 s: the prompt appears anyway (text only)
-    window.addEventListener('pagehide', () => { audio('stop'); });
+    promptFallbackT = setTimeout(showPrompt, 4000);           // not ready after 4 s: the prompt appears anyway (text only)
+    window.addEventListener('pagehide', onPageHide);
     window.MPLauncher.ui = ui; window.MPLauncher.T0 = T0;
     // web/index.html: the engine has paused in a real level behind the launcher (its pause camera); the menu now sits on the live game.
     function showLive() { if (closed) return; mpl.dataset.live = 'on'; }

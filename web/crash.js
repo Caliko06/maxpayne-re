@@ -53,7 +53,7 @@ window.MPCrash = (() => {
   // The first fatal stop of this page. extra: {phase, filename, lineno, opaque, ...}. A clean ExitProcess(0) is not a crash.
   function crash(msg, extra = {}) {
     msg = String(msg ?? '');
-    if (/ExitProcess\(0\)\s*$/.test(msg) || st.crashed) return;
+    if ((/ExitProcess\(0\)(\s|$)/.test(msg) && !/MessageBoxA/.test(msg)) || st.crashed) return;   // clean Quit is not a crash; MessageBoxA + ExitProcess(0) is a caught exception
     st.crashed = true;
     const head = log.filter(l => /gpu\.js: (adapter|WebGL)|\[boot\] (profile|wasm|memory|game files)|webgpu|opfs/.test(l)).slice(0, 8).map(l => cut(l));
     let tail = log.slice(-40).map(l => cut(l));

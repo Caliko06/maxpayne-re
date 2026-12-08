@@ -52,7 +52,7 @@
     }
     return Atomics.load(u, box + 1) === q;
   }
-  async function send(lines, ms = 30000) {
+  async function send(lines, ms = 30000, ignoreCancel = false) {
     if (!lines.length) return true;
     const box = M._rn_jump_box() >>> 2, u = M.HEAPU32;
     let q = Atomics.load(u, box);
@@ -60,7 +60,7 @@
       for (let k = 0; k < 40 && Atomics.load(u, box + 1) !== q; k++) await sleep(50);
       if (Atomics.load(u, box + 1) !== q && !await cancelBatch(box, u, q)) return false;
     }
-    if (ff.cancel) return false;
+    if (!ignoreCancel && ff.cancel) return false;
     const lv0 = read()?.level;
     const chapterPick = lines.includes("!@skipcomic") && lines[0].includes("gm_init(");   // later lines wait for gm_init's level (jump.c want)
     const t = new TextEncoder().encode(lines.join('|')).subarray(0, 4095);
@@ -69,7 +69,7 @@
     for (const end = performance.now() + ms; performance.now() < end; await sleep(100)) {
       if (Atomics.load(u, box + 1) === q) return true;
       const s = read();
-      if (ff.cancel || (!chapterPick && lv0 && s?.level && s.level !== lv0)) break;
+      if ((!ignoreCancel && ff.cancel) || (!chapterPick && lv0 && s?.level && s.level !== lv0)) break;
     }
     await cancelBatch(box, u, q);
     return false;
@@ -177,7 +177,8 @@
       else if (!here || ORDER.indexOf(here) !== ORDER.indexOf(level)) {
         ff.level = ''; ff.step = -1;
         hud(TITLES[level] || level, 'loading');
-        if (!await send([`maxpayne_gamemode->gm_init(${level});`, 'x_modeswitch->s_modeswitch(game);'])) return;
+        const fresh = !(s?.flags & 2);                  // GSF_PLAYER: from the menu the engine creates an empty player (rea/map/loadout.md)
+        if (!await send([`maxpayne_gamemode->gm_init(${level});`, 'x_modeswitch->s_modeswitch(game);', ...(fresh ? window.MPLaunch?.loadoutLine?.(level) || [] : [])])) return;
         if (!await arrive(level, step >= 0)) return;
       }
       if (step >= 0) { setSpeed(TURBO); await runLevel(level, step); }
@@ -186,6 +187,7 @@
       if (!ff.cancel) await until(inControl, 60000);
       if (!ff.cancel) await send(godCheat() ? ['player->c_setinvulnerable(false);'] : MORTAL, 20000);
     } finally {
+      if (ff.cancel && steady(read())) await send(godCheat() ? ['player->c_setinvulnerable(false);'] : MORTAL, 3000, true);
       setSpeed(1);
       if (ff.cancel) hud('Skip cancelled', '', 2600);
       setState('idle');
@@ -212,6 +214,7 @@
         setSpeed(TURBO);
       }
     } finally {
+      if (steady(read())) await send(godCheat() ? ['player->c_setinvulnerable(false);'] : MORTAL, 3000, true);
       setSpeed(1);
       hud(ff.cancel ? 'Skip cancelled' : 'Autopilot', ff.cancel ? '' : 'done', 2600);
       setState('idle');
@@ -230,10 +233,10 @@
   let root, badge, card, panel, list = [], sel = 0, hudTimer = 0;
   const h = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
   function hud(title, sub, ms) {
-    clearTimeout(hudTimer);
+    clearTimeout(hudTimer); hudTimer = 0;
     card.querySelector('b').textContent = title; card.querySelector('span').textContent = sub || '';
     card.dataset.on = '1';
-    if (ms) hudTimer = setTimeout(() => { delete card.dataset.on; }, ms);
+    if (ms) hudTimer = setTimeout(() => { hudTimer = 0; delete card.dataset.on; }, ms);
   }
   function setState(s) {
     ff.state = s; if (root) root.dataset.state = s;
@@ -373,6 +376,7 @@
 
   async function start(module, cv, inp) {
     M = module; canvas = cv; input = inp;
+    if (root) return ready;
     badge = h('div', 'ff-badge', h('i'), h('i'), h('b', '', 'x' + TURBO));
     card = h('div', 'ff-card', h('b'), h('span'));
     const closeBtn = h('button', 'ff-btn ff-close', 'Close (Esc)'); closeBtn.type = 'button';
@@ -394,16 +398,16 @@
     const ui = /[?&](launcher|ff)=1(&|$)/.test(location.search);
     root = h('div', '', badge, card, ...(ui ? [bar] : []), panel); root.id = 'mpff'; root.dataset.state = 'idle';
     document.body.append(root);
-    setInterval(() => {                                            // 2 Hz: the game mode and the next milestone's name
-      // Mode 3 also hosts script cameras and the ending. Input link and camera busy are authoritative.
-      // GM_SetPlayerControls /* 0x456650 */, LocalCharacterInput /* 0x5030e0 */; host/gamestate.c GSC_*.
-      const s = M && read();
-      if ((ff.turbo || holdTimer) && (!s || s.mode !== MODE_GAME)) clearTurbo();
-      const on = !!s && s.mode === MODE_GAME && (s.control & 7) === 1 && !!s.level && !(s.flags & 4) && ff.state === 'idle';
-      if (on) { const st = nextStop(); nextBtn.querySelector('span').textContent = !st ? 'No checkpoints left' : st.step >= 0 ? stepsOf(st.level)[st.step].name : TITLES[st.level] || st.level; nextBtn.disabled = !st; }
-      if (on) bar.dataset.on = '1'; else delete bar.dataset.on;
-    }, 500);
     if (ui) {
+      setInterval(() => {                                            // 2 Hz: the game mode and the next milestone's name
+        // Mode 3 also hosts script cameras and the ending. Input link and camera busy are authoritative.
+        // GM_SetPlayerControls /* 0x456650 */, LocalCharacterInput /* 0x5030e0 */; host/gamestate.c GSC_*.
+        const s = M && read();
+        if ((ff.turbo || holdTimer) && (!s || s.mode !== MODE_GAME)) clearTurbo();
+        const on = !!s && s.mode === MODE_GAME && (s.control & 7) === 1 && !!s.level && !(s.flags & 4) && ff.state === 'idle';
+        if (on) { const st = nextStop(); nextBtn.querySelector('span').textContent = !st ? 'No checkpoints left' : st.step >= 0 ? stepsOf(st.level)[st.step].name : TITLES[st.level] || st.level; nextBtn.disabled = !st; }
+        if (on) bar.dataset.on = '1'; else delete bar.dataset.on;
+      }, 500);
       let revealTimer;
       window.addEventListener('keydown', e => {
         if (!bar.dataset.on || !['Tab', 'KeyF', 'KeyN'].includes(e.code)) return;

@@ -15,7 +15,12 @@ int gpu_queued(void) {
     static int limit;
     if (!limit) {
         const char *q = getenv("RN_GPU_QUEUED");
-        limit = lowmem() || (q && !strcmp(q, "1")) ? 1 : 2;
+        const char *fc = getenv("RN_FILECACHE_MB");
+        long mb = fc && *fc ? strtol(fc, NULL, 10) : 0;
+        // Keep 2 queued frames on compact mobile for CPU/rAF overlap; reserve 1 for explicit RN_GPU_QUEUED=1 or ultralite (<=8 MB cache).
+        if (q && !strcmp(q, "1")) limit = 1;
+        else if (q && !strcmp(q, "2")) limit = 2;
+        else limit = mb > 0 && mb <= 8 ? 1 : 2;
         if (limit > GPU_QUEUED) limit = GPU_QUEUED;
         if (limit < 1) limit = 1;
     }

@@ -34,7 +34,21 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, separators=(',', ':')))
 
 
+def brotli_file(src, dst):
+    """q11, 16 MB window (the engine's setting); the brotli tool, else the python module (the Air has only that)."""
+    if shutil.which('brotli'):
+        subprocess.run(['brotli', '-q', '11', '-w', '24', '-f', '-o', str(dst), str(src)], check=True)
+    else:
+        import brotli
+        Path(dst).write_bytes(brotli.compress(Path(src).read_bytes(), quality=11, lgwin=24))
+
+
 ZPIECE = 1 << 20   # goes in game-z.json as "piece" (host/files.c web_read)
+# The pieces the engine reads, by itself and in this order, before its first frame on every menu boot (archive headers and
+# directories: a cold desktop run, 2026-12-07, 8 of the first 9 requests; x_music only with music): web/index.html fetches them
+# into the HTTP cache while the engine starts, so the engine's synchronous reads find them there. [file, piece index].
+BOOT_PIECES = [('x_data.ras', 0), ('x_english.ras', 0), ('x_music.ras', 0), ('x_english.ras', 385), ('x_english.ras', 386),
+               ('x_data.ras', 143), ('x_english.ras', 392), ('x_english.ras', 393)]
 ZKEEP = 0.85       # a file goes as pieces only if they are at most 85 % of its bytes (x_english.ras 98 %, x_level1.ras 93 % stay raw)
 
 
@@ -71,7 +85,33 @@ def gzip_pieces(dist, files):
                     target = dist / 'game-z' / (name + '.gz')
                     if not target.exists():
                         target.hardlink_to(store / (name + '.gz'))
-    return {'piece': ZPIECE, 'files': out}
+    boot = [['game/' + f, out['game/' + f][i]] for f, i in BOOT_PIECES if 'game/' + f in out and i < len(out['game/' + f])]
+    return {'piece': ZPIECE, 'files': out, 'boot': boot}
+
+
+def boot_bundles(dist, game, source):
+    """web/prefetch.json lists ~165 small game files the boot and first menu read whole: 165 requests (about 3 s through a 40 ms
+    link). The package gets them as two files named by their hash, the HD pack's (104 files, only the full profile reads them,
+    web/opfs.js skipAsset) and the rest, each with an index in prefetch.json "bundles": [{url, files: [[/game/path, offset, size]]}].
+    The page cuts them into the same blobs the per-file path made; a package without "bundles" (tools/serve.py) keeps that path."""
+    pre = json.loads(source.read_text())
+    groups = {False: [], True: []}
+    for p in pre['whole']:
+        if (game / p[len('/game/'):]).is_file():
+            groups[bool(re.match(r'/game/data/database/', p, re.I))].append(p)
+    bundles = []
+    for hd, paths in groups.items():
+        if not paths:
+            continue
+        blob, rows = bytearray(), []
+        for p in paths:
+            data = (game / p[len('/game/'):]).read_bytes()
+            rows.append([p, len(blob), len(data)])
+            blob += data
+        name = f'boot-{"hd-" if hd else ""}{hashlib.sha256(blob).hexdigest()[:12]}.bin'
+        (dist / name).write_bytes(blob)
+        bundles.append({'url': '/' + name, 'hd': hd, 'files': rows})
+    write_json(dist / 'prefetch.json', {**pre, 'bundles': bundles})
 
 
 COMPACT_SKIP = re.compile(r'^(data/database|movies)(/|$)', re.I)   # web/opfs.js hdPack + noMovies
@@ -115,7 +155,8 @@ def build(game, dist, cdn=False, compact=False):
     v = hashlib.md5(Path(str(wasm) + '.br').read_bytes()).hexdigest()[:10]
     # Every page script carries its own ?v=<hash> too: input.js and launcher.js cached for 4 h ran against a newer wasm and
     # page (menu cursor off, 2026-12-04), since Browser Cache TTL overrides no-cache.
-    page = index.read_text().replace('<script>window.RN_PUBLIC=1</script>', f'<script>window.RN_PUBLIC=1;window.RN_V="{v}"</script>', 1)
+    # window.RN_RAW: the engine's decoded size for the progress bar (an object store sends no X-Raw-Length, tools/serve.py does).
+    page = index.read_text().replace('<script>window.RN_PUBLIC=1</script>', f'<script>window.RN_PUBLIC=1;window.RN_V="{v}";window.RN_RAW={wasm.stat().st_size}</script>', 1)
     assert f'window.RN_V="{v}"' in page
     for ref in ('src="out/maxpayne.js"', "mpFetch('out/maxpayne.wasm'"):
         assert ref in page, ref
@@ -127,16 +168,18 @@ def build(game, dist, cdn=False, compact=False):
     for path in sorted((ROOT / 'build/img').iterdir()):
         if path.is_file() and path.suffix.lower() in ('.exe', '.dll'):
             shutil.copy2(path, dist / 'img' / path.name)
-            images.append([path.name, path.stat().st_size])
+            row = [path.name, path.stat().st_size]
+            if cdn:
+                # The edge sends .exe/.dll as they are (8.2 MB on the wire, 2026-12-07): the Brotli bytes go up under their own
+                # name with Content-Encoding: br (tools/upload_r2.py 'img' pass, like out/maxpayne.wasm); the page reads row[2].
+                br = dist / 'img' / (path.name + '.br')
+                brotli_file(path, br)
+                row.append('/img/' + br.name)
+            images.append(row)
     write_json(dist / 'img-files.json', images)
-    # Preserve serve.py's cheats overlay and sorted archive order.
-    import ras
-    extra = ROOT / 'build/extra/a_cheats.ras'
-    extra.parent.mkdir(parents=True, exist_ok=True)
-    extra.write_bytes(ras.cheats_archive(str(game)))
+    # Virtual data/menu/menu.txt is synthesized inside host/files.c from the user's x_data.ras (no edge-cached a_cheats.ras).
     files = [(p.relative_to(game).as_posix(), p) for p in sorted(game.rglob('*'))
              if p.is_file() and not p.name.startswith('.') and p.relative_to(game).as_posix() != 'a_cheats.ras']
-    files.append(('a_cheats.ras', extra))
     if compact:
         files = [row for row in files if not COMPACT_SKIP.match(row[0])]
     files.sort()
@@ -171,9 +214,10 @@ def build(game, dist, cdn=False, compact=False):
         with ThreadPoolExecutor(max_workers=3) as pool:
             chunks = dict(pool.map(pack, files))
         write_json(dist / 'data-chunks.json', {'block': BLOCK, 'files': chunks})
+    boot_bundles(dist, game, web / 'prefetch.json')
     write_json(dist / 'game-z.json', gzip_pieces(dist, files))
     write_json(dist / 'game-files.json', [[rel, path.stat().st_size] for rel, path in files])
-    write_json(dist / 'extra-files.json', [['a_cheats.ras', extra.stat().st_size]])
+    write_json(dist / 'extra-files.json', [])
     write_json(dist / 'save-files.json', [])
     # Materialize only the launcher's referenced original assets; the server no longer needs an archive parser.
     import launcher_assets

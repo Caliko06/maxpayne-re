@@ -1,7 +1,6 @@
 {
 "note": "game files the boot and the first menu read, whole (<= 8 MB each); tools/loadcap.mjs cold capture 2026-11-19, big archives stay on demand",
 "whole": [
-"/game/a_cheats.ras",
 "/game/data/database/decals/bitmaps/Blood.jpg",
 "/game/data/database/decals/bitmaps/Blood_alpha.jpg",
 "/game/data/database/decals/bitmaps/Crater_Grenade.jpg",

@@ -37,6 +37,15 @@ PATCHES += [
      "new": "c741ff000000ff" "83c104" "4a" "75f3" "9090909090", "when": lambda: True},
 ]
 
+# Boot stall: rlmfc R_System::processorSpeedTest 0x10025450 spins on getAppAge (QueryPerformanceCounter) until 0.5 s pass
+# (fadd qword [0x1002b048] at 0x10025497, the only reference; Ghidra rea/c/rlmfc.dll/10025450.c and capstone agree), so that
+# determineProcessorSpeed 0x10025500 divides the R_Profile rdtsc cycles of that window by its length. Both clocks are the host's
+# monotonic clock here (rn_rdtsc = 3.2 GHz, host/dispatch.c), so the ratio is the same over 10 ms: 0.49 s of the boot to the menu
+# (CPU profile 2026-12-07). The exe primes it once at startup (0x40a4c0) and drops the return value.
+PATCHES += [
+    {"addr": 0x1002b048, "old": "000000000000e03f", "new": "7b14ae47e17a843f", "when": lambda: True},   # 0.5 -> 0.01 (double)
+]
+
 
 # Host functions that answer a guest entry (tools/recomp/lift.py emits `if (host(c)) return;` at the entry; host/fast.c).
 # Each returns 0 for any case it does not cover, so the lifted original still runs there.
@@ -58,6 +67,12 @@ HOST_FUNCS = {
     # Ghidra jinit_upsampler 0x1020cbc0 selects it; capstone 0x1020d0f0..0x1020d1b3 and Unicorn byte comparison agree.
     0x1020d0f0: "rn_jpeg_h2v1",
     0x102045e0: "rn_jpeg_row",
+    # libjpeg jzero_far 0x10209780 (jutils): rep stosd + rep stosb of zero, per MCU from decompress_onepass. Lifted, one checked store
+    # per dword: 3% of the level load (CPU profile 2026-12-07). Capstone 0x10209780..0x10209794 and Ghidra agree; RN_FASTCHECK compares.
+    0x10209780: "rn_jzero_far",
+    # RN_SPEEDLOG only: rlmfc R_System::determineProcessorSpeed (once, from getProcessorSpeed 0x100269d0) runs with the original
+    # 0.5 s window and the patched one (0x1002b048 above) and logs both results; without the switch the lifted body runs.
+    0x10025500: "rn_speed_log",
     # libjpeg decode_mcu (sequential Huffman, jdhuff) 0x1020b370: the next biggest sampled body of the JPEG phase after the IDCT. The
     # host decodes a whole MCU from bytes already in the source buffer and falls back to the lifted body for restarts, markers,
     # an empty buffer or a bad code. RN_FASTCHECK compares blocks, entropy state and source fields with the lifted run.
@@ -85,6 +100,13 @@ HOST_FUNCS = {
     0x1081e40e: "rn_longjmp",
     # exe X_MenuMode::onKey: F1 opens the Cheats page (menu.txt id 6, tools/ras.py), every other key runs the original (host/cheats.c).
     0x42c020: "rn_cheats_key",
+    # exe MaxPayne_MenuMode virtuals (Ghidra + capstone verified): custom Co-op & Cheats menu items (100..225) and toggles (10..29).
+    # Each returns 0 for retail IDs so the lifted original runs verbatim (host/cheats.c).
+    0x42a500: "rn_menu_item_select",    # slot 21, thiscall(id), ret 4: retail handles 2..6
+    0x42a740: "rn_menu_item_enabled",   # slot 22, thiscall(id), ret 4: retail handles 5..10
+    0x42b700: "rn_menu_set_toggle",     # slot 30, thiscall(id, val), ret 8: retail handles 1..8
+    0x42b7b0: "rn_menu_get_toggle",     # slot 31, thiscall(id), ret 4: retail handles 1..8
+    0x42bba0: "rn_menu_submenu_enabled",# slot 37, thiscall(id), ret 4: retail handles 0..5 (greys Open Games id 21 while in room)
 }
 
 
@@ -108,6 +130,14 @@ MID_HOOKS = {
     # exe MaxPayne_GameMode tick 0x44c1b0, right after OnKey returns for a typed key (vk at [ebp-0x28]; unused F-keys fall to its
     # default at 0x44c26b): F3 god, F4 all weapons, F6 noclip as console lines (host/cheats.c; menu.txt cannot carry player->).
     0x44c2a1: "rn_cheats_game_key",
+    # X_Character::setHealth entry/commit. Every successful character HP write passes 0x69625b;
+    # the entry captures the requested (pre-clamp) HP so co-op can replicate lethal damage too.
+    # X_Character::causeDamageFromHit entry/ret: who dealt the damage (arg3), so co-op replicates only hits the local player caused.
+    0x695eb0: "coop_hit_begin",
+    0x695fac: "coop_hit_end",
+    0x695fb0: "coop_dmg_begin",
+    0x69625b: "coop_dmg_commit",
+    0x69627e: "coop_dmg_end",
 }
 
 

@@ -80,6 +80,9 @@ def crc32(data):
 def read(path):
     f = open(path, "rb")
     hdr = f.read(0x2c)
+    if len(hdr) < 0x2c or hdr[:4] != b"RAS\0":     # a truncated or non-RAS file: say which file, not a struct.error from offset 4
+        f.close()
+        raise ValueError(f"{path}: not a RAS archive ({len(hdr)} header bytes, magic {hdr[:4]!r})")
     seed = struct.unpack_from("<i", hdr, 4)[0]
     h = decrypt(hdr[8:0x2c], seed)
     nfiles, ndirs, ftsize, dtsize = struct.unpack_from("<4I", h, 0)
@@ -124,63 +127,175 @@ def write(entries, dirs, seed=0x1badf00d, time=bytes(16), flags=3):
     return b"RAS\0" + struct.pack("<i", seed) + encrypt(head, seed) + encrypt(bytes(ft), seed) + encrypt(dt, seed) + bytes(data)
 
 
-# ---- the Cheats page (rea/map/cheats_menu.md sections 6-7) ----------------------------------------------------------------------
+# ---- native Co-op + Cheats menu pages (rea/map/cheats_menu.md + host/cheats.c + host/files.c) ----------------------------------
 # Levels from x_data's 36_levels.txt (LevelName -> section); startup_level and end_combat are not playable on their own.
-LEVELS = [("Tutorial", "tutorial", "LNID_TUTORIAL"),
+LEVELS = [("Tutorial", [("tutorial", "LNID_TUTORIAL")]),
           ("Part I", [("part0_level1", "LNID_PART1_PROLOGUE")] + [(n, f"LNID_PART1_CHAPTER{i}") for i, n in enumerate(
               ("part1_level1", "part1_level1b", "part1_level2", "part1_level2b", "part1_level3", "part1_level3b", "part1_level4", "part1_level5", "part1_level6"), 1)]),
           ("Part II", [("part2_level0", "LNID_PART2_PROLOGUE")] + [(n, f"LNID_PART2_CHAPTER{i}") for i, n in enumerate(
               ("part2_level1", "part2_level2", "part2_level2b", "part2_level3", "part2_level4"), 1)]),
           ("Part III", [("part3_level1", "LNID_PART3_PROLOGUE")] + [(n, f"LNID_PART3_CHAPTER{i}") for i, n in enumerate(
               ("part3_level2", "part3_level2b", "part3_level3", "part3_level4", "part3_level5", "part3_level5b", "part3_level6", "part3_level7"), 1)])]
-# 2_console.txt aliases whose receiver exists while the menu page is built. "player->..." (God, GetAllWeapons, NoClip) does not: the
-# menu parser resolves the receiver at build time and the engine stops with "Receiver name 'player' couldn't be found" (2026-11-05).
-CONSOLE = [("Bullet time", "maxpayne_gamemode->GM_SetPlayerControlledSlowMotion(1);")]
-JUMP = ["maxpayne_graphicnovelmode->mpgnm_removeallnotes();", "maxpayne_gamemode->gm_ResetShootDodgeBulletTimeCounters();",
-        "maxpayne_gamemode->gm_resetlevelitems();", 'maxpayne_gamemode->gm_setgamelevel( "normal" );',
-        "maxpayne_gamemode->gm_resetperformancemeasurements();", "maxpayne_gamemode->gm_init( %s );", "x_modeswitch->s_modeswitch( game );"]
+
+CHAPTER_LIST = [lvl for _, items in LEVELS for lvl, _ in items]  # 26 chapters -> item IDs 200..225
+
+# Custom menu IDs handled by host/cheats.c (outside retail ranges: items 2..6, enabled 5..10, toggles 1..8, pages 1..5).
+MENU_ANCHOR = "\t[Menu]\n\t{\n\t\t[Properties]\n\t\tName = GCID_CREDITS;"
+CHAPTERS_ANCHOR = "\t[Menu]\n\t{\n\t\t[Properties]\n\t\tName = GCID_LOAD;"     # Root: right after New Game
+# x_data menu.txt header: 11 Root lines with Chapters need a lower center to clear the logo and stay above the tooltip.
+MENU_OFFSET_OLD = "MenuTextOffsetY \t= 265;"
+MENU_OFFSET_NEW = "MenuTextOffsetY \t= 274;"
+ONINIT_ANCHOR = '\t[Message] String = "maxpayne_gamemode->gm_enablegamelevel( \\"\\", "normal" );";\n'
+ONINIT_EXTRA = "".join(ONINIT_ANCHOR.replace("normal", m) for m in ("nightmare", "hell", "timedmode"))
 
 
-def _item(name, msgs, tab):
+def _item(name, tab, item_id="MENUID_ITEM", tip="", msgs=()):
     t = "\t" * tab
-    return (f"{t}[Item]\n{t}{{\n{t}\t[General]\n{t}\tName = {name};\n{t}\tToolTip = \"\";\n{t}\tID = MENUID_ITEM;\n" +
+    return (f"{t}[Item]\n{t}{{\n{t}\t[General]\n{t}\tName = {name};\n{t}\tToolTip = \"{tip}\";\n{t}\tID = {item_id};\n" +
             "".join(f'{t}\t[Message] String = "{m}";\n' for m in msgs) + f"{t}}}\n")
 
 
-def _page(name, head, body, tab, pid=None):
+def _toggle(name, toggle_id, tab, tip=""):
     t = "\t" * tab
-    return (f'{t}[Menu]\n{t}{{\n{t}\t[Properties]\n{t}\tName = "{name}";\n{t}\tToolTip = "";\n{t}\tHeadline = "{head}";\n' +
+    return f'{t}[Toggle]\n{t}Name = "{name}";\n{t}ToolTip = "{tip}";\n{t}ID = {toggle_id};\n'
+
+
+def _page(name, head, body, tab, pid=None, tip="", tail=""):
+    t = "\t" * tab
+    return (f'{t}[Menu]\n{t}{{\n{t}\t[Properties]\n{t}\tName = "{name}";\n{t}\tToolTip = "{tip}";\n{t}\tHeadline = "{head}";\n' +
             (f"{t}\tid = {pid};\n" if pid else "") + body +
-            f'{t}\t[Back]\n{t}\tName = GCID_BACK;\n{t}\tToolTip = GCID_BACK_TIP;\n{t}\tID = 0;\n{t}}}\n')
+            f'{t}\t[Back]\n{t}\tName = GCID_BACK;\n{t}\tToolTip = GCID_BACK_TIP;\n{t}\tID = 0;\n' +
+            tail + f'{t}}}\n')
+
+
+def menu_patch_chapters():
+    """Chapters page (id 23) on Root before Load Game; Co-op and Cheats -> Select Chapter (item 103) open it."""
+    idx = 200
+    chap_body = _item("LNID_TUTORIAL", 2, idx, "Start the tutorial")
+    idx += 1
+    for part, lv in LEVELS[1:]:
+        sub = ""
+        for _lvl, lnid in lv:
+            sub += _item(lnid, 3, idx, "Jump to this chapter with its starting gear")
+            idx += 1
+        chap_body += _page(part, part, sub, 2, tip=f"{part} chapters")
+    assert idx == 200 + len(CHAPTER_LIST)
+    return _page("Chapters", "Chapters", chap_body, 1, 23, "Play any chapter right away") + "\n"
+
+
+def menu_patch_pages():
+    """Native Co-op (id 20) and Cheats (id 6) pages inserted into x_data's menu.txt before Credits."""
+
+    # Open Games submenu (id 21): 6 live lobby slots renamed at runtime via P_Text::print + Refresh.
+    lobbies_body = "".join(
+        _item(f'"{"No Open Games" if i == 0 else ""}"', 3, 110 + i, "Join this game")
+        for i in range(6)
+    ) + _item('"Refresh"', 3, 116, "Refresh the open games list")
+    lobbies_page = _page("Open Games", "Open Games", lobbies_body, 2, 21, "Browse public co-op games")
+
+    # Hidden confirmation page (id 22) placed after Co-op's [Back]; host/cheats.c pops it out of Co-op's visible count
+    # and opens it via 0x6317d0 when Host picks a chapter while P2 is not Ready.
+    confirm_body = (_item('"Wait"', 3, 120, "Stay in menu until your partner is ready") +
+                    _item('"Start Anyway"', 3, 121, "Load the selected chapter now and pull your partner in"))
+    confirm_page = _page("", "Partner Not Ready", confirm_body, 2, 22)
+
+    coop_body = (
+        _item('"Quick Join"', 2, 100, "Join an open public game right now") +
+        _item('"Host Game"', 2, 101, "Open a public game for anyone to join") +
+        _toggle("Public Game", 20, 2, "List your game in the public lobby (on by default)") +
+        lobbies_page +
+        _item('"Join by Code"', 2, 102, "Enter a game code or paste an invite link") +
+        _toggle("Ready", 21, 2, "Signal the host you are ready to play") +
+        _toggle("Idle Kick (90s)", 22, 2, "Drop an idle partner after 90s to reopen the slot") +
+        _toggle("Share Cheats", 23, 2, "Give both players the host's active cheats") +
+        _item('"Select Chapter"', 2, 103, "Pick a chapter to play together")
+    )
+    coop_page = _page("Open Co-op", "Co-op", coop_body, 1, 20, "2-player online co-op - Host or join from the menu",
+                      tail=confirm_page)
+
+    cheats_body = (
+        _toggle("God Mode", 10, 2, "Invincible (F3) - stays on across chapters") +
+        _toggle("All Weapons", 11, 2, "Every weapon and ammo (F4) - stays on across chapters") +
+        _toggle("Infinite Ammo", 12, 2, "Unlimited ammo - stays on across chapters") +
+        _toggle("Bullet Time", 13, 2, "Unlimited Bullet Time - stays on across chapters") +
+        _toggle("NoClip", 14, 2, "Walk through walls (F6) - stays on across chapters") +
+        _item('"Select Chapter"', 2, 103, "Jump to any chapter")
+    )
+    cheats_page = _page("Cheats", "Cheats", cheats_body, 1, 6, "Cheats and chapter select (F1)")
+    return coop_page + "\n" + cheats_page + "\n"
+
+
+def _c_str(s):
+    out = ['"']
+    for ch in s:
+        if ch == "\\": out.append("\\\\")
+        elif ch == '"': out.append('\\"')
+        elif ch == "\n": out.append('\\n"\n"')
+        elif ch == "\r": out.append("\\r")
+        elif ch == "\t": out.append("\\t")
+        else: out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def menu_patch_inc():
+    """C header fragment (build/gen/menu_patch.inc) included by host/files.c and host/cheats.c."""
+    pages = menu_patch_pages().replace("\n", "\r\n")
+    anchor = MENU_ANCHOR.replace("\n", "\r\n")
+    chapters = menu_patch_chapters().replace("\n", "\r\n")
+    chapters_anchor = CHAPTERS_ANCHOR.replace("\n", "\r\n")
+    oninit_anchor = ONINIT_ANCHOR.replace("\n", "\r\n")
+    oninit_extra = ONINIT_EXTRA.replace("\n", "\r\n")
+    chaps = ", ".join(f'"{lvl}"' for lvl in CHAPTER_LIST)
+    return (
+        "// GENERATED by tools/ras.py menu_patch_inc() via tools/recomp/build.py: do not edit.\n"
+        f"#define MENU_CHAPTER_COUNT {len(CHAPTER_LIST)}\n"
+        f"static const char *const MENU_CHAPTERS[{len(CHAPTER_LIST)}] = {{{chaps}}};\n"
+        f"static const char MENU_PATCH_ANCHOR[] = {_c_str(anchor)};\n"
+        f"static const char MENU_PATCH_PAGES[] = {_c_str(pages)};\n"
+        f"static const char MENU_PATCH_ONINIT_ANCHOR[] = {_c_str(oninit_anchor)};\n"
+        f"static const char MENU_PATCH_ONINIT_EXTRA[] = {_c_str(oninit_extra)};\n"
+        f"static const char MENU_PATCH_CHAPTERS_ANCHOR[] = {_c_str(chapters_anchor)};\n"
+        f"static const char MENU_PATCH_CHAPTERS_PAGE[] = {_c_str(chapters)};\n"
+        f"static const char MENU_PATCH_OFFSET_OLD[] = {_c_str(MENU_OFFSET_OLD)};\n"
+        f"static const char MENU_PATCH_OFFSET_NEW[] = {_c_str(MENU_OFFSET_NEW)};\n"
+    )
 
 
 def cheats_menu(text):
-    """x_data's menu.txt (\\data\\menu\\, CRLF) with a Cheats page before Credits (id 6: host/cheats.c finds it by that id), and the
-    difficulty levels unlocked at every menu start (gm_enablegamelevel with an empty first argument writes the registry key, 0x457380)."""
+    """x_data's menu.txt (\\data\\menu\\, CRLF): menu center lowered, difficulties unlocked, Chapters (id 23) before
+    Load Game, Co-op (id 20) and Cheats (id 6) before Credits. Same order and bytes as host/files.c init_virtual_menu."""
     t = text.replace("\r\n", "\n")
-    anchor = "\t[Menu]\n\t{\n\t\t[Properties]\n\t\tName = GCID_CREDITS;"
-    on_init = '\t[Message] String = "maxpayne_gamemode->gm_enablegamelevel( \\"\\", "normal" );";\n'
-    assert t.count(anchor) == 1 and t.count(on_init) == 1
-    body = _item("LNID_TUTORIAL", [m % "tutorial" if "%s" in m else m for m in JUMP], 2)
-    for part, lv in LEVELS[1:]:
-        body += _page(part, part, "".join(_item(n, [m % lvl if "%s" in m else m for m in JUMP], 3) for lvl, n in lv), 2)
-    body += "".join(_item(f'"{n}"', [m], 2) for n, m in CONSOLE)
-    t = t.replace(on_init, on_init + "".join(on_init.replace("normal", m) for m in ("nightmare", "hell", "timedmode")))
-    return t.replace(anchor, _page("Cheats", "Cheats", body, 1, 6) + "\n" + anchor).replace("\n", "\r\n").encode("latin-1")
+    assert all(t.count(a) == 1 for a in (MENU_OFFSET_OLD, ONINIT_ANCHOR, CHAPTERS_ANCHOR, MENU_ANCHOR))
+    t = t.replace(MENU_OFFSET_OLD, MENU_OFFSET_NEW)
+    t = t.replace(ONINIT_ANCHOR, ONINIT_ANCHOR + ONINIT_EXTRA)
+    t = t.replace(CHAPTERS_ANCHOR, menu_patch_chapters() + CHAPTERS_ANCHOR)
+    return t.replace(MENU_ANCHOR, menu_patch_pages() + MENU_ANCHOR).replace("\n", "\r\n").encode("latin-1")
 
 
 def cheats_archive(game):
     """a_cheats.ras: just the patched menu.txt. It sorts before x_data.ras, and a loose or earlier archive wins a path (rea/map/ras_overlay.md)."""
     f, seed, ver, files, dt = read(os.path.join(game, "x_data.ras"))
-    menu = next(x for x in files if x["name"].lower() == "menu.txt" and x["dir"] == 349)
-    return write([(2, "menu.txt", cheats_menu(extract(f, menu).decode("latin-1")))], [b"\\", b"\\data\\", b"\\data\\menu\\"])
+    try:
+        menu = next((x for x in files if x["name"].lower() == "menu.txt" and x["dir"] == 349), None)
+        if menu is None:                        # a localized/other build: name the file the Cheats page is built from
+            raise ValueError(f"{game}/x_data.ras: no menu.txt in dir 349 (the Cheats page source)")
+        return write([(2, "menu.txt", cheats_menu(extract(f, menu).decode("latin-1")))], [b"\\", b"\\data\\", b"\\data\\menu\\"])
+    finally:
+        f.close()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 3 and sys.argv[2] == "cheats":      # ras.py <game dir> cheats <out.ras>
-        open(sys.argv[3], "wb").write(cheats_archive(sys.argv[1]))
-        sys.exit(0)
-    f, seed, ver, files, dt = read(sys.argv[1])
+    if len(sys.argv) < 2:
+        sys.exit(__doc__.strip().splitlines()[-1])
+    try:
+        if len(sys.argv) > 3 and sys.argv[2] == "cheats":      # ras.py <game dir> cheats <out.ras>
+            with open(sys.argv[3], "wb") as out:
+                out.write(cheats_archive(sys.argv[1]))
+            sys.exit(0)
+        f, seed, ver, files, dt = read(sys.argv[1])
+    except (OSError, ValueError, struct.error) as exc:          # one line, not a traceback from inside the parser
+        sys.exit(f"ras: {exc}")
     cmd = sys.argv[2] if len(sys.argv) > 2 else "list"
     print(f"{sys.argv[1]}: version {ver:.1f}, {len(files)} files", file=sys.stderr)
     if cmd == "list":

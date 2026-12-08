@@ -197,7 +197,17 @@ static uint32_t TranslateAcceleratorA_(Ctx *c) {
 static uint32_t MessageBoxA_(Ctx *c) {
     static const uint32_t answer[6] = {1, 1, 3, 6, 6, 4};
     uint32_t type = ARG(3) & 0xf;
-    rn_log("MessageBoxA \"%s\": %s", ARG(2) ? G(ARG(2)) : "Error", ARG(1) ? G(ARG(1)) : "");
+    // Flatten multi-line exception boxes onto one log line so web/index.html lastMsgBox and crash beacons keep the full cause.
+    char flat[512];
+    const char *src = ARG(1) ? G(ARG(1)) : "";
+    size_t n = 0;
+    for (int sep = 0; *src && n + 4 < sizeof flat; src++) {
+        if (*src == '\r' || *src == '\n') { sep = n > 0; continue; }
+        if (sep) { flat[n++] = ' '; flat[n++] = '|'; flat[n++] = ' '; sep = 0; }
+        flat[n++] = *src;
+    }
+    flat[n] = 0;
+    rn_log("MessageBoxA \"%s\": %s", ARG(2) ? G(ARG(2)) : "Error", flat);
     return type < 6 ? answer[type] : 1;
 }
 // SystemParametersInfoA(action, uiParam, pvParam, winIni).

@@ -137,9 +137,16 @@ def lift_all(force=False):
 # M0 host: loader, dispatch, kernel32/user32/threads, CPU identity, files, input. The D3D8, DirectSound and
 # DirectInput layers come when a run reaches them.
 HOST = ["host/main.c", "host/dispatch.c", "host/win32.c", "host/user32.c", "host/threads.c", "host/cpu.c",
-        "host/files.c", "host/input.c", "host/gpu.c", "host/images.c", "host/sm1.c", "host/dinput8.c", "host/dsound.c", "host/gdi32.c", "host/d3d8.c", "host/widescreen.c", "host/ffp.c", "host/fast.c", "host/gamestate.c", "host/jump.c", "host/cheats.c"]
+        "host/files.c", "host/input.c", "host/gpu.c", "host/images.c", "host/sm1.c", "host/dinput8.c", "host/dsound.c", "host/gdi32.c", "host/d3d8.c", "host/widescreen.c", "host/ffp.c", "host/fast.c", "host/gamestate.c", "host/coop.c", "host/coop_presence.c", "host/coop_revive.c", "host/coop_dmg.c", "host/jump.c", "host/cheats.c"]
 
 SILENT_MUSIC = f"{GEN}/silent_music.inc"
+MENU_PATCH = f"{GEN}/menu_patch.inc"
+
+
+def make_menu_patch():
+    """Generate build/gen/menu_patch.inc from tools/ras.py (single source of truth for virtual data/menu/menu.txt + chapters)."""
+    from tools.ras import menu_patch_inc
+    write_if_changed(MENU_PATCH, menu_patch_inc())
 
 
 def make_silent_music():
@@ -248,7 +255,9 @@ def compile_web(srcs):
         same = saved_flags == " ".join(cflags)
         src_mtime = os.path.getmtime(s)
         if s == "host/files.c":
-            src_mtime = max(src_mtime, os.path.getmtime(SILENT_MUSIC))
+            src_mtime = max(src_mtime, os.path.getmtime(SILENT_MUSIC), os.path.getmtime(MENU_PATCH))
+        elif s == "host/cheats.c":
+            src_mtime = max(src_mtime, os.path.getmtime(MENU_PATCH))
         if not same or not os.path.exists(o) or os.path.getmtime(o) < max(src_mtime, hdr):
             write_if_changed(stamp, "")
             jobs.append(["emcc", *cflags, "-c", s, "-o", o])
@@ -270,7 +279,7 @@ def compile_web(srcs):
                     "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=Module.rnPool||8",   # per edition: web/index.html rnPool
                     "-sEXIT_RUNTIME=1",
                     "-sMODULARIZE=1", "-sEXPORT_NAME=MaxPayne", "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,HEAPF64",
-                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_sound_report",
+                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_sound_report,_rn_coop_box,_rn_coop_cam,_rn_coop_hud_data,_rn_menu_bridge",
                     "-sFORCE_FILESYSTEM=1", "-sENVIRONMENT=web,worker"], check=True)
     print("built web/out/maxpayne.js + maxpayne.wasm")
     precompress("web/out/maxpayne.wasm")
@@ -306,6 +315,7 @@ if __name__ == "__main__":
     srcs = lift_all(force=what == "lift")
     sys.path.insert(0, os.path.abspath("."))
     make_silent_music()
+    make_menu_patch()
     if what == "native":
         compile_native(srcs)
     elif what == "web":

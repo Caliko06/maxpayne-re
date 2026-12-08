@@ -1,15 +1,12 @@
-# HANDOFF maxpayne (2026-12-05, scope: blind-audit round on the 4-edition web build, pool, ratchet, gates; main).
-DONE: one boot env + pthread pool witness + ratchet decided once + video by the booting edition + RN_AUTOAIM=auto (fd502ba);
-  webgate exit 1 and one gateStop list (4e3b0fb); frontend keyed by image name, dead FuncInfo parser removed (be8162d);
-  editions.md Version-2 claim corrected by capstone 0x42c07b/0x42c139 (30c8176); Gemini 4 Neon blind audit fixes (679f978, e001d93:
-  Ultra Lite render size, bigger Edition reserved via reload, visible note, ratchet floor rules, gateStop skips 'ignored').
-CHECKED on Air M5 (build cb766502): strict-fresh 0 warnings; contract mutations each fail; E2E 6/6 on e001d93 (?nobgra swizzle,
-  Ultra Lite video cut); touch phone ultralite (pool 4) and profile=phone (pool 6) 100 s part1_level1, no gate line; 25/25
-  chapters launch their level_hint prefetch (Air out/sweep/2026-12-06T02-08-03.664Z-94319); census TSVs byte-identical.
-LIVE (OWNER go 2026-12-05, one upload): maxpayne.cc verify-live --compare-dist PASS (wasm br 8082422199f4, RN_V 47ac9605c0);
-  part1_level1 played headless on live: desktop full and touch phone compact, 0 gate lines; pull.py 1: 3 opens, 3 runs, 0 crashes.
-NOT VERIFIED: real iPhone/Android; 25-level sweep on the new pool; ratchet on a real Jetsam kill; wasm SHA not reproducible (UNKNOWN).
+# HANDOFF maxpayne (2026-12-07 night, scope: co-op join in progress, loading screen, first-open download; main).
+LIVE: maxpayne.cc = 6b07d7a (OWNER go 2026-12-07, one upload after the gate): verify-live PASS, wasm br 2df053a50816, RN_V 4409124c8e; coop worker not redeployed (f9f91b4e, no relay change). Live two-peer join from the Air, cold profile, live relay: 1 engine boot, 0 reloads, S_LoadGame(13), world ready 21 s after navigation, JOIN click -> play 0.77 s, 0 STOP (out/join_gate/live/).
+DONE: invite link = join gate (web/index.html joinGate/joinEnter: #boot panel with the chapter, partner status, one JOIN; no launcher, no reload); host savegame snapshot over the relay (web/coop.js K_SNAPREQ/K_SNAP, slot 13 in the boot manifest); arrival next to the partner at JOIN (host/coop.c arrive_pending, join_hold = box.connected 2); a partner's death no longer reloads a standing host and a joiner behind the gate takes no damage (80d3e91, fd45c65); loading screen and co-op card as graphic novel captions; no vsync wait while a level loads (host/d3d8.c level_loading); first open: Brotli game images, 2 boot bundles for 167 small files, 8 boot pieces fetched early, RN_RAW total, warm flag counts a 304 (mp-bootfix); launcher "null" text; host/carsmooth.h removed.
+CHECKED: check_contracts --strict-fresh PASS (0 warn), check_coop PASS, test_worker 42/42, webgate 120 s PASS on the RN_BR=11 build, two-peer join on that build (savegame path) and on the chapter fallback (part2_level3, host keeps playing, joiner hp 60).
+MEASURED: live site, 20 Mbit/s: part1_level1 downloads 132.8 MB (desktop) / 121.3 MB (phone) to control, level up at 62-66 s; 31 s of "load" on part1_level1 is the game's own opening camera scene (no skip in the original). Cold first frame through the same throttle: 17.7 s live before -> 10.8 s with the new package served locally (about 3.6 s of that from the changes).
+NOT VERIFIED: real iPhone Safari / Android Chrome; Safari with Brotli images and the join gate; phone tap path of the gate (page loaded, never tapped); joiner camera at arrival can sit against a wall (out/join_gate/live/L1_after_join.png).
+OPEN, not live, each needs its own OWNER go to upload: mp-pack b8804a0 (level packs: exact read extents per level and profile as Brotli segments, host/files.c pk_*, tools/level_pack.py; part1_level1 level up 70 -> 19.7 s on a throttled dev server; no webgate yet, packs recorded for 2 levels only, save loads start no pack); mp-refetch 1de5582 (phone block cache: unread prefetched blocks no longer evicted, 216.6 -> 145 MB on the dev server); mp-cpu (boot and level load CPU, in progress).
+OWNER decisions open: a skip for in-level opening scenes when playing solo.
 DROPPED by the OWNER. Nobody builds, polishes or reopens these without the OWNER's go; every worker brief carries this block.
 - Launcher 3D scene and generated art (d9dd67b). #7-#10, #12-#14 ghost and RE fidelity (2026-11-05). Coverage and naming passes. Free FOV slider.
 - Phone HUD as loose discs on an arc (OWNER 2026-11-20). Data-closure pruning WITHOUT data->data pointers (unsafe: message maps).
-Next: `python3 tools/analytics/pull.py 24` daily for real phone opens (profile, memtry, stop/crash by device); fix the first phone stop it shows.
+Next: rebase mp-pack on main with mp-refetch, run `tools/level_pack.py record build/packs all hd` and `... all light` on the Air (about 75 min), measure one level through a public package behind the throttle, webgate 120 s.

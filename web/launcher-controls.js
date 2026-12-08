@@ -3,6 +3,7 @@
 (() => {
   const KEY = 'HKCU\\Software\\Remedy Entertainment\\Max Payne\\Input Settings'; /* 0x40a4c0, 0x7cf830 */
   const OTHER = 'HKCU\\Software\\Remedy Entertainment\\Max Payne\\Other Settings'; /* 0x42c040, 0x7cc458 */
+  const LEVELS = 'HKCU\\Software\\Remedy Entertainment\\Max Payne\\Game Level'; /* 0x86cfdc: 0x44c050 GetProfileIntA(this key, mode) == 1 opens it */
   const VERSION = 9; /* 0x87bf64 */
   const field = (i, name) => String(i).padStart(2, ' ') + ' ' + name; /* 0x87bf68: "%2d %s" */
   const actions = ['Forward / back', 'Strafe left / right', 'Shoot', 'Reload', 'Jump', 'Crouch',
@@ -72,20 +73,25 @@
     return options;
   }
   async function backend() {
+    if (globalThis.MPFiles?.mode === 'ephemeral') return null;
     if ((globalThis.RN_PUBLIC || new URLSearchParams(location.search).get('files') !== 'server') && navigator.storage?.getDirectory) {
-      const root = await navigator.storage.getDirectory();
-      if (globalThis.RN_PUBLIC) return await root.getDirectoryHandle('save', { create: true });
-      const game = await root.getDirectoryHandle('game').catch(() => null);
-      if (game && await game.getFileHandle('.mp-copied').then(() => true, () => false))
-        return await root.getDirectoryHandle('save', { create: true });
+      try {
+        const root = await navigator.storage.getDirectory();
+        if (globalThis.RN_PUBLIC) return await root.getDirectoryHandle('save', { create: true });
+        const game = await root.getDirectoryHandle('game').catch(() => null);
+        if (game && await game.getFileHandle('.mp-copied').then(() => true, () => false))
+          return await root.getDirectoryHandle('save', { create: true });
+      } catch (e) { console.warn('controls opfs:', e); }
     }
     return null;
   }
+  const ephemeral = () => !!globalThis.RN_PUBLIC || globalThis.MPFiles?.mode === 'ephemeral';
   async function read(dir) {
     if (dir) {
       try { return await (await (await dir.getFileHandle('registry.tsv')).getFile()).text(); }
       catch (e) { if (e.name === 'NotFoundError') return ''; throw e; }
     }
+    if (ephemeral()) return '';
     const r = await fetch('/save/registry.tsv', { cache: 'no-store' });
     if (r.status === 404) return '';
     if (!r.ok) throw new Error('registry.tsv: HTTP ' + r.status);
@@ -110,6 +116,7 @@
     return p;
   }
   async function load() {
+    init();
     const lines = linesOf(await read(await backend())), p = original(profile(lines)), other = profile(lines, OTHER), opts = {};
     for (const o of options) {
       if (o.other) { opts[o.id] = other.has(o.reg) ? String(other.get(o.reg) ? 1 : 0) : ''; continue; }
@@ -124,16 +131,22 @@
   }
   async function write(opts) {
     if (!opts || !Object.keys(opts).length) return;
-    const dir = await backend(), before = await read(dir), lines = linesOf(before), p = original(profile(lines)), other = new Map();
+    init();
+    const dir = await backend();
+    if (!dir && ephemeral()) return;
+    const before = await read(dir), lines = linesOf(before), p = original(profile(lines)), other = new Map();
     for (const o of options) if (Object.hasOwn(opts, o.id) && o.values.some(x => x.v === opts[o.id])) {
       if (o.other) { if (opts[o.id] !== '') other.set(o.reg, +opts[o.id]); }
       else if (o.reg) p.set(o.reg, +opts[o.id]);
       else { const [type, value] = opts[o.id].split(':').map(Number); p.set(field(o.action, `Button${o.slot} type`), type); p.set(field(o.action, `Button${o.slot} value`), value); }
     }
+    // Unlock all (Cheats): the three difficulties the original opens after the ending (0x4299a0 writes nightmare). Normal stays the game's.
+    const levels = new Map(Object.hasOwn(opts, 'unlockAll') ? ['nightmare', 'hell', 'timedmode'].map(m => [m, opts.unlockAll === '1' ? 1 : 0]) : []);
     // Keep unrelated registry values; REG_DWORD is little endian (host/win32.c reg_init).
     const hex = n => Array.from({ length: 4 }, (_, i) => ((n >>> (i * 8)) & 255).toString(16).padStart(2, '0')).join('');
-    const kept = lines.filter(([key, name]) => (!sameKey(key) || !p.has(name)) && (!sameKey(key, OTHER) || !other.has(name))).map(l => l.join('\t'));
-    const text = [...kept, ...Array.from(p, ([name, n]) => [KEY, name, '4', hex(n)].join('\t')), ...Array.from(other, ([name, n]) => [OTHER, name, '4', hex(n)].join('\t'))].join('\n') + '\n';
+    const kept = lines.filter(([key, name]) => (!sameKey(key) || !p.has(name)) && (!sameKey(key, OTHER) || !other.has(name)) && (!sameKey(key, LEVELS) || !levels.has(name))).map(l => l.join('\t'));
+    const text = [...kept, ...Array.from(p, ([name, n]) => [KEY, name, '4', hex(n)].join('\t')), ...Array.from(other, ([name, n]) => [OTHER, name, '4', hex(n)].join('\t')),
+      ...Array.from(levels, ([name, n]) => [LEVELS, name, '4', hex(n)].join('\t'))].join('\n') + '\n';
     if (text === before) return;
     // Safari has no createWritable() on OPFS: write through the worker's sync access handle (web/opfs.js).
     if (dir) await MPFiles.save('PUT', 'registry.tsv', false, new TextEncoder().encode(text));

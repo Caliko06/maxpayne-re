@@ -36,8 +36,8 @@ enum JumpState { J_IDLE, J_WAIT_READY, J_SKIP_COMIC, J_STEADY, J_SCRIPT_WAIT, J_
 typedef struct JumpFsm {
     enum JumpState state;
     char *list, *next, want[64], key[32];
-    uint32_t last_frame, tick_frame, since, steady, cur;
-    int comic_esc;
+    uint32_t last_frame, tick_frame, since, steady, cur, old_player;
+    int comic_esc, need_drop, skip_modeswitch;
     uint64_t last_tick;
     int64_t wait;
     int aim, shots, gap, pressed;
@@ -45,7 +45,9 @@ typedef struct JumpFsm {
 } JumpFsm;
 static JumpFsm jump;
 static void jump_state(enum JumpState state) { jump.state = state; }
-static void script_line(const char *l) {
+static uint32_t send_line(Ctx *c, const char *line);
+static void inv_line(Ctx *c, const char *spec);
+static void script_line(Ctx *c, const char *l) {
     char a[32] = ""; int n = 0; float f = 0;
     if (sscanf(l, "@w:%d", &n) == 1) jump.wait = (int64_t)n * TICK_US;
     else if (sscanf(l, "@k:%31[A-Z0-9_]:%d", a, &n) == 2) { if (input_script(a, 1)) { snprintf(jump.key, sizeof jump.key, "%s", a); jump.wait = (int64_t)n * TICK_US; } }
@@ -56,6 +58,7 @@ static void script_line(const char *l) {
     else if (sscanf(l, "@aim:%f", &f) == 1) { jump.aim = 1; jump.up = f; }
     else if (!strcmp(l, "@aimoff")) jump.aim = 0;
     else if (!strncmp(l, "@m:", 3)) rn_log("MARK %s", l + 3);
+    else if (!strncmp(l, "@inv:", 5)) inv_line(c, l + 5);
     else rn_log("RN_JUMP: bad line '%s'", l);
 }
 
@@ -79,6 +82,33 @@ static uint32_t send_line(Ctx *c, const char *line) {
     }
     c->r[ECX] = ecx; c->r[EDX] = edx;
     return msg;
+}
+
+// '@inv:<weapons>:<weapon=n,...>:<infinite weapons>' (commas; '~' on the web): the loadout of a chapter entered directly
+// (tools/loadout_table.py, web/loadout.js; rea/map/loadout.md). The game's own messages, sent back to back in one frame:
+// C_PickupWeapon 0x699120 (owned flag), C_PickupAmmo 0x699570 (n * AmmoFound, clamped to Pocketsize), C_SetInfiniteAmmo 0x699790.
+static void inv_line(Ctx *c, const char *spec) {
+    char buf[1024], msg[96]; snprintf(buf, sizeof buf, "%s", spec);
+    char *part[3] = {buf, "", ""};
+    for (int k = 0, i = 1; buf[k] && i < 3; k++) if (buf[k] == ':') { buf[k] = 0; part[i++] = buf + k + 1; }
+    int sent = 0, bad = 0;
+    // A fresh character is not empty (leadpipe, a Beretta with 2 rounds: INV f210 in rea/map/loadout.md): strip it first, so the
+    // table is the whole inventory. C_RemoveAllWeapons 0x6992f0 keeps the named weapon owned, in hand and infinite: beretta (every
+    // chapter of the table owns it, tools/loadout_table.py asserts it), and `empty` would leave the hands empty (w 0 in INV).
+    if (send_line(c, "player->c_removeallweapons(beretta);")) sent++; else bad++;
+    if (send_line(c, "player->c_setinfiniteammo(beretta, false);")) sent++; else bad++;
+    for (int k = 0; k < 3; k++) {
+        char *sv = NULL;
+        for (char *w = strtok_r(part[k], ",", &sv); w; w = strtok_r(NULL, ",", &sv)) {
+            int n = 0;
+            if (k == 0) snprintf(msg, sizeof msg, "player->c_pickupweapon(%s);", w);
+            else if (k == 1 && strchr(w, '=')) { *strchr(w, '=') = 0; n = atoi(w + strlen(w) + 1); snprintf(msg, sizeof msg, "player->c_pickupammo(%s, %d);", w, n); }
+            else if (k == 2) snprintf(msg, sizeof msg, "player->c_setinfiniteammo(%s, true);", w);
+            else continue;
+            if (send_line(c, msg)) sent++; else bad++;
+        }
+    }
+    rn_log("RN_JUMP: inventory '%s': %d messages sent, %d failed", spec, sent, bad);
 }
 
 // host/cheats.c: one console line into the running game, as above.
@@ -118,12 +148,15 @@ void jump_poll(Ctx *c) {
             free(jump.list); box.line[sizeof box.line - 1] = 0;
             jump.list = strdup(box.line); jump.next = jump.list;
             jump.cur = q; jump.want[0] = 0; jump.steady = 0;
+            jump.need_drop = 0; jump.old_player = 0; jump.skip_modeswitch = 0;
             if (!*jump.next) __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
         }
     }
     if (*jump.next && jump.cur && __atomic_load_n(&box.cancel, __ATOMIC_ACQUIRE) == jump.cur) {
         rn_log("RN_JUMP: batch %u cancelled", jump.cur);
-        jump.next += strlen(jump.next); __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
+        jump.next += strlen(jump.next);
+        jump.need_drop = 0; jump.old_player = 0; jump.skip_modeswitch = 0;
+        __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
     }
     if (frame == jump.last_frame) return;                          // once per presented frame
     jump.last_frame = frame;
@@ -136,9 +169,27 @@ void jump_poll(Ctx *c) {
     if (force) memmove(line, line + 1, strlen(line));
     // S_LoadGame / S_LoadLastSavedGame are system lines too (rea/map/files.md:216).
     int init = strcasestr(line, "gm_init(") != NULL;
+    int mode_game = strcasestr(line, "s_modeswitch(game)") != NULL || strcasestr(line, "s_modeswitch( game )") != NULL;
     int sys = init || strcasestr(line, "s_modeswitch(") || strcasestr(line, "s_loadgame(") || strcasestr(line, "s_loadlastsavedgame(");
+    if ((jump.skip_modeswitch || mode == 2) && mode_game) {
+        // gm_init() from live Game (mode==3), or an opening Graphic Novel (mode==2) already entered from Pause Menu,
+        // already switched out of Menu; a trailing s_modeswitch(game) would deadlock waiting for mode==1 || mode==3.
+        jump.skip_modeswitch = 0;
+        jump.next += len + (end != NULL);
+        jump.steady = 0;
+        if (!*jump.next) { rn_log("RN_JUMP: done at frame %u", frame); if (jump.cur) __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE); }
+        return;
+    }
+    if (jump.need_drop) {
+        uint32_t ms = rd(c, 0x8a6338 + 0xc8), gm = ms ? rd(c, ms + 0x80) : 0;
+        uint32_t pw = (gm >= IMAGE_BASE && gm < c->memsz - 0x1084u) ? rd(c, gm + 0x1080) : 0;
+        if (!up || mode == 2 || (jump.old_player && pw && pw != jump.old_player)) {
+            jump.need_drop = 0;
+            jump.old_player = 0;
+        }
+    }
     int ready = sys ? fade == 1 && (mode == 1 || (mode == 3 && up))
-                     : fade == 1 && mode == 3 && up && (ctl || force) && (!*jump.want || !strcasecmp(level, jump.want));
+                     : fade == 1 && mode == 3 && up && !jump.need_drop && (ctl || force) && (!*jump.want || !strcasecmp(level, jump.want));
     int comic_requested = !strcmp(line, "@skipcomic");
     int skip_comic = comic_requested && mode == 2 && fade == 1;
     if (jump.comic_esc && !skip_comic) {
@@ -180,14 +231,26 @@ dispatch:
     }
     case J_STEADY:
         if (line[0] == '@') {                                      // no steady gate
-            if (!comic_requested) script_line(line);               // the ready level consumes @skipcomic
+            if (!comic_requested) script_line(c, line);               // the ready level consumes @skipcomic
         } else {
             if (!jump.steady++) jump.since = frame;
             if (frame - jump.since < (jump.cur ? 1u : sys ? 60u : 30u)) return;
             uint32_t msg = send_line(c, line);
             if (jump.cur) { if (msg) box.sent++; else box.failed++; }
             rn_log("RN_JUMP: '%s' at frame %u (mode %u level '%s'): %s", line, frame, mode, level, msg ? "sent" : "parse failed");
-            if (init) { const char *a = strchr(line, '(') + 1; a += *a == '"'; snprintf(jump.want, sizeof jump.want, "%.*s", (int)strcspn(a, ")\" "), a); }
+            if (init) {
+                const char *a = strchr(line, '(') + 1; a += *a == '"';
+                snprintf(jump.want, sizeof jump.want, "%.*s", (int)strcspn(a, ")\" "), a);
+                jump.skip_modeswitch = (mode == 3);
+                if (up && !strcasecmp(level, jump.want)) {
+                    uint32_t ms = rd(c, 0x8a6338 + 0xc8), gm = ms ? rd(c, ms + 0x80) : 0;
+                    jump.old_player = (gm >= IMAGE_BASE && gm < c->memsz - 0x1084u) ? rd(c, gm + 0x1080) : 0;
+                    jump.need_drop = 1; // same-chapter reload: wait for teardown/new player before running @skipcomic / @inv
+                } else {
+                    jump.need_drop = 0;
+                    jump.old_player = 0;
+                }
+            }
         }
         jump.next += len + (end != NULL);
         jump.steady = 0;

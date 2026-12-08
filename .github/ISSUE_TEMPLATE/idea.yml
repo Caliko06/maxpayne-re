@@ -1,0 +1,16 @@
+name: Idea or question
+description: Suggest an improvement, ask how part of the recompile works, or share a weird finding.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What is on your mind?
+      placeholder: Describe the idea, question, or change you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context (optional)
+      placeholder: Links, screenshots, addresses, or browser/device notes if relevant.

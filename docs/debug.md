@@ -1,19 +1,19 @@
-# Debug mode and the RN_* knobs
+# Debug mode and `RN_*` knobs
 
-For community forks. The engine and the original game code are unchanged: the panel is one page file (web/debug.js) and
-every RN_* value is read by host code at boot.
+Useful when debugging locally, profiling a level, or poking around a fork. The game binaries stay untouched: the panel lives in `web/debug.js`, and every `RN_*` switch is read by `host/` at boot.
 
 ## Open the panel
-    python3 tools/serve.py <your game dir> 5181
-    open http://127.0.0.1:5181/?debug=1
+```bash
+python3 tools/serve.py <your game dir> 5181
+open http://127.0.0.1:5181/?debug=1
+```
 
-- Level picker: the 25 ids of web/level_hint.tsv; it reloads the page as `?level=<id>`.
-- god / all weapons / noclip: a tap of Backquote, Minus, Equal on the canvas, which input.js maps to the DIK the
-  cheat menu answers (F3, F4, F6; host/cheats.c).
-- RN_* box + Reload: reopens the page as `?env=RN_A=1,RN_B=x` (comma-separated, each pair starts with RN_).
-- Live log: the last 60 lines of the page log, plus the page fps (the game's own fps is in F7).
-- Page keys, never game keys (web/telemetry.js): F7 live numbers over the game, F8 marks this moment, F10 downloads the
-  session to Downloads. `?telemetry=0` turns the numbers off.
+- Level picker: the 25 ids of `web/level_hint.tsv`; reloads the page as `?level=<id>`.
+- god / all weapons / noclip: taps Backquote, Minus, Equal on the canvas, which `web/input.js` maps to the DIK codes the cheat menu listens for (`F3`, `F4`, `F6`; `host/cheats.c`).
+- `RN_*` box + Reload: reopens the page as `?env=RN_A=1,RN_B=x` (comma-separated, each pair starts with `RN_`).
+- Other handy query flags: `?profile=full|medium|low|compact|ultralite` overrides the memory tier, `?nolauncher` skips the pre-game launcher, `?coop_p2p=0` forces WebSocket relay over WebRTC P2P, and `?telemetry=0` turns off the F7 overlay.
+- Live log: the last 60 lines of the page log, plus the page fps (the game's own fps is in `F7`).
+- Page keys, never game keys (`web/telemetry.js`): `F7` toggles live counters over the game, `F8` marks the current moment, `F10` downloads the session log.
 
 ## Serve and build
 
@@ -42,6 +42,7 @@ The host reads about 45 RN_* names (the grep below is the list); these are the o
 - `RN_SOUNDLOG=1|2` DSound calls (2 = no 60-line cap); `RN_FILELOG` / `RN_FILETRACE` every guest file read.
 - `RN_HEAPPEAK` heap peak report; `RN_BIGALLOC=<bytes>` log every larger allocation; `RN_HOLD=<ms>` who ended a long
   main-thread hold; `RN_EH` SEH frames; `RN_SAVE` the screenshot capture split; `RN_NOCURSOR` phone: no menu cursor.
+- `RN_SPEEDLOG` run rlmfc determineProcessorSpeed (0x10025500) with the original 0.5 s window and the patched one, log both.
 - `RN_FASTCHECK` compare the fast paths against the generic ones; `RN_NOASYNC` no worker thread; `RN_SYS`, `RN_SYS_EN`,
   `RN_GHOST` periodic state dumps.
 

@@ -81,7 +81,7 @@ cmd_sync() {
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' --exclude 'out/' --exclude 'launcher/art/src/' --exclude 'launcher/art2/src/' "$ROOT/web/" "$AIR_HOST:$AIR_REPO/web/"
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' --exclude 'crash/.wrangler/' --exclude '__pycache__/' "$ROOT/tools/" "$AIR_HOST:$AIR_REPO/tools/"
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' "$ROOT/census/" "$AIR_HOST:$AIR_REPO/census/"
-  rsync -lpzc -e "$rsh" "$ROOT/AGENTS.md" "$ROOT/HANDOFF.md" "$ROOT/WORKLIST.md" "$AIR_HOST:$AIR_REPO/"
+  rsync -lpzc -e "$rsh" "$ROOT/.gitignore" "$ROOT/AGENTS.md" "$ROOT/HANDOFF.md" "$ROOT/WORKLIST.md" "$AIR_HOST:$AIR_REPO/"
   echo "sync ok -> $AIR_HOST:$AIR_REPO"
 }
 

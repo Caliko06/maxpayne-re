@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Play Max Payne in the browser
+    url: https://maxpayne.cc
+    about: Open the live build in Chrome or Safari (desktop or phone).
+  - name: Player guide and troubleshooting
+    url: https://maxpayne.cc/guide.html
+    about: Controls, iPhone/Android fullscreen, saves, and common startup fixes.

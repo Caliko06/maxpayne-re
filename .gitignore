@@ -21,3 +21,17 @@ AGENTS.local.md
 CLAUDE.local.md
 tools/local.env
 web/plan/
+
+# OpSec: block secrets, keys, and local credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*credentials*.json
+*secret*.json
+
+# difftest.py output of the last run (RN_FUNCS runs write a partial one); not a census
+census/difftest.json

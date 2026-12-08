@@ -1,0 +1,11 @@
+# Vendored third-party browser libraries (keep GitHub language stats accurate)
+web/webgpu_gl.js linguist-vendored
+web/coi-serviceworker.js linguist-vendored
+
+# Generated static-analysis censuses and Ghidra exports (keep PR diffs readable)
+census/** linguist-generated=true
+rea/map/*.tsv linguist-generated=true
+rea/map/names/*.tsv linguist-generated=true
+
+# Reverse-engineering notes
+rea/** linguist-documentation

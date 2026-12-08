@@ -28,3 +28,6 @@ Handler 0x457380 is not in the corpus; cheats_menu.md says a non-empty first arg
 - tools/ras.py cheats_menu: every menu start unlocks nightmare, hell and timedmode, so the end-of-game unlock has no visible effect.
 - tools/ras.py JUMP: a level from the Cheats page always sets gm_setgamelevel("normal") and resets the measurements.
 - F3 god keeps average health high, so it pushes the adaptive step toward harder (INFERENCE from the formula).
+- host/coop.c follow_difficulty: in co-op the client takes the host's mode D+0xf9 and step D+0xf5 (wire field p1_difficulty) and scales
+  its health by the new f32[entry+8] / old. Runtime 2026-12-06: client was at step 3 (mult 0.8, 48 HP) against the host's 1.0 (60 HP);
+  after the copy `COOP_DIFF mode=1 step=3 mult 0.800->1.000 hp 48.00->60.00`. The coop P2 actor (skin 0x32) spawns at 100 x mult.

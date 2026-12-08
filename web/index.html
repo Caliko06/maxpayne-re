@@ -22,15 +22,15 @@
 <meta property="og:url" content="https://maxpayne.cc/">
 <meta property="og:title" content="Play Max Payne (PC 2001) in your browser, free">
 <meta property="og:description" content="The original PC game in a browser tab, desktop or phone: the whole story, bullet time, comics and saves. No download, no emulator. A fan project, not affiliated with Remedy or Rockstar.">
-<meta property="og:image" content="https://maxpayne.cc/og.jpg">
+<meta property="og:image" content="https://maxpayne.cc/share.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Max Payne on a snowy New York fire escape, running in a browser tab">
+<meta property="og:image:alt" content="Max Payne's own main menu, running in a browser tab at maxpayne.cc">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Play Max Payne (PC 2001) in your browser, free">
 <meta name="twitter:description" content="The original PC game in a browser tab, desktop or phone. No download, no emulator.">
-<meta name="twitter:image" content="https://maxpayne.cc/og.jpg">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://maxpayne.cc/#author","name":"Caliko06","alternateName":"@Caliko06","url":"https://github.com/Caliko06","sameAs":["https://github.com/Caliko06","https://pequalnp.com/a/Caliko06"]},{"@type":"WebSite","@id":"https://maxpayne.cc/#website","name":"MaxPayne.cc","url":"https://maxpayne.cc/","author":{"@id":"https://maxpayne.cc/#author"},"alternateName":["Max Payne in the browser","maxpayne.cc"],"inLanguage":"en"},{"@type":["VideoGame","WebApplication"],"@id":"https://maxpayne.cc/#game","name":"Max Payne in Your Browser","url":"https://maxpayne.cc/","image":"https://maxpayne.cc/og.jpg","genre":["Third-person shooter","Action"],"playMode":"SinglePlayer","gamePlatform":["Web browser","Desktop","Mobile"],"description":"Play the original Max Payne (PC 2001, v1.05) in a browser tab, on a computer or a phone: the whole story, bullet time, graphic-novel panels and saves. Not an emulator: the game's code is recompiled to WebAssembly. Free fan project, not affiliated with the rights holders.","applicationCategory":"GameApplication","operatingSystem":"Windows, macOS, Linux, Android, iOS","browserRequirements":"Requires WebAssembly, SharedArrayBuffer, and WebGPU or WebGL 2","author":{"@id":"https://maxpayne.cc/#author"},"publisher":{"@id":"https://maxpayne.cc/#author"},"isPartOf":{"@id":"https://maxpayne.cc/#website"},"inLanguage":"en","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD","availability":"https://schema.org/OnlineOnly","url":"https://maxpayne.cc/"},"isBasedOn":{"@type":"VideoGame","name":"Max Payne","datePublished":"2001","gamePlatform":"PC","sameAs":"https://en.wikipedia.org/wiki/Max_Payne_(video_game)","author":{"@type":"Organization","name":"Remedy Entertainment"}},"subjectOf":{"@type":"WebPage","@id":"https://maxpayne.cc/guide.html#page","url":"https://maxpayne.cc/guide.html","name":"How to play Max Payne (PC 2001) in your browser"}}]}</script>
+<meta name="twitter:image" content="https://maxpayne.cc/share.jpg">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://maxpayne.cc/#author","name":"Caliko06","alternateName":"@Caliko06","url":"https://github.com/Caliko06","sameAs":["https://github.com/Caliko06","https://pequalnp.com/a/Caliko06"]},{"@type":"WebSite","@id":"https://maxpayne.cc/#website","name":"MaxPayne.cc","url":"https://maxpayne.cc/","author":{"@id":"https://maxpayne.cc/#author"},"alternateName":["Max Payne in the browser","maxpayne.cc"],"inLanguage":"en"},{"@type":["VideoGame","WebApplication"],"@id":"https://maxpayne.cc/#game","name":"Max Payne in Your Browser","url":"https://maxpayne.cc/","image":"https://maxpayne.cc/share.jpg","genre":["Third-person shooter","Action"],"playMode":"SinglePlayer","gamePlatform":["Web browser","Desktop","Mobile"],"description":"Play the original Max Payne (PC 2001, v1.05) in a browser tab, on a computer or a phone: the whole story, bullet time, graphic-novel panels and saves. Not an emulator: the game's code is recompiled to WebAssembly. Free fan project, not affiliated with the rights holders.","applicationCategory":"GameApplication","operatingSystem":"Windows, macOS, Linux, Android, iOS","browserRequirements":"Requires WebAssembly, SharedArrayBuffer, and WebGPU or WebGL 2","author":{"@id":"https://maxpayne.cc/#author"},"publisher":{"@id":"https://maxpayne.cc/#author"},"isPartOf":{"@id":"https://maxpayne.cc/#website"},"inLanguage":"en","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD","availability":"https://schema.org/OnlineOnly","url":"https://maxpayne.cc/"},"isBasedOn":{"@type":"VideoGame","name":"Max Payne","datePublished":"2001","gamePlatform":"PC","sameAs":"https://en.wikipedia.org/wiki/Max_Payne_(video_game)","author":{"@type":"Organization","name":"Remedy Entertainment"}},"subjectOf":{"@type":"WebPage","@id":"https://maxpayne.cc/guide.html#page","url":"https://maxpayne.cc/guide.html","name":"How to play Max Payne (PC 2001) in your browser"}}]}</script>
 <script>
 // The device picks the layout (OWNER 2026-11-19, AGENTS.md Goal): a touch screen whose short side is under 600 CSS px is a phone
 // (landscape only, the launcher's phone layout, touch controls), any other touch screen a tablet (touch controls), the rest a
@@ -45,14 +45,13 @@ document.documentElement.dataset.device = MP_DEVICE;
 <link rel="stylesheet" href="launcher.css">
 <link rel="stylesheet" href="ffwd.css">
 <style>
-  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 ui-monospace, Menlo, monospace; }
-  html, body { height: 100%; overflow: hidden; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none; background: var(--bg); color: var(--fg); font: 13px/1.45 ui-monospace, Menlo, monospace; }
   body.dbg { overflow: auto; }
   #status { color: var(--dim); }
   #status.run { color: var(--ok); }
   #status.stop { color: var(--stop); }
   /* The game fills the window and keeps its aspect (object-fit); the buffer has the screen's size (playSize). */
-  #screen { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; object-fit: contain; background: #000; image-rendering: auto; outline: none; }
+  #screen { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; image-rendering: auto; outline: none; }
   /* #boot is styled in launcher.css (same palette as the launcher): black to black after Play. */
   /* The log is a panel: F2, or automatic at a STOP. Everything in it also goes to tools/serve.py (build/web.log). */
   #panel { display: none; position: fixed; inset: 0; background: var(--ink); z-index: 60; overflow: auto; }
@@ -67,17 +66,22 @@ document.documentElement.dataset.device = MP_DEVICE;
 <canvas id="screen" width="1024" height="768"></canvas>
 <div id="rotate" aria-live="polite"><svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><rect x="8" y="18" width="48" height="28" rx="4" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="50" cy="32" r="2" fill="currentColor"/></svg>
 <b>Turn your phone sideways</b><span>Max Payne plays in landscape</span></div>
-<div id="boot" role="status" aria-live="polite"><img class="bootlogo" src="launcher/art2/private/logo.webp" alt="" onerror="this.parentNode.classList.add('nologo')"><div class="bootword">Max Payne</div>
-<span id="bootmsg">loading the engine…</span><div class="bootbar"><i id="bootbar"></i></div>
-<span class="bootnote">the game opens in its own menu; F2 opens the log</span>
-<a class="bootnotice" href="/guide.html" target="_blank" rel="noopener">How to play: phone, full screen, controls, saves</a>
-<a class="bootnotice" href="/notice.html" target="_blank" rel="noopener">Fan project. Not affiliated with the rights holders.</a></div>
+<div id="boot" role="status" aria-live="polite"><div class="bootframe">
+<div class="bootpanel"><img class="bootart" src="/gamefile/data/database/graphicnovelpages/part1/textures/p1l0a_002.jpg" alt=""><div class="bootword">Max Payne</div></div>
+<div class="bootwhere" hidden><b class="bootchap"></b><span class="boottitle"></span></div>
+<div class="bootcoop" hidden><b class="bc-head"></b><span class="bc-line"></span><span class="bc-line"></span></div>
+<button class="bootjoin" id="bootjoin" type="button" hidden></button>
+<div class="bootstat"><span id="bootmsg">loading the engine…</span><span id="bootpct"></span></div>
+<div class="bootbar"><i id="bootbar"></i></div>
+<div class="bootfoot"><span class="bootnote">The game opens in its own menu · F2 opens log</span><span class="bootlinks"><a class="bootnotice" href="/guide.html" target="_blank" rel="noopener">How to play</a><span class="bootsep" aria-hidden="true">·</span><a class="bootnotice" href="/notice.html" target="_blank" rel="noopener">Fan project, not affiliated</a></span></div>
+</div></div>
 <div id="panel">
 <header><b>Max Payne</b><span class="dim">MaxPayne.exe and its DLLs in WebAssembly; F2 closes the log</span><span id="status">loading…</span></header>
 <pre id="log"></pre>
 </div>
 <script src="crash.js"></script>
 <script src="launcher-controls.js"></script>
+<script src="loadout.js"></script>
 <script src="launcher-options.js"></script>
 <script src="launcher-audio.js"></script>
 <script src="launcher-tear.js"></script>
@@ -89,6 +93,7 @@ document.documentElement.dataset.device = MP_DEVICE;
 <script src="audio.js"></script>
 <script src="telemetry.js"></script>
 <script src="ffwd.js"></script>
+<script src="coop.js"></script>   <!-- online co-op: ?coop=<ROOM> joins a room; without it only the Co-op button on the main menu -->
 <script src="opfs.js"></script>
 <script src="out/maxpayne.js"></script>
 <script>
@@ -111,8 +116,10 @@ const lastErr = { filename: '', lineno: 0, opaque: false };
 const EXT = /(chrome|moz|safari(-web)?|ms-browser)-extension:|webkit-masked-url:/;
 const foreign = (msg, file, stack) => EXT.test(file) || EXT.test(stack) || /\bethereum\b|\bweb3\b|solana|metamask|phantom/i.test(msg + ' ' + stack)
   || (/^(Uncaught )?Script error\.?$/.test(msg) && !file);
+const BENIGN_ERR = /^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)\.?$/i;
 addEventListener('error', e => {
   const msg = String(e.message || e.error?.message || ''), file = e.filename || '', stack = String(e.error?.stack || '');
+  if (BENIGN_ERR.test(msg)) { line(`ignored JS error (benign): ${msg}`, 'dim'); return; }
   if (foreign(msg, file, stack)) { if (!file) lastErr.opaque = true; line(`ignored JS error (not this page): ${msg} at ${file || '?'}:${e.lineno || 0}`, 'dim'); return; }
   Object.assign(lastErr, { filename: file, lineno: e.lineno || 0 });
   line('JS error: ' + msg + ' at ' + file + ':' + e.lineno, 'stop');
@@ -160,17 +167,34 @@ function setPhase(next) {
   appFsm.phase = next;
 }
 
+let lastMsgBox = '', lastMsgBoxAt = 0;
 function line(s, cls) {
   if (isLoopback) pending.push(`${secs()} ${s}`);
   allLog.push(`${secs()} ${s}`);
   console.log(s);
+  if (/^MessageBoxA\s+"/.test(s)) { lastMsgBox = s; lastMsgBoxAt = performance.now(); }
   const d = document.createElement('div');
   d.className = cls || (/^STOP/.test(s) ? 'stop' : '');
   d.textContent = s;
   log.appendChild(d);
   if (!/^ignored /.test(s) && /^STOP|abort|RuntimeError/.test(s)) {
     const was = appFsm.phase;
-    if (!/ExitProcess\(0\)\s*$/.test(s)) { MPCrash.funnel('stop', s); MPCrash.crash(s, { phase: was, ...lastErr }); }   // a clean exit is not a crash
+    if (was === PHASE.RELOADING) return;
+    // A clean exit (the game's own Quit) is not a crash: back to the launcher, as closing a game returns to its front end.
+    // Exceptions caught at 0x40bf37 also call ExitProcess(0) right after MessageBoxA (rea/map/flow.md:74): never reload silently on those.
+    const recentMsgBox = lastMsgBox && (performance.now() - lastMsgBoxAt) <= 5000 ? lastMsgBox : '';
+    if (/ExitProcess\(0\)(\s|$)/.test(s) && !recentMsgBox) {
+      if (!navigator.webdriver && !new URLSearchParams(location.search).has('level')) {
+        setPhase(PHASE.RELOADING);
+        const r = ratchetRead(); if (r?.armed) ratchetWrite({ ...r, armed: false });
+        setTimeout(() => location.replace(location.pathname), 250);
+        return;
+      }
+    }
+    else {
+      const stopMsg = recentMsgBox ? `${s} | ${recentMsgBox}` : s;
+      MPCrash.funnel('stop', stopMsg); MPCrash.crash(stopMsg, { phase: was, ...lastErr });
+    }
     setPhase(PHASE.FAILED);
     status.textContent = 'stopped at ' + secs() + ' s'; status.className = 'stop';
     document.body.classList.add('dbg'); if (isLoopback) setTimeout(flush, 0);
@@ -184,10 +208,10 @@ function line(s, cls) {
 function playSize(pick, video) {   // video: the resolved MPLaunch.video() of the edition that boots (hidpi)
   const dpr = video?.hidpi === false ? 1 : devicePixelRatio || 1, coarse = MP_DEVICE !== 'desktop';
   const long = Math.max(screen.width, screen.height) * dpr, short = Math.min(screen.width, screen.height) * dpr;
-  const aspect = short ? long / short : 16 / 9;
+  const aspect = Math.min(2.4, Math.max(4 / 3, short ? long / short : 16 / 9));
   let w, h;
   if (coarse) {
-    // Preserve the phone's true landscape aspect ratio within the light-version memory/GPU budget (<=640p on HiDPI, <=540p otherwise);
+    // Preserve the phone's true landscape aspect ratio (clamped 4:3..2.4:1) within the light-version memory/GPU budget (<=640p on HiDPI, <=540p otherwise);
     // gpu.js upscales cleanly to native DPR with RCAS.
     const capH = dpr >= 2 ? 640 : 540;
     h = Math.max(480, Math.min(capH, Math.round(short * 0.75))) & ~1;
@@ -217,7 +241,7 @@ const PROFILES = {
   low: { mb: 640, next: 'compact', env: { RN_GUEST_MB: '448', RN_NOHD: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '1024', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_QUALITY: '1', RN_NPRE: '2' } },
   // Legacy 640 MB rung kept for ?profile=phone and tablet fallback; phones now default to compact (Lite 512 MB).
   phone: { mb: 640, next: 'compact', env: { RN_GUEST_MB: '448', RN_NOHD: '1', RN_MAXTEX: '1024', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_QUALITY: '1', RN_NPRE: '2' } },
-  compact: { mb: 512, next: 'ultralite', env: { RN_GUEST_MB: '352', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '16', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '1', RN_NPRE: '1' } },
+  compact: { mb: 512, next: 'ultralite', env: { RN_GUEST_MB: '352', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '1', RN_NPRE: '1' } },
   ultralite: { mb: 384, next: '', env: { RN_GUEST_MB: '288', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '8', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '0', RN_NOASYNC: '1', RN_NPRE: '1' } },
 };
 const PROFILE_ALIAS = { lite: 'compact' };
@@ -298,6 +322,7 @@ function curtainUp(level, msg) {
   const b = document.getElementById('boot'); if (!b) return;
   b.style.display = ''; b.querySelector('.bootnote')?.remove();
   if (msg) document.getElementById('bootmsg').textContent = msg;
+  bootUI.level(level);
 }
 function curtainDown(why = 'curtain') { curtain.level = ''; clearInterval(curtain.timer); curtain.timer = 0; dropBoot(); arrive(why); }
 // The player can act: the funnel's 'run' and fe_ms (first menu or level on screen), once per page; clears crash-ratchet strikes.
@@ -327,9 +352,163 @@ function curtainWatch(M, ff) {
 const levelOf = p => /gm_init\((\w+)\)/.exec(p?.env?.RN_JUMP || '')?.[1] || p?.ff?.level || '';
 const levelTitle = id => (window.MPLaunch?.LEVELS || []).find(l => l.id === id)?.label || id;
 
+// The loading screen (#boot): the chapter it is about to enter, a percentage that only counts what can be measured, the co-op partner.
+// Real fractions: engine bytes (X-Raw-Length) and game-image bytes (img-files.json sizes) -> one monotonic percentage. Every later phase
+// (engine start, renderer, the level's own load) has no counter the page can read: it shows its name and an unnumbered moving bar.
+// Panel art is the chapter's own cover page: the same /gamefile/ path web/launcher/chapters.json lists, which tools/build_public.py
+// materializes for the public site; a 404 falls back to the plain panel (.noart), never a broken image.
+const bootUI = (() => {
+  const $ = id => document.getElementById(id);
+  const root = $('boot'), art = root.querySelector('.bootart'), where = root.querySelector('.bootwhere'), coop = root.querySelector('.bootcoop');
+  const msg = $('bootmsg'), pct = $('bootpct'), bar = $('bootbar'), barBox = root.querySelector('.bootbar');
+  art.onload = () => { root.classList.remove('noart'); art.style.display = ''; };
+  art.onerror = () => { root.classList.add('noart'); art.style.display = 'none'; };
+  if (art.complete && !art.naturalWidth) art.onerror();
+  const dl = { raw: -1, got: 0, wasmDone: false, imgTotal: -1, imgGot: 0, imgN: 0, imgCount: 0, shown: 0 };
+  const MB = n => (n / 1048576).toFixed(0);
+  function paint() {
+    const wasmKnown = dl.raw >= 0 && dl.imgTotal >= 0, done = dl.wasmDone && dl.imgTotal >= 0 && dl.imgN >= dl.imgCount;
+    if (!wasmKnown && !done) return;
+    if (done) { pct.textContent = ''; barBox.classList.add('ind'); return; }
+    const total = Math.max(0, dl.raw) + dl.imgTotal, have = Math.min(dl.got, Math.max(0, dl.raw)) + dl.imgGot;
+    dl.shown = Math.max(dl.shown, total ? Math.min(1, have / total) : 0);     // monotonic: the list of images can arrive after the engine's first bytes
+    barBox.classList.remove('ind'); bar.style.setProperty('--p', dl.shown.toFixed(3));
+    pct.textContent = Math.floor(dl.shown * 100) + '%';
+    if (msg.className !== 'stop') msg.textContent = !dl.wasmDone ? `downloading the engine${dl.raw > 0 ? ` · ${MB(dl.got)} / ${MB(dl.raw)} MB` : ''}` : `downloading the game images · ${dl.imgN} / ${dl.imgCount}`;
+  }
+  let chap = null;
+  const chapters = fetch('launcher/chapters.json').then(r => r.json()).then(c => { chap = c; return c; }).catch(() => null);
+  const labelOf = (id, row) => {
+    const t = window.__mpCoop?.chapterLabel?.[id];
+    return (t ? t.replace('Ch. ', 'Chapter ') : row ? `${row.part} · ${row.chapter}` : id).toUpperCase();
+  };
+  let levelId = '', levelFrom = '';
+  const api = {
+    // dl('wasm', got, raw) | dl('wasmDone') | dl('imgs', totalBytes, count) | dl('img', bytes)
+    dl(k, a, b) {
+      if (k === 'wasm') { dl.got = a; dl.raw = b || 0; } else if (k === 'wasmDone') dl.wasmDone = true;
+      else if (k === 'imgs') { dl.imgTotal = a; dl.imgCount = b; } else if (k === 'img') { dl.imgGot += a; dl.imgN++; }
+      paint();
+    },
+    // The chapter about to load. from 'pick' (launcher, ?level=) always wins over 'coop' (the partner's chapter, a guess until the pick).
+    level(id, from = 'pick') {
+      if (!id || id === levelId && from === levelFrom || from === 'coop' && levelFrom === 'pick') return;
+      levelId = id; levelFrom = from;
+      const show = row => {
+        if (levelId !== id) return;
+        where.hidden = false;
+        where.querySelector('.bootchap').textContent = labelOf(id, row);
+        where.querySelector('.boottitle').textContent = (row?.chapter_title || row?.part_title || '').toUpperCase();
+        const cover = row?.cover?.path;
+        if (cover) art.src = (chap.base || '/gamefile/') + cover; else if (!chap) root.classList.add('noart');
+      };
+      show(chap?.levels.find(l => l.id === id));
+      if (!chap) chapters.then(() => show(chap?.levels.find(l => l.id === id)));
+    },
+    // Joining a friend (?coop=): where they are and how far their world has come, from window.__mpCoop. Hidden for anyone else.
+    coop() {
+      const c = window.__mpCoop;
+      if (!c || c.role !== 'client' || root.style.display === 'none') return;
+      const [head, l1, l2] = coop.children, j = c.join || {}, kb = n => Math.max(1, Math.round(n / 1024));
+      if (c.peerLevel) api.level(c.peerLevel, 'coop');
+      head.textContent = c.peerLevel ? `PARTNER IS IN ${labelOf(c.peerLevel)}` : `CONNECTING TO GAME ${c.room}`;
+      const got = Math.min(j.len, j.got * 8000);
+      l1.textContent = !c.peerLevel ? '' : j.state === 'requested' ? 'ASKING THEM FOR THEIR WORLD'
+        : j.state === 'receiving' ? `RECEIVING THEIR WORLD · ${kb(got)} / ${kb(j.len)} KB · ${Math.floor(100 * got / j.len)}%`
+        : j.state === 'busy' ? 'PARTNER IS BUSY · WAITING FOR THEIR WORLD'
+        : j.state === 'ready' ? 'THEIR WORLD IS HERE'
+        : j.state === 'failed' ? 'COULD NOT GET THEIR WORLD · LOADING THEIR CHAPTER' : '';
+      l2.textContent = c.peerLevel && j.state !== 'failed' ? 'YOU WILL APPEAR NEXT TO THEM' : '';
+      l1.hidden = !l1.textContent; l2.hidden = !l2.textContent; coop.hidden = false; root.classList.add('has-coop');
+    },
+  };
+  setInterval(api.coop, 250);
+  return api;
+})();
+
+// The join gate (OWNER 2026-12-07): a joiner never sees the launcher, the prologue or a second load. #boot stays up as a curtain over the engine's
+// one boot into the host's world and shows one action in the caption-box language (web/launcher.css .bootjoin). The browser needs one gesture for
+// sound, pointer lock and (phone) fullscreen: this is it. Desktop: the engine boots at once, a click or key before the world is ready is remembered
+// ("JOINING..."), a ready world is paused behind the gate. Phone: the tap comes first (joinGate.clicked, awaited before the boot), then the one
+// boot and straight into play. coop.js holdJoin: the engine's arrival next to the partner and the host's idle kick wait for this to finish.
+function joinGate(level) {
+  const btn = document.getElementById('bootjoin'), phone = MP_DEVICE !== 'desktop';
+  const chap = (window.__mpCoop?.chapterLabel?.[level] || level).replace('Ch. ', 'Chapter ').toUpperCase();
+  let done, resolve; const clicked = new Promise(r => { resolve = r; });
+  const g = { clicked, level, entered: false, got: false,
+    label(t, busy) { btn.textContent = t; btn.toggleAttribute('aria-busy', !!busy); },
+    hide() { g.entered = true; btn.hidden = true; removeEventListener('keydown', onKey, true); document.getElementById('boot').removeEventListener('click', onClick); } };
+  const take = () => {
+    if (g.got || g.entered) return;
+    g.got = true; g.label(phone ? 'STARTING…' : 'JOINING…', true);
+    if (phone && document.documentElement.requestFullscreen && !document.fullscreenElement)       // what touch.js does on a touch: fullscreen, then landscape
+      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
+    resolve();
+  };
+  const onClick = e => { if (e.target.closest?.('a')) return; take(); };
+  const onKey = e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || /^(Shift|Control|Alt|Meta|CapsLock|NumLock|ScrollLock|Fn|FnLock|Dead|Unidentified|ContextMenu|OS|AudioVolume|Media)/.test(e.key || '') || /^F\d+$/.test(e.key || '')) return;
+    e.preventDefault(); e.stopPropagation(); take();      // the game behind the curtain never sees it
+  };
+  g.label(phone ? 'TAP TO JOIN' : `JOIN · ${chap}`);
+  btn.hidden = false;
+  document.getElementById('boot').addEventListener('click', onClick);
+  addEventListener('keydown', onKey, true);
+  if (!phone) btn.focus({ preventScroll: true });
+  window.__mpCoop.holdJoin(true);
+  // Joined from inside the page (web/coop.js liveJoin reloaded it): the JOIN was already clicked there, so a desktop enters by itself.
+  // A phone still takes its tap: the reload left fullscreen and the boot follows one gesture.
+  let auto = ''; try { auto = sessionStorage.getItem('mp.autojoin') || ''; sessionStorage.removeItem('mp.autojoin'); } catch {}
+  if (auto && !phone && auto === new URLSearchParams(location.search).get('coop')) take();
+  return g;
+}
+// From the engine's start to the player in the world. Ready = the host's world up, steady, the player in control and the partner's
+// stand-in spawned (or 6 s without one: the host may have left). Then: a click already made (or a phone) enters at once; else the game
+// pauses behind the gate (the backdrop's way, DIK_PAUSE) and waits. Entering: the arrival hold off, unpause, the engine's arrival
+// teleport (host/coop.c) gets its frames behind the curtain, then the curtain lifts and sound and pointer lock start.
+async function joinEnter(M, input, gate, tap, audio, canvas) {
+  const phone = MP_DEVICE !== 'desktop', sleep = ms => new Promise(r => setTimeout(r, ms));
+  const read = () => { const b = M._rn_gamestate_addr() >>> 2; return b ? { mode: M.HEAPU32[b + 3], f: M.HEAPU32[b + 4], ctl: M.HEAPU32[b + 351] & 1 } : null; };
+  const steady = r => r && r.mode === 3 && (r.f & 3) === 3 && ((r.f >> 8) & 15) === 1 && r.ctl;
+  const msg = document.getElementById('bootmsg'), t0 = performance.now();
+  let since = 0, p2At = 0, paused = false;
+  for (;;) {
+    await sleep(200);
+    if (performance.now() - t0 > 240000) break;                      // never a stuck page: let them in
+    const r = read(), c = window.__mpCoop;
+    if (!steady(r)) { since = 0; p2At = 0; continue; }
+    since ||= performance.now();
+    if (c.p2Ptr || !c.connected) p2At ||= performance.now();
+    if (performance.now() - since > 6000) p2At ||= performance.now();
+    if (p2At && performance.now() - Math.max(since, p2At) >= 500) break;
+  }
+  line('[boot] join: world ready ' + secs() + ' s, ' + (gate.got ? 'entering' : 'waiting for the click'), 'dim');
+  if (!gate.got) {
+    msg.textContent = 'the world is ready';
+    document.querySelector('#boot .bootbar')?.classList.remove('ind'); document.getElementById('bootbar')?.style.setProperty('--p', '1');   // a full bar, not the moving one: nothing is loading any more
+    await tap(0xc5); paused = true;                                  // the backdrop's pause (~ the game's own pause camera, no HUD)
+    await gate.clicked;
+  }
+  gate.hide();
+  msg.textContent = 'joining…';
+  window.__mpCoop.holdJoin(false);
+  if (paused) {
+    await tap(0xc5);
+    for (let i = 0; i < 20 && read()?.mode !== 3; i++) await sleep(100);
+    input.lock?.();                                                  // the click's activation is still fresh
+  }
+  await sleep(500);                                                  // the arrival (a few frames) happens behind the curtain
+  audio()?.ctx.resume().catch(() => {});
+  curtainDown('join');
+  line('[boot] join: in the world ' + secs() + ' s', 'dim');
+  canvas.focus();
+}
+
 // The launcher (web/launcher.js) is on screen from here; null under automation or ?env=/?go/?nolauncher (boot as before).
 // A pick handed over a reload (a boot-time option changed while the level ran behind the launcher, below) boots straight away.
-const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
+// An invite link (?coop=) opens it only once the page knows it is not a joiner (coop.js MPCoopJoin): a joiner never sees it.
+const invite = new URLSearchParams(location.search).has('coop');
+let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || null;
 (async () => {
   const refuse = (html, why) => {
     setPhase(PHASE.FAILED); launcher?.fail(html); document.getElementById('bootmsg').innerHTML = html; document.getElementById('bootmsg').className = 'stop';
@@ -339,6 +518,13 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   // iframe (the whole frame chain must be isolated); the page's own headers tell a proxy that stripped them from a WebView that
   // never isolates. A stripped header gets one rescue per tab: web/coi-serviceworker.js adds them back, then one reload once it
   // is active (sessionStorage.mpCoi: never a reload loop; the load that reloads reports nothing).
+  // Stage (a) of the co-op boot: is this page a joiner, and in which chapter (at most 1500 ms from script load). Not one: the launcher
+  // opens now, as for any page.
+  let joinLevel = '';
+  if (invite && !appFsm.handed) {
+    joinLevel = await window.MPCoopJoin;
+    if (!joinLevel) launcher = window.MPLauncher?.open() || null;
+  }
   let coiWhy = '';
   if (!crossOriginIsolated) {
     const framed = window.top !== window;
@@ -371,9 +557,14 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   // &video=rendimiento|equilibrado|calidad applies that launcher preset (web/launcher-options.js PRESETS).
   const direct = new URLSearchParams(location.search), wantLevel = direct.get('level');
   const directPick = wantLevel ? MPLaunch.apply({ mode: 'chapter', level: wantLevel, step: +(direct.get('step') ?? -1), opts: MPLaunch.PRESETS[direct.get('video')] }) : appFsm.handed;
+  bootUI.level(levelOf(directPick));
+  // A joiner (?level= in the link wins: that is a test or a bookmark): the engine boots once, straight into the host's world.
+  const joiner = !!joinLevel && !directPick;
+  const gate = joiner ? joinGate(joinLevel) : null;
+  if (joiner) bootUI.level(joinLevel, 'coop');
   // The desktop launcher boots a backdrop level with the saved options (below): its memory profile is known now.
   let saved = {}; try { saved = JSON.parse(localStorage.getItem('mp.launcher.v2'))?.opts || {}; } catch { /* defaults */ }
-  const backdropPick = !directPick && launcher && MP_DEVICE === 'desktop' ? MPLaunch.apply({ mode: 'backdrop', opts: saved }) : null;
+  const backdropPick = !directPick && (launcher && MP_DEVICE === 'desktop' || joiner) ? MPLaunch.apply({ mode: 'backdrop', opts: saved }) : null;
   // The shared memory first, before the GPU probe and any download (RE-NFSU 25b9216): later, a 32-bit or Android address space is
   // fragmented by the GPU driver and the fetches and refuses sizes it grants at page start.
   const floor = ratchetDecide();
@@ -391,20 +582,30 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   wasmFetch.catch(() => {});
   // Progress for the launcher and #bootmsg: one reader on a clone, which also keeps the download flowing while the player chooses.
   wasmFetch.then(async r => {
-    const raw = +r.headers.get('X-Raw-Length') || 0, rd = r.clone().body.getReader();
+    if (!r.ok || !r.body) return;
+    const raw = +r.headers.get('X-Raw-Length') || window.RN_RAW || 0, rd = r.clone().body.getReader();
     for (let got = 0;;) { const { done, value } = await rd.read(); if (done) break; got += value.length;
+      const frac = raw ? Math.min(1, got / raw) : 0;
       const txt = `downloading the engine… ${(got / 1048576).toFixed(0)}${raw ? ' / ' + (raw / 1048576).toFixed(0) : ''} MB`;
-      launcher?.progress('wasm', raw ? got / raw : 0, txt); document.getElementById('bootmsg').textContent = txt; document.getElementById('bootbar')?.style.setProperty('--p', raw ? (got / raw).toFixed(3) : 0); }
+      launcher?.progress('wasm', frac, txt); bootUI.dl('wasm', got, raw); }
+    bootUI.dl('wasmDone');
     launcher?.progress('wasm', 1, 'engine ready');
+    // The game-z pieces the engine reads before its first frame (game-z.json "boot"): into the HTTP cache now, while it compiles and
+    // starts, so its synchronous reads (host/files.c web_read) find them there. Nothing on a host without game-z.json.
+    try {
+      const nomusic = window.MP_NOMUSIC || new URLSearchParams(location.search).get('nomusic') === '1';
+      const z = await (await fetch('/game-z.json')).json();
+      await Promise.all((z.boot || []).filter(([f]) => !(nomusic && /x_music\.ras$/.test(f))).map(([, n]) => fetch('/game-z/' + n + '.gz').then(x => x.arrayBuffer())));
+    } catch { /* the engine fetches them itself */ }
   }).catch(() => {});
   const imgData = (async () => {
     const r = await mpFetch('/img-files.json');
     if (!r.ok) throw new Error('img-files.json: HTTP ' + r.status);
-    const imgs = await r.json(); let n = 0;
-    return Promise.all(imgs.map(async ([f]) => {
-      const x = await mpFetch('/img/' + f);
+    const imgs = await r.json(); let n = 0; bootUI.dl('imgs', imgs.reduce((a, [, z]) => a + (z || 0), 0), imgs.length);
+    return Promise.all(imgs.map(async ([f, size, url]) => {
+      const x = await mpFetch(url || '/img/' + f);       // public package: the Brotli copy (tools/build_public.py)
       if (!x.ok) throw new Error(f + ': HTTP ' + x.status);
-      const d = [f, new Uint8Array(await x.arrayBuffer())]; launcher?.progress('img', ++n / imgs.length, `images ${n} / ${imgs.length}`); return d;
+      const d = [f, new Uint8Array(await x.arrayBuffer())]; launcher?.progress('img', ++n / imgs.length, `images ${n} / ${imgs.length}`); bootUI.dl('img', size || x.headers.get('content-length') | 0 || d[1].length); return d;
     }));
   })();
   imgData.then(() => MPCrash.mark('img'), () => {});
@@ -414,26 +615,48 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   // /game-files.json and saves live in the tab only (web/opfs.js 'ephemeral').
   const want = direct.get('files') || directPick?.files || null;
   const ephemeralOk = !!window.RN_PUBLIC || want === 'opfs';
-  let filesUrl = '', needPicker = false, filesErr = '';
+  const listFiles = async () => {
+    let err = '';
+    const u = await MPFiles.files(ephemeralOk).catch(e => { err = e.message; line('opfs: ' + e.message, 'dim'); return ''; }) || '';
+    if (window.RN_PUBLIC && !u) throw new Error('could not list the game files (' + (err || 'no answer') + ')');
+    return u;
+  };
+  let filesUrl = '', needPicker = false, notedEphemeral = false;
+  const noteStorage = () => {
+    if (filesUrl && MPFiles.mode === 'ephemeral' && !notedEphemeral) {
+      notedEphemeral = true;
+      line('[boot] game files: no browser storage here, saves last until the tab closes', 'dim');
+      pageNote('Private storage: saves will not persist after reload', 7000);
+    }
+    MPCrash.setMeta({ opfs: filesUrl ? MPFiles.mode : 'server' });
+  };
   if (window.RN_PUBLIC || want !== 'server') {
-    filesUrl = await MPFiles.files(ephemeralOk).catch(e => { filesErr = e.message; line('opfs: ' + e.message, 'dim'); return ''; }) || '';
-    if (window.RN_PUBLIC && !filesUrl) throw new Error('could not list the game files (' + (filesErr || 'no answer') + ')');
+    filesUrl = await listFiles();
     needPicker = !filesUrl && (want === 'opfs' || !(await fetch('/game-files.json').catch(() => null))?.ok);
   }
-  if (filesUrl && MPFiles.mode === 'ephemeral') { line('[boot] game files: no browser storage here, saves last until the tab closes', 'dim'); pageNote('Private storage: saves will not persist after reload', 7000); }
-  MPCrash.setMeta({ opfs: filesUrl ? MPFiles.mode : 'server' });
+  noteStorage();
   // Backdrop (OWNER 2026-11-09): with the files at hand the engine starts under the launcher, enters a real level and pauses there:
   // the game's own pause camera (data/globalconfig.txt PauseCameraPathName "pause") shows Max live, no HUD.
   // '!' lets the comic-skip request finish under the intro camera. Desktop only: phones stay idle until Play.
   const BACKDROP = ['maxpayne_gamemode->gm_init(part1_level1);', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'];
   const live = !directPick && launcher && !needPicker && MP_DEVICE === 'desktop';
-  let pick, ctl0 = null;
-  if (live) {
+  let pick, ctl0 = null, joinSave = null, joinLv = '';
+  if (live || joiner) {
+    // A phone's joiner waits for its tap first (fullscreen, landscape, sound and the heavy boot all follow one gesture): the same rule as the launcher's Play.
+    if (joiner && MP_DEVICE !== 'desktop') { await gate.clicked; window.__mpCoop.holdJoin(false); }
     pick = backdropPick;
+    // An invite link (?coop=): the backdrop boots into the host's chapter, so the follow adopts it instead of a second load (coop.js MPCoopBoot).
+    const hostBoot = new URLSearchParams(location.search).has('coop') ? await window.MPCoopBoot : '';
+    const hostLv = hostBoot?.level || joinLevel;
+    // The host's live savegame (coop.js K_SNAP) loads as slot 13, listed in the boot manifest below (never written to OPFS): its position, world and weapons, no opening scene.
+    joinSave = hostLv && filesUrl ? hostBoot.save : null; joinLv = hostLv;
+    if (hostLv) { BACKDROP[0] = `maxpayne_gamemode->gm_init(${hostLv});`; window.MPCoopBootTaken(hostLv, !!joinSave); }
+    if (joinSave) { BACKDROP.splice(0, 2, 'x_modeswitch->S_LoadGame(13);', 'x_modeswitch->s_modeswitch(game);'); pick.env.RN_LEVELHINT = hostLv; }
     pick.env.RN_JUMP = BACKDROP.join('|');
-    ctl0 = await MPControls.load().catch(e => { console.warn('MPControls.load:', e); line('controls: ' + (e?.message || e), 'dim'); return null; });
+    if (live) ctl0 = await MPControls.load().catch(e => { console.warn('MPControls.load:', e); line('controls: ' + (e?.message || e), 'dim'); return null; });
   } else pick = directPick || (launcher ? await launcher.chosen : null);      // the Play click; the downloads above keep running meanwhile
-  if (!live && levelOf(pick)) curtainUp(levelOf(pick));        // the boot page stays up through the menu and the load (curtain above)
+  if (joiner) curtainUp(joinLevel, 'starting the engine…');         // the boot page stays up until the player has entered (joinEnter below)
+  else if (!live && levelOf(pick)) curtainUp(levelOf(pick));        // the boot page stays up through the menu and the load (curtain above)
   // The pick may ask for less memory than the page holds (a launcher profile, a non-live desktop): a smaller rung, so a smaller
   // memory and its file list. More than the page holds stays refused (the browser already said no), and the player is told: the
   // smaller edition boots with its own caps (bootEnv below, MPLaunch.video).
@@ -449,15 +672,31 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   }
   if (wanted !== profile.name && PROFILES[wanted].mb <= PROFILES[profile.name].mb) {
     if (PROFILES[wanted].mb < PROFILES[profile.name].mb) { profile = null; profile = useProfile(reserveMemory(wanted), pick); } else profile = useProfile({ name: wanted, memory: profile.memory }, pick);
-    if (filesUrl && MPFiles.listedFor !== profile.name) filesUrl = await MPFiles.files(ephemeralOk);
-  } else if (pick?.nomusic && !window.MP_NOMUSIC) {
+    if (filesUrl && MPFiles.listedFor !== profile.name) { filesUrl = await listFiles(); noteStorage(); }
+  } else if (pick && !!pick.nomusic !== window.MP_NOMUSIC && !PROFILES[profile.name].env.RN_NOMUSIC && direct.get('nomusic') !== '1') {
     useProfile(profile, pick);
-    if (filesUrl) filesUrl = await MPFiles.files(ephemeralOk);
+    if (filesUrl) { filesUrl = await listFiles(); noteStorage(); }
   }
   if (needPicker) { await MPFiles.pick(document.getElementById('bootmsg')); filesUrl = await MPFiles.files(); }
+  // The invite link's savegame joins the manifest the engine indexes once at first access (host/files.c save_index). After the last
+  // listFiles() above: a relist would drop it. Any failure boots the host's level the old way (gm_init, loadout owed).
+  if (joinSave) {
+    try {
+      const m = await (await fetch(filesUrl)).json();
+      const rel = 'Max Payne Savegames/savegame013.mps';
+      m.save = (m.save || []).filter(e => e[0].toLowerCase() !== rel.toLowerCase());
+      m.save.push([rel, joinSave.length, URL.createObjectURL(new Blob([joinSave]))]);
+      filesUrl = URL.createObjectURL(new Blob([JSON.stringify(m)], { type: 'application/json' }));
+      line('[boot] invite: booting the host\'s savegame', 'dim');
+    } catch (e) {
+      line('[boot] invite: no savegame (' + (e?.message || e) + '), loading the chapter', 'dim');
+      pick.env.RN_JUMP = ['maxpayne_gamemode->gm_init(' + joinLv + ');', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'].join('|');
+      window.MPCoopBootTaken(joinLv, false);
+    }
+  }
   if (filesUrl) line('[boot] game files from ' + (MPFiles.mode === 'ephemeral' ? 'the server (no browser storage)' : 'OPFS'), 'dim');
   // The original reads its MFC input profile during startup (0x4cb3d0), before any game menu.
-  if (!live) await MPControls.write(pick?.controls);
+  if (!live && !joiner) await MPControls.write(pick?.controls).catch(e => { console.warn('MPControls.write:', e); line('controls: ' + (e?.message || e), 'dim'); });
   document.getElementById('bootmsg').textContent = 'downloading the game images…';
   const data = await imgData;
   status.textContent = 'running'; status.className = 'run';
@@ -512,12 +751,12 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
       (async () => {
         const r = await wasmFetch;
         if (!r.ok) throw new Error('maxpayne.wasm: HTTP ' + r.status);
-        const raw = +r.headers.get('X-Raw-Length') || 0, t = performance.now();
+        const raw = +r.headers.get('X-Raw-Length') || window.RN_RAW || 0, t = performance.now();
         const res = WebAssembly.instantiateStreaming
           ? await WebAssembly.instantiateStreaming(r, imports)
           : await WebAssembly.instantiate(await r.arrayBuffer(), imports);
         const pe = performance.getEntriesByName(r.url).pop();
-        MPCrash.mark('wasm'); MPCrash.setMeta({ warm: !!pe && pe.transferSize === 0 });
+        MPCrash.mark('wasm'); MPCrash.setMeta({ warm: !!pe && pe.transferSize < Math.max(1, pe.encodedBodySize) / 50 });   // cache hit, or a 304 (about 300 bytes)
         line(`[boot] wasm ${(raw / 1048576).toFixed(0)} MB, over the wire ${pe ? (pe.transferSize ? (pe.transferSize / 1048576).toFixed(1) + ' MB' : 'cache') : '?'}, ready in ${(performance.now() - t).toFixed(0)} ms`, 'dim');
         bootmsg.textContent = 'starting the engine…';
         ok(res.instance, res.module);
@@ -549,7 +788,7 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   // The first presented frame: ff_ms; with no curtain and no backdrop it is also the first menu the player sees.
   const firstFrame = () => { MPCrash.mark('ff'); dropBoot(); if (!live && !curtain.level) arrive('first-frame'); };
   // A renderer that never started leaves the game waiting on its first Present: a stop, not a frozen page.
-  startGpu(M, canvas, s => line(s, 'dim'), firstFrame, telem?.packet).catch(e => { dropBoot(); line('STOP gpu.js: ' + e.message); });
+  startGpu(M, canvas, s => line(s, 'dim'), firstFrame, telem?.packet).catch(e => { dropBoot(); line('STOP gpu.js: ' + (e?.message || e)); });
   const input = startInput(M, canvas, s => line(s));
   const PAUSE = 0xc5;                                  // DIK_PAUSE (web/input.js)
   const tap = async d => { input.key(d, true); await new Promise(r => setTimeout(r, 120)); input.key(d, false); };
@@ -603,12 +842,15 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
     } else await tap(1);                                 // New Game: Esc opens the game's own menu, which asks for the difficulty
   }
   setPhase(PHASE.PLAYING);
-  curtainWatch(M, pick?.ff);
+  let audioUp = null;
+  if (joiner) joinEnter(M, input, gate, tap, () => audioUp, canvas);   // runs on its own: the gate, the pause behind it, the curtain's lift
+  else curtainWatch(M, pick?.ff);
   (live ? Promise.resolve() : MPFF.start(M, canvas, input)).then(() => pick?.ff ? MPFF.run(pick.ff.level, pick.ff.step, true) : null).finally(() => { if (pick?.ff) curtainDown('ffwd'); });   // window capture: F never reaches the game; a milestone picked in the launcher      // (Play was the user gesture: audio below starts running)
   startTouch(input, canvas);
+  startMenuPad(input);
   startGamepad(input);
   // No sound is never a stop (autoplay rules, a refused worklet): the game plays on, the log says why (web/audio.js).
-  if (globalThis.startAudio) startAudio(M, s => line(s, 'dim')).then(a => a?.ctx.resume().catch(() => {})).catch(e => { line('audio off: ' + (e?.name || '') + ' ' + (e?.message || e), 'dim'); pageNote('No sound in this browser', 5000); });
+  if (globalThis.startAudio) startAudio(M, s => line(s, 'dim')).then(a => { audioUp = a; return a?.ctx.resume().catch(() => {}); }).catch(e => { line('audio off: ' + (e?.name || '') + ' ' + (e?.message || e), 'dim'); pageNote('No sound in this browser', 5000); });
   canvas.focus();
 })().catch(e => {
   setPhase(PHASE.FAILED);
@@ -616,7 +858,8 @@ const launcher = appFsm.handed ? null : window.MPLauncher?.open() || null;
   launcher?.fail('The game could not start: ' + String(e.message || e));
   const b = document.getElementById('bootmsg');
   if (b) { b.className = 'stop'; b.textContent = 'The game could not start on this device: ' + String(e.message || e) + '. Close other tabs and reload.'; }
-  line('STOP boot: ' + (e.stack || e));
+  const detail = e?.stack ? (e.message && !String(e.stack).includes(e.message) ? `${e.message} ${e.stack}` : e.stack) : String(e);
+  line('STOP boot: ' + detail);
 });
 </script>
 </body>

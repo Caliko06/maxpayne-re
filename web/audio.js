@@ -15,10 +15,12 @@ class RingPlayer extends AudioWorkletProcessor {
     this.size = size; this.target = target; this.high = high; this.synced = false; this.quiet = 0; this.ramp = 1;
   }
   process(_, outputs) {
-    const L = outputs[0][0], R = outputs[0][1] || outputs[0][0], n = L.length, h = this.h;
+    const out = outputs[0];
+    if (!out || !out[0]) return true;
+    const L = out[0], R = out[1] || null, n = L.length, h = this.h;
     const w = Atomics.load(h, 0);
     let t = Atomics.load(h, 1);
-    if (!w) { L.fill(0); if (R !== L) R.fill(0); return true; }          // the game has not opened DirectSound yet
+    if (!w) { L.fill(0); if (R) R.fill(0); return true; }          // the game has not opened DirectSound yet
     let fill = w - t;
     if (!this.synced || fill > this.high || fill < -this.size) {          // first block, or the clocks drifted apart
       if (this.synced) { Atomics.add(h, 5, 1); if (fill > this.high) Atomics.add(h, 8, fill - this.target); }
@@ -28,21 +30,20 @@ class RingPlayer extends AudioWorkletProcessor {
     let peak = 0;
     const ratio = this.ratio;
     for (let k = 0; k < n; k++, t++) {
+      let lv, rv;
       if (ratio !== 1 && t + 1 < w) {              // device rate != 44100: linear interpolation between t and t+1
         const i = 2 * (t % this.size), j = 2 * ((t + 1) % this.size), f = this.frac;
-        L[k] = this.r[i] + (this.r[j] - this.r[i]) * f; R[k] = this.r[i + 1] + (this.r[j + 1] - this.r[i + 1]) * f;
-        if (this.ramp < 1) { this.ramp = Math.min(1, this.ramp + 1 / 128); L[k] *= this.ramp; R[k] *= this.ramp; }
-        const m = Math.max(Math.abs(L[k]), Math.abs(R[k])) * 32767 | 0;
-        if (m > peak) peak = m;
+        lv = this.r[i] + (this.r[j] - this.r[i]) * f; rv = this.r[i + 1] + (this.r[j + 1] - this.r[i + 1]) * f;
         const a = f + ratio, s = Math.floor(a); this.frac = a - s; t += s - 1;   // loop adds the last 1
+      } else if (t < w) {
+        const i = 2 * (t % this.size); lv = this.r[i]; rv = this.r[i + 1];
+      } else {
+        L[k] = 0; if (R) R[k] = 0; Atomics.add(h, 4, 1); t = w - 1; continue;    // underrun: silence, wait for the mixer
       }
-      else if (t < w) {
-        const i = 2 * (t % this.size); L[k] = this.r[i]; R[k] = this.r[i + 1];
-        if (this.ramp < 1) { this.ramp = Math.min(1, this.ramp + 1 / 128); L[k] *= this.ramp; R[k] *= this.ramp; }
-        const m = Math.max(Math.abs(L[k]), Math.abs(R[k])) * 32767 | 0;
-        if (m > peak) peak = m;
-      }
-      else { L[k] = 0; R[k] = 0; Atomics.add(h, 4, 1); t = w - 1; }       // underrun: silence, wait for the mixer
+      if (this.ramp < 1) { this.ramp = Math.min(1, this.ramp + 1 / 128); lv *= this.ramp; rv *= this.ramp; }
+      if (R) { L[k] = lv; R[k] = rv; } else { L[k] = 0.5 * (lv + rv); }
+      const m = Math.max(Math.abs(lv), Math.abs(rv)) * 32767 | 0;
+      if (m > peak) peak = m;
     }
     Atomics.store(h, 1, t);
     if (peak > Atomics.load(h, 6)) Atomics.store(h, 6, peak);
@@ -101,15 +102,25 @@ async function startAudio(M, log) {
     armed = on;
     for (const ev of UNLOCK) (on ? addEventListener : removeEventListener)(ev, resume, true);
   };
-  const resume = () => { if (ctx.state !== 'running') ctx.resume().then(() => { say(`audio ${ctx.state} ${ctx.sampleRate} Hz`); banner(ctx.state !== 'running'); arm(ctx.state !== 'running'); }).catch(() => {}); };
-  ctx.onstatechange = () => { banner(ctx.state !== 'running'); arm(ctx.state !== 'running'); };
-  arm(true);
+  let statsTimer = 0;
+  const syncState = () => {
+    if (ctx.state === 'closed') { banner(false); arm(false); clearInterval(statsTimer); statsTimer = 0; return; }
+    const need = ctx.state !== 'running';
+    banner(need); arm(need);
+  };
+  const resume = () => {
+    if (ctx.state === 'running' || ctx.state === 'closed') return;
+    ctx.resume().then(() => { say(`audio ${ctx.state} ${ctx.sampleRate} Hz`); syncState(); }).catch(() => {});
+  };
+  ctx.onstatechange = syncState;
+  syncState();
   resume();
-  banner(ctx.state !== 'running');
   let ticks = 0, lastBad = 0;
-  setInterval(() => {                                            // the first minute every 5 s, then only when it got worse
-    const bad = H[4] + H[5] + H[9];
-    if (ticks++ < 12 || bad !== lastBad) say(`audio ${ctx.state}: mixed ${H[0]} played ${H[1]} frames, silence ${H[4]}, resyncs ${H[5]} (skipped ${H[8]}), overwritten ${H[9]}, peak ${Atomics.load(H, 6)}/32767, clipped ${Atomics.load(H, 7)}`);
+  statsTimer = setInterval(() => {                                            // the first minute every 5 s, then only when it got worse
+    if (ctx.state === 'closed') { clearInterval(statsTimer); statsTimer = 0; return; }
+    const sil = Atomics.load(H, 4), res = Atomics.load(H, 5), ov = Atomics.load(H, 9);
+    const bad = sil + res + ov;
+    if (ticks++ < 12 || bad !== lastBad) say(`audio ${ctx.state}: mixed ${Atomics.load(H, 0)} played ${Atomics.load(H, 1)} frames, silence ${sil}, resyncs ${res} (skipped ${Atomics.load(H, 8)}), overwritten ${ov}, peak ${Atomics.load(H, 6)}/32767, clipped ${Atomics.load(H, 7)}`);
     lastBad = bad;
   }, 5000);
   return { ctx, node };

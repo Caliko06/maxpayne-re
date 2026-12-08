@@ -1,0 +1,29 @@
+name: Bug report
+description: Something broke, crashed, looked off, or desynced in co-op.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Short description of what broke and how to hit it.
+      placeholder: e.g. Screen freezes after the subway cutscene, or partner clips through the floor in Part II Chapter 2.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Browser and device
+      placeholder: e.g. Safari 18 on iPhone 15, Chrome 134 on Windows 11, macOS M4...
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where in the game? (optional)
+      placeholder: e.g. Part I Chapter 3, solo or 2P co-op, maxpayne.cc or local build
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots, console errors, or F10 log (optional)
+      description: Paste any DevTools console error, screenshot, or hit F10 in-game to download a session log.

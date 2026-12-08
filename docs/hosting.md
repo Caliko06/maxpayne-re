@@ -28,7 +28,8 @@ The package holds your game tree under `game/`. Keep it private to you unless yo
 |---|---|---|---|
 | `game` | the install tree at `/game/<path>` | `public, max-age=86400` | first, so a cut-short upload still boots |
 | `gamez` | `game-z/<sha256>.gz`, gzip pieces of the compressible game files | `public, max-age=31536000, immutable` + `Content-Encoding: gzip` | before `page`: a page with a new `game-z.json` asks for these names |
-| `assets` | images, fonts, the rest | `public, max-age=86400` | |
+| `assets` | images, fonts, boot bundles, the rest | `public, max-age=86400` | |
+| `img` | `img/<name>` = Brotli-compressed game PE images (`build_public.py`) | `public, max-age=86400` + `Content-Encoding: br` | shrinks first-open image fetch (8.2 MB -> ~2.1 MB on the wire) |
 | `page` | `*.html`, `*.js`, `*.json`, `*.webmanifest` (notice.html included) | `no-cache` | sent every time so the header reaches unchanged bytes |
 | `engine` | `out/maxpayne.wasm` = the `.br` bytes | `no-cache` + `Content-Encoding: br` | |
 

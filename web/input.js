@@ -105,16 +105,20 @@ function startInput(M, canvas, steerLog) {
   // Buttons the game sees down. A blur releases them like the keys (the mouseup goes to another window); the late mouseup
   // or gamepad release then finds nothing to release.
   function button(b, down) {
-    if (down) state.buttons.add(b);
+    if (b == null) return;
+    if (down) { if (state.buttons.has(b)) return; state.buttons.add(b); }
     else if (!state.buttons.delete(b)) return;
     push(down ? 0x80000100 | b : 0x80000000 | b);
   }
-  canvas.addEventListener('blur', () => {
+  function releaseAll() {
     for (const d of state.held) push(d);
     state.held.clear();
     for (const b of [...state.buttons]) { button(b, false); steerLog?.(`page button ${b} up at blur`); }
     if (state.lock === LOCK_SYNTH_PENDING) setLockState(LOCK_FREE);
-  });
+  }
+  canvas.addEventListener('blur', releaseAll);
+  window.addEventListener('blur', releaseAll);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
   // Mouse: relative motion while the pointer is over the canvas; buttons 0 left, 1 right, 2 middle.
   const btn = [0, 2, 1, 3, 4];
   // DirectInput counts (rea/map/input.md 3): the menu cursor lives in a 640x480 space and moves 1.25 units per count
@@ -153,7 +157,7 @@ function startInput(M, canvas, steerLog) {
     // Resume from the menu: the click that left it still counts as a gesture for a few seconds, so play locks again on its own.
     else if (ex && !menu && document.pointerLockElement !== canvas && state.lock === LOCK_FREE && performance.now() - lastClick < 4000) lockPointer(true);
   }
-  state.pollTimer = setInterval(syncMouseMode, 100);
+  if (window.MP_DEVICE === 'desktop') state.pollTimer = setInterval(syncMouseMode, 100);
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === canvas) { setLockState(LOCK_ACTIVE); return; }
     const prev = state.lock;
@@ -205,12 +209,14 @@ function startInput(M, canvas, steerLog) {
     lock() { lockPointer(); },
     dropLock() { if (document.pointerLockElement === canvas) { setLockState(LOCK_DROPPING); return true; } return false; },   // web/ffwd.js: a cursor without the Esc
     key(d, down) {
+      if (down === 'repeat') { push(0x200 | (d & 0xff)); return; }
       if (down !== state.held.has(d)) {
         down ? state.held.add(d) : state.held.delete(d);
         if (d === 0x01 && down) noteRealEsc();
         push((down ? 0x100 : 0) | d);
       }
     },
+    repeat(d) { push(0x200 | (d & 0xff)); },
     button,
     move(dx, dy) {
       if (Number.isFinite(dx)) remX += dx;
@@ -226,4 +232,184 @@ function startInput(M, canvas, steerLog) {
       return g ? M.HEAPU32[g + 3] : 0;
     },
   };
+}
+
+// Mini navigation pad over the game's menus (host/gamestate.c word 3 = 1): 2-zone landscape layout (bottom-left D-pad cross,
+// bottom-right BACK + SELECT) keeping the centered bottom tooltip clear. Arrows hold-repeat (320ms delay, 90ms interval).
+function startMenuPad(input) {
+  const forced = new URLSearchParams(location.search).has('touch');
+  if (!forced && window.MP_DEVICE === 'desktop') return;
+  const css = document.createElement('style');
+  css.textContent = `#menupad{--mp-glass:color-mix(in srgb,var(--ink,#0b0b0b) 36%,transparent);
+      --mp-line:color-mix(in srgb,var(--paper2,#e9e4d8) 28%,transparent);
+      --mp-glyph:var(--paper2,#e9e4d8);
+      position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));
+      bottom:max(28px,calc(env(safe-area-inset-bottom) + 20px));z-index:20;
+      display:flex;justify-content:space-between;align-items:flex-end;
+      pointer-events:none;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
+      opacity:0;transform:translateY(6px);transition:opacity 150ms ease,transform 180ms cubic-bezier(.2,.8,.2,1)}
+    #menupad[data-show]{opacity:1;transform:translateY(0)}
+    #menupad .mp-zone{pointer-events:none;touch-action:none}
+    #menupad .mp-dpad{background:transparent;border:0;padding:0;border-radius:0;
+      display:grid;grid-template-columns:repeat(3,36px);grid-template-rows:repeat(3,36px);gap:4px}
+    #menupad .mp-up{grid-column:2;grid-row:1}
+    #menupad .mp-left{grid-column:1;grid-row:2}
+    #menupad .mp-hub{grid-column:2;grid-row:2;place-self:center;width:6px;height:6px;border-radius:50%;
+      border:1px solid var(--mp-line);background:transparent;opacity:.35;pointer-events:none}
+    #menupad .mp-right{grid-column:3;grid-row:2}
+    #menupad .mp-down{grid-column:2;grid-row:3}
+    #menupad .mp-act{display:inline-flex;align-items:stretch;height:36px;padding:0;border-radius:999px;
+      background:color-mix(in srgb,var(--ink,#0b0b0b) 42%,transparent);
+      border:1px solid var(--mp-line);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+      opacity:.72;transition:opacity 120ms linear}
+    #menupad[data-show] .mp-act{pointer-events:auto}
+    #menupad .mp-act:hover,#menupad .mp-act.on,#menupad .mp-act:active{opacity:1}
+    #menupad button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:0;margin:0;
+      appearance:none;color:var(--mp-glyph);font:700 13px/1 var(--font,"Barlow Condensed","Arial Narrow",sans-serif);
+      letter-spacing:.08em;text-transform:uppercase;cursor:pointer;touch-action:none;
+      user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;pointer-events:none;
+      transition:transform 100ms cubic-bezier(.2,.8,.2,1),background-color 100ms linear,color 100ms linear,border-color 100ms linear,opacity 100ms linear}
+    #menupad[data-show] button{pointer-events:auto}
+    #menupad button svg{width:17px;height:17px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2.1;
+      stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+    #menupad .mp-dpad button{width:36px;height:36px;border-radius:50%;border:1px solid var(--mp-line);
+      background:var(--mp-glass);opacity:.56}
+    #menupad .mp-dpad button::after{content:"";position:absolute;inset:-6px;border-radius:inherit}
+    #menupad .mp-dpad button:hover,#menupad .mp-dpad button:active,#menupad .mp-dpad button[data-down]{opacity:1}
+    #menupad .mp-dpad button:active,#menupad .mp-dpad button[data-down]{background:var(--mp-glyph);color:var(--ink,#0b0b0b);
+      border-color:var(--mp-glyph);transform:scale(.94)}
+    #menupad .mp-back,#menupad .mp-select{min-width:66px;height:100%;padding:0 12px;border:0;background:transparent}
+    #menupad .mp-back{border-radius:999px 0 0 999px}
+    #menupad .mp-back::after{content:"";position:absolute;inset:-6px 0 -6px -6px;border-radius:inherit}
+    #menupad .mp-back svg{width:15px;height:15px;margin-left:-3px}
+    #menupad .mp-select{border-radius:0 999px 999px 0;border-inline-start:1px solid var(--mp-line);
+      background:rgba(181,42,33,.34);color:var(--on,#f3efe6)}
+    #menupad .mp-select::after{content:"";position:absolute;inset:-6px -6px -6px 0;border-radius:inherit}
+    #menupad .mp-back:hover{background:color-mix(in srgb,var(--paper2,#e9e4d8) 12%,transparent)}
+    #menupad .mp-select:hover{background:rgba(181,42,33,.52)}
+    #menupad .mp-back:active,#menupad .mp-back[data-down]{background:var(--mp-glyph);color:var(--ink,#0b0b0b)}
+    #menupad .mp-select:active,#menupad .mp-select[data-down]{background:var(--red,#b52a21);color:var(--on,#f3efe6)}
+    #menupad button:focus-visible{outline:2px solid var(--mp-glyph);outline-offset:2px}
+    @media (max-height:380px){
+      #menupad .mp-dpad{grid-template-columns:repeat(3,32px);grid-template-rows:repeat(3,32px);gap:3px}
+      #menupad .mp-dpad button{width:32px;height:32px}
+      #menupad .mp-act{height:34px}
+      #menupad .mp-back,#menupad .mp-select{min-width:62px;padding:0 11px;font-size:12px}
+    }
+    @media (prefers-reduced-motion:reduce){#menupad,#menupad .mp-act,#menupad button{transition:none}#menupad button:active,#menupad button[data-down]{transform:none}}`;
+  document.head.appendChild(css);
+  const pad = document.createElement('div');
+  pad.id = 'menupad';
+  pad.setAttribute('role', 'toolbar');
+  pad.setAttribute('aria-label', 'Menu navigation');
+  pad.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+  const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+  const dpad = document.createElement('div'); dpad.className = 'mp-zone mp-dpad';
+  const hub = document.createElement('span'); hub.className = 'mp-hub'; hub.setAttribute('aria-hidden', 'true');
+  const act = document.createElement('div'); act.className = 'mp-zone mp-act';
+  const ups = [], buttons = [];
+  const makeBtn = (label, dik, cls, html, isArrow) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = cls; b.title = label; b.setAttribute('aria-label', label);
+    b.innerHTML = html;
+    let activePid = null, pressed = false, downAt = 0, delayId = 0, repId = 0, latchId = 0;
+    const stopRepeat = () => {
+      if (delayId) { clearTimeout(delayId); delayId = 0; }
+      if (repId) { clearInterval(repId); repId = 0; }
+    };
+    const startRepeat = () => {
+      stopRepeat();
+      if (!isArrow) return;
+      delayId = setTimeout(() => {
+        delayId = 0;
+        if (!pressed) return;
+        input.repeat(dik);
+        repId = setInterval(() => {
+          if (!pressed) { stopRepeat(); return; }
+          input.repeat(dik);
+        }, 90);
+      }, 320);
+    };
+    const setDown = (on) => {
+      b.toggleAttribute('data-down', on);
+      const z = b.parentElement;
+      if (z) z.classList.toggle('on', on || !!z.querySelector('[data-down]'));
+    };
+    const up = (immediateVisual) => {
+      stopRepeat();
+      activePid = null;
+      if (pressed) {
+        pressed = false;
+        input.key(dik, false);
+        const rem = immediateVisual ? 0 : Math.max(0, 110 - (performance.now() - downAt));
+        if (rem > 0) {
+          if (latchId) clearTimeout(latchId);
+          latchId = setTimeout(() => { latchId = 0; if (!pressed) setDown(false); }, rem);
+        } else {
+          if (latchId) { clearTimeout(latchId); latchId = 0; }
+          setDown(false);
+        }
+      } else if (immediateVisual) {
+        if (latchId) { clearTimeout(latchId); latchId = 0; }
+        setDown(false);
+      }
+    };
+    ups.push(() => up(true));
+    buttons.push(b);
+    b.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();                                 // the canvas keeps focus, so the keyboard still drives the game
+      window.__mpCoop?.notifyActive?.();
+      if (activePid !== null) return;
+      activePid = e.pointerId;
+      try { b.setPointerCapture?.(e.pointerId); } catch {}
+      if (latchId) { clearTimeout(latchId); latchId = 0; }
+      pressed = true;
+      downAt = performance.now();
+      setDown(true);
+      input.key(dik, true);
+      startRepeat();
+    });
+    const onEnd = e => { if (activePid === e.pointerId) up(false); };
+    b.addEventListener('pointerup', onEnd);
+    b.addEventListener('pointercancel', e => { if (activePid === e.pointerId) up(true); });
+    b.addEventListener('lostpointercapture', onEnd);
+    b.addEventListener('click', e => {                    // keyboard activation (Tab to it, Space/Enter) taps the key once
+      if (e.detail) return;
+      window.__mpCoop?.notifyActive?.();
+      if (latchId) { clearTimeout(latchId); latchId = 0; }
+      setDown(true);
+      input.key(dik, true);
+      setTimeout(() => input.key(dik, false), 60);
+      latchId = setTimeout(() => { latchId = 0; if (!pressed) setDown(false); }, 110);
+    });
+    return b;
+  };
+  dpad.append(
+    makeBtn('Up', 0xc8, 'mp-up', svg('<path d="M6 15l6-6 6 6"/>'), true),
+    makeBtn('Left', 0xcb, 'mp-left', svg('<path d="M15 6l-6 6 6 6"/>'), true),
+    hub,
+    makeBtn('Right', 0xcd, 'mp-right', svg('<path d="M9 6l6 6-6 6"/>'), true),
+    makeBtn('Down', 0xd0, 'mp-down', svg('<path d="M6 9l6 6 6-6"/>'), true),
+  );
+  act.append(
+    makeBtn('Back', 0x01, 'mp-back', svg('<path d="M15 6l-6 6 6 6"/>') + '<span>BACK</span>', false),
+    makeBtn('Select', 0x1c, 'mp-select', '<span>SELECT</span>', false),
+  );
+  pad.append(dpad, act);
+  const releasePad = () => { for (const up of ups) up(); };
+  window.addEventListener('blur', releasePad);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releasePad(); });
+  document.body.appendChild(pad);
+  const syncPad = () => {
+    const fs = document.getElementById('fsguide');
+    const blocked = (fs && !fs.hidden) || !!document.querySelector('#coop-cap[data-interactive]');
+    const show = input.mode() === 1 && !blocked;
+    pad.toggleAttribute('data-show', show);
+    pad.setAttribute('aria-hidden', String(!show));
+    for (const b of buttons) b.tabIndex = show ? 0 : -1;
+    if (!show) releasePad();
+  };
+  syncPad();
+  setInterval(syncPad, 100);
 }

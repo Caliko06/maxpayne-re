@@ -298,6 +298,30 @@ static void sys_read(Ctx *c, uint32_t gm, uint32_t ch) {
 }
 
 // RN_SYS=<ms>: "S" every ms milliseconds, "H"/"E" at once when the player's or a foe's hp moves, "D" once a level, "W" per weapon.
+// RN_INV=<frames>: the player's whole inventory read from memory, one line when it changes (rea/map/loadout.md).
+// Arsenal A = [C+0x398]; pool record = [A+0x10] + 0x1e * InventoryID (0x729ed0): ammo i32 +0, Pocketsize i32 +8, infinite u8 +0xc,
+// std::map<WeaponID, owned u8> head ptr at +0x11 (0x748310 isOwned, 0x748370 setOwned; node left +0, parent +4, right +8, key +0xc, value +0x10).
+static int inv_owned(Ctx *c, uint32_t t, uint32_t nil, int depth, char *o, size_t n) {
+    if (!t || t == nil || depth > 40 || !ok(c, t, 0x14)) return 0;
+    int k = inv_owned(c, rd(c, t), nil, depth + 1, o, n);
+    size_t l = strlen(o);
+    if (c->mem[t + 0x10]) snprintf(o + l, n - l, "%s%d", l ? "," : "", (int)rd(c, t + 0xc));
+    return k + inv_owned(c, rd(c, t + 8), nil, depth + 1, o, n);
+}
+static void inv_log(Ctx *c, uint32_t ch) {
+    static char last[1024];
+    uint32_t A = ok(c, ch, 0x400) ? rd(c, ch + 0x398) : 0, P = A ? rd(c, A + 0x10) : 0, nil = rd(c, 0x8b7314);
+    if (!ok(c, P, 14 * 0x1e)) return;
+    char b[1024]; int n = snprintf(b, sizeof b, "level %s pk %d w %d |", gs.level, gs.painkillers, gs.weapon);
+    for (int i = 1; i < 14 && n < (int)sizeof b - 96; i++) {
+        uint32_t r = P + 0x1e * i, head = rd(c, r + 0x11);
+        char o[96] = "";
+        if (ok(c, head, 8)) inv_owned(c, rd(c, head + 4), nil, 0, o, sizeof o);
+        n += snprintf(b + n, sizeof b - n, " p%d=%d/%d%s own[%s]", i, (int32_t)rd(c, r), (int32_t)rd(c, r + 8), c->mem[r + 0xc] ? "inf" : "", o);
+    }
+    if (strcmp(b, last)) { snprintf(last, sizeof last, "%s", b); rn_log("INV f%u %s", gs.frame, b); }
+}
+
 static void sys_log(Ctx *c, uint32_t gm, uint32_t ch, int every) {
     static float last_hp, en_hp[GS_ENEMIES];
     static uint32_t last_en;
@@ -396,13 +420,7 @@ void gamestate_frame(Ctx *c) {
         // not 0x7d4670, so the old vtable test never matched and RN_NOCURSOR never hid the arrow.
         uint32_t cur = rd(c, ms + 0x19), sprite = gs.mode == 1 && cur ? rd(c, cur + 0x9e) : 0;
         if (sprite && nocursor) { st(c, sprite + 0x144, 0, 4); st(c, sprite + 0x148, 0, 4); }
-        // The mouse in the menu: 0x6313e0 reads the cursor from sprite +0x188/+0x18c (floats, 640x480), adds the motion and hit-tests
-        // there. The page's absolute pointer (host/input.c input_menu_abs) is written in place, so the game's arrow sits under the mouse.
-        float mx, my;
-        if (sprite && ok(c, sprite + 0x188, 8) && input_menu_abs(&mx, &my)) {
-            mx = fminf(fmaxf(mx, 0.f), 640.f); my = fminf(fmaxf(my, 0.f), 480.f);   // clamp 0x7ce990 / 0x7ce98c
-            memcpy(c->mem + sprite + 0x188, &mx, 4); memcpy(c->mem + sprite + 0x18c, &my, 4);
-        }
+        // Menu absolute pointer (input_menu_abs) is consumed and hit-tested before 0x6313e0 in host/cheats.c menu_bridge_tick().
     }
     if (ok(c, gm, 0x1300)) {
         gs.pending = rd(c, gm + 0xb4);
@@ -452,6 +470,10 @@ void gamestate_frame(Ctx *c) {
     static int sys_every = -1;
     if (sys_every < 0) sys_every = getenv("RN_SYS") ? atoi(getenv("RN_SYS")) : 0;
     if (sys_every > 0 && (gs.flags & GSF_PLAYER)) sys_log(c, gm, rd(c, rd(c, gm + 0x1080) + 8), sys_every);
+
+    static int inv_every = -1;
+    if (inv_every < 0) inv_every = getenv("RN_INV") ? atoi(getenv("RN_INV")) : 0;
+    if (inv_every > 0 && (gs.flags & GSF_PLAYER) && frame % (unsigned)inv_every == 0) inv_log(c, rd(c, rd(c, gm + 0x1080) + 8));
 
     static int every = -1;
     if (every < 0) every = getenv("RN_GHOST") ? atoi(getenv("RN_GHOST")) : 0;

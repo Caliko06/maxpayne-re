@@ -22,12 +22,21 @@ void f_10120e20(Ctx *c);
 void f_10120ee0(Ctx *c);
 void f_10203d20(Ctx *c);
 void f_10016730(Ctx *c);
+void f_10209780(Ctx *c);
+void f_10025500(Ctx *c);
 void f_5dc360(Ctx *c);
 
 static inline void guest_ret(Ctx *c, uint32_t pop) { c->ret = ld(c, c->r[ESP], 4); c->r[ESP] += 4 + pop; }
 // Sizes in 64 bits: a guest width or row count may be anything. Each stand-in returns 0 on a bad range (the original reports the
 // fault) and on overlapping ranges (the original reads a whole pixel or row before it writes, a host loop would not).
 static inline int guest_ok(Ctx *c, uint64_t p, uint64_t n) { return p >= LOW && p + n <= c->memsz; }
+// difftest (RN_REF_MAP): a page Unicorn has unmapped inside [p, p + n), where the original faults partway; the lifted body runs there.
+static inline int ref_gap(uint32_t p, uint32_t n) {
+#ifdef RN_REF_MAP
+    for (uint32_t k = p >> 12; n && k <= (p + n - 1) >> 12; k++) if (rn_ref_unmapped[k]) return 1;
+#endif
+    (void)p; (void)n; return 0;
+}
 static inline int overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return a < b + bn && b < a + an; }
 
 // D3DX surface descriptor, driver FUN_1043ed08 (fields) and FUN_10441ff8 (one class per format).
@@ -903,10 +912,10 @@ int rn_copy_with_scale(Ctx *c) {
 
 // ---- e2mfc 0x10120e20 and 0x10120ee0 (the comic/panel image path), grphmfc 0x10203d20 (G_Image pixel buffer) -------------------------
 // RN_FASTCHECK summary at exit (the per-call lines only print on a difference or every few hundred calls).
-static struct { const char *name; unsigned calls, bad; } fc3[4];
-static void fc3_report(void) { for (int k = 0; k < 4; k++) if (fc3[k].calls) fprintf(stderr, "FASTCHECK %s: %u calls, %u differ\n", fc3[k].name, fc3[k].calls, fc3[k].bad); }
+static struct { const char *name; unsigned calls, bad; } fc3[5];
+static void fc3_report(void) { for (int k = 0; k < 5; k++) if (fc3[k].calls) fprintf(stderr, "FASTCHECK %s: %u calls, %u differ\n", fc3[k].name, fc3[k].calls, fc3[k].bad); }
 static void fc3_note(int k, const char *name, int diff, const char *extra) {
-    if (!fc3[0].name && !fc3[1].name && !fc3[2].name && !fc3[3].name) atexit(fc3_report);
+    if (!fc3[0].name && !fc3[1].name && !fc3[2].name && !fc3[3].name && !fc3[4].name) atexit(fc3_report);
     fc3[k].name = name; fc3[k].calls++; fc3[k].bad += diff;
     if ((diff && fc3[k].bad < 20) || fc3[k].calls % 256 == 1) rn_log("fastcheck %s: %u calls, %u differ %s", name, fc3[k].calls, fc3[k].bad, extra);
 }
@@ -1104,6 +1113,53 @@ int rn_memory_copy(Ctx *c) {
     memcpy(c->mem + dst, c->mem + src, (size_t)n);
     c->r[EAX] = dst; c->r[ECX] = 0; c->r[EDX] = 0;
     guest_ret(c, 4);
+    return 1;
+}
+
+// libjpeg jzero_far, grphmfc 0x10209780 (fastcall ecx = target, edx = bytes, plain ret): push edi; rep stosd of eax = 0 for
+// edx >> 2 dwords, rep stosb for edx & 3 bytes; pop edi. Leaves eax = 0, ecx = 0, flags of `and ecx, 3` (0x1020978e), the saved edi
+// in the dead stack slot below the return address, and edi as popped from it (zero only if the target covered that slot).
+int rn_jzero_far(Ctx *c) {
+    static int check = -1, inside;
+    if (check < 0) check = getenv("RN_FASTCHECK") != NULL;
+    if (inside) return 0;
+    uint32_t dst = c->r[ECX], n = c->r[EDX], sp = c->r[ESP], low = n & 3;
+    if (c->df || !guest_ok(c, sp - 4, 8) || !guest_ok(c, dst, n) || ref_gap(sp - 4, 8) || ref_gap(dst, n)) return 0;
+    if (check) {
+        inside = 1; f_10209780(c); inside = 0;
+        int diff = c->r[EAX] != 0 || c->r[ECX] != 0 || c->r[ESP] != sp + 4 || c->cf || c->of || c->sf || c->zf != !low || c->pf != par(low);
+        for (uint32_t i = 0; !diff && i < n; i++) diff |= c->mem[dst + i] != 0;
+        fc3_note(4, "jzero_far", diff, "");
+        return 1;
+    }
+    st(c, sp - 4, c->r[EDI], 4);   // push edi 0x10209780
+    memset(c->mem + dst, 0, n);
+    c->r[EDI] = ld(c, sp - 4, 4);   // pop edi 0x10209793
+    c->r[EAX] = 0; c->r[ECX] = 0;
+    c->cf = 0; c->of = 0; c->af = 0; c->sf = 0; c->zf = !low; c->pf = par(low);
+    guest_ret(c, 0);
+    return 1;
+}
+
+// RN_SPEEDLOG: rlmfc R_System::determineProcessorSpeed 0x10025500 (thiscall, plain ret 0x100255cb) times R_Profile rdtsc cycles
+// against getAppAge over the window at 0x1002b048 and stores cycles per second at this+0x60f (0x100255b9). Runs it with the
+// original 0.5 s window, then with the one the image holds (patches.py), and logs both; the second result is the one kept.
+int rn_speed_log(Ctx *c) {
+    static int on = -1, inside;
+    if (on < 0) on = getenv("RN_SPEEDLOG") != NULL;
+    if (!on || inside) return 0;
+    uint32_t sp = c->r[ESP], self = c->r[ECX];
+    double win[2] = {0.5}, hz;   // 0x1002b048 in the original image
+    memcpy(&win[1], c->mem + 0x1002b048, 8);
+    inside = 1;
+    for (int k = 0; k < 2; k++) {
+        memcpy(c->mem + 0x1002b048, &win[k], 8);
+        c->r[ESP] = sp; c->r[ECX] = self;
+        f_10025500(c);
+        memcpy(&hz, c->mem + self + 0x60f, 8);
+        rn_log("speedlog: window %.3f s -> processor speed %.6f MHz", win[k], hz / 1e6);
+    }
+    inside = 0;
     return 1;
 }
 

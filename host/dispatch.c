@@ -173,7 +173,10 @@ void rn_probe(Ctx *c, uint32_t entry) { dump_call(c, entry); probe_log(c, entry)
 void rn_probe(Ctx *c, uint32_t entry) { dump_call(c, entry); probe_log(c, entry); }
 void rn_trace_step(Ctx *c, uint32_t addr) { (void)c; (void)addr; }     // images lifted with RN_LIFT_TRACE
 #endif
+void coop_vcall(Ctx *c, uint32_t target);
+
 void rn_call(Ctx *c, uint32_t target) {
+    if (target >= 0x13800 && target < 0x138c8) { coop_vcall(c, target); return; }
     if (target >= HOST_BASE) { call_host(c, target); return; }
     if (dump_on) dump_call(c, target);
     // Calls between images and indirect calls (vtables, libjpeg's method pointers) come here per call: a direct-mapped

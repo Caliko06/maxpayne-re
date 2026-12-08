@@ -1,5 +1,7 @@
 // difftest runtime: the lifted images as a library. Imports stop the run so Unicorn and the lifted code
 // can be compared at the same point; host/cpu.c answers cpuid for both.
+#include <stdarg.h>
+#include <stdio.h>
 #include "rt.h"
 
 extern const uint32_t rn_fn_count;
@@ -50,23 +52,43 @@ void rn_quiet_snans(uint8_t *p, uint32_t n) {
     }
 }
 
-// patches.HOST_FUNCS answer "not handled" here: the oracle compares the lifted bodies.
-int rn_d3dx_convert(Ctx *c) { (void)c; return 0; }
-int rn_ftol(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_idct(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_onepass(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_ycc(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_h2v1(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_row(Ctx *c) { (void)c; return 0; }
-int rn_jpeg_huff(Ctx *c) { (void)c; return 0; }
-int rn_copy_with_scale(Ctx *c) { (void)c; return 0; }
-int rn_grey_alpha(Ctx *c) { (void)c; return 0; }
-int rn_bilinear_scale(Ctx *c) { (void)c; return 0; }
-int rn_new_pixels(Ctx *c) { (void)c; return 0; }
-int rn_memory_copy(Ctx *c) { (void)c; return 0; }
-int rn_ldb_import(Ctx *c) { (void)c; return 0; }
-int rn_map_readback(Ctx *c) { (void)c; return 0; }   // host/d3d8 stand-in: the lifted body is what difftest compares
-int rn_longjmp(Ctx *c) { (void)c; return 0; }
-int rn_cheats_key(Ctx *c) { (void)c; return 0; }
+// patches.HOST_FUNCS answer "not handled" here: the oracle compares the lifted bodies. Weak, so RN_DT_HOST=1 (difftest.py)
+// links host/fast.c over them and compares the host function at the lifted entry instead.
+#define WEAK __attribute__((weak))
+WEAK int rn_d3dx_convert(Ctx *c) { (void)c; return 0; }
+WEAK int rn_ftol(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_idct(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_onepass(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_ycc(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_h2v1(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_row(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jpeg_huff(Ctx *c) { (void)c; return 0; }
+WEAK int rn_copy_with_scale(Ctx *c) { (void)c; return 0; }
+WEAK int rn_grey_alpha(Ctx *c) { (void)c; return 0; }
+WEAK int rn_bilinear_scale(Ctx *c) { (void)c; return 0; }
+WEAK int rn_new_pixels(Ctx *c) { (void)c; return 0; }
+WEAK int rn_memory_copy(Ctx *c) { (void)c; return 0; }
+WEAK int rn_jzero_far(Ctx *c) { (void)c; return 0; }
+WEAK int rn_speed_log(Ctx *c) { (void)c; return 0; }
+WEAK int rn_ldb_import(Ctx *c) { (void)c; return 0; }
+WEAK int rn_map_readback(Ctx *c) { (void)c; return 0; }   // host/d3d8 stand-in: the lifted body is what difftest compares
+WEAK int rn_longjmp(Ctx *c) { (void)c; return 0; }
+WEAK int rn_cheats_key(Ctx *c) { (void)c; return 0; }
+WEAK int rn_menu_item_select(Ctx *c) { (void)c; return 0; }
+WEAK int rn_menu_item_enabled(Ctx *c) { (void)c; return 0; }
+WEAK int rn_menu_set_toggle(Ctx *c) { (void)c; return 0; }
+WEAK int rn_menu_get_toggle(Ctx *c) { (void)c; return 0; }
+WEAK int rn_menu_submenu_enabled(Ctx *c) { (void)c; return 0; }
 void rn_cheats_game_key(Ctx *c) { (void)c; }
+// Co-op event hooks are disabled in randomized Unicorn function comparisons; E2E exercises the real host bridge.
+void coop_hit_begin(Ctx *c) { (void)c; }
+void coop_hit_end(Ctx *c) { (void)c; }
+void coop_dmg_begin(Ctx *c) { (void)c; }
+void coop_dmg_commit(Ctx *c) { (void)c; }
+void coop_dmg_end(Ctx *c) { (void)c; }
 void rn_spin(void) {}   // the reference has no other thread
+// What host/fast.c reaches outside a host function under test (RN_DT_HOST=1): a guest call stops the run like an import.
+uint32_t call_guest_cdecl(Ctx *c, uint32_t fn, int n, const uint32_t *args) { (void)n; (void)args; c->halt = 2; c->halt_at = fn; c->why = "import"; return 0; }
+void gil_slice(void) {}
+void rn_threads_live(int d, const char *who) { (void)d; (void)who; }
+void rn_log(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }

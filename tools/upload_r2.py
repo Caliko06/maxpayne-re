@@ -26,7 +26,7 @@ YEAR = 'Cache-Control: public, max-age=31536000, immutable'
 
 
 PAGE_REQUIRED = ('index.html', 'crash.js', 'coi-serviceworker.js', 'opfs.js')
-VALID_PASSES = {'game', 'gamez', 'assets', 'page', 'engine'}
+VALID_PASSES = {'game', 'gamez', 'assets', 'img', 'page', 'engine'}
 
 
 def classify(rel):
@@ -42,6 +42,8 @@ def classify(rel):
         return 'engine', ''
     if rel.startswith('game-z/'):
         return 'gamez', ''
+    if rel.startswith('img/') and suffix == '.br':
+        return 'img', ''
     if suffix == '.gz':
         return None, 'Content-Encoding twin for tools/static_server.py; the page never requests it (the edge compresses)'
     if rel.startswith('game/'):
@@ -66,7 +68,7 @@ def plan(dist):
         which, why = classify(rel)
         if which is None:
             skipped[rel] = why
-        elif which in ('game', 'gamez', 'assets', 'page', 'engine'):
+        elif which in VALID_PASSES:
             passes.setdefault(which, []).append((rel, path.stat().st_size))
         else:
             orphan.append(rel)
@@ -89,7 +91,8 @@ def blueprint(dist, passes, skipped):
     rules = {
         'game': ('game/**', DAY, 'changed (--checksum); first, so a boot works mid-upload'),
         'gamez': ('game-z/<sha256>.gz (gzip pieces of the compressible game files)', YEAR + ', Content-Encoding: gzip', 'new names only (content-addressed)'),
-        'assets': ('img, gamefile, fonts, launcher art…', DAY, 'changed (--checksum)'),
+        'assets': ('img, gamefile, fonts, launcher art, boot-*.bin…', DAY, 'changed (--checksum)'),
+        'img': ('img/<name>.br = the Brotli bytes of each game image', DAY + ', Content-Encoding: br, Content-Type: application/octet-stream', 'changed (--checksum)'),
         'page': ('*.html, *.js, *.css, *.json (incl. launcher/*.json), *.webmanifest', NO, 'every time (--ignore-times): the header must reach unchanged bytes'),
         'engine': ('out/maxpayne.wasm ← out/maxpayne.wasm.br', NO + ', Content-Encoding: br, Content-Type: application/wasm', 'every time'),
     }
@@ -102,7 +105,7 @@ def blueprint(dist, passes, skipped):
         else:
             size_str = f'{nbytes / 1e6:.1f} MB'
         print(f'| {which}: {label} | {len(rows)} | {size_str} | {header} | {when} |')
-    for which in ('game', 'assets', 'page'):
+    for which in ('game', 'assets', 'img', 'page'):
         rows = passes.get(which, [])
         print(f'{which} first three: ' + ', '.join(rel for rel, _ in rows[:3]))
     for why in sorted(set(skipped.values())):
@@ -139,6 +142,16 @@ def upload(bucket, dist, passes, only):
                '--header-upload', 'Content-Encoding: gzip', '--header-upload', 'Content-Type: application/octet-stream', '--progress')
         Path(listing).unlink()
     copy_pass('assets', DAY, fresh=False)
+    # img/*.br: the page asks for them by that name (img-files.json row[2]) and the browser decodes them: the edge sends .exe/.dll
+    # with no compression, so the raw names alone cost 8.2 MB of a first visit. A new name, so no edge copy goes stale.
+    rows = passes.get('img', [])
+    if rows and 'img' in only:
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
+            f.write('\n'.join(rel for rel, _ in rows) + '\n')
+            listing = f.name
+        rclone('copy', str(dist), remote, '--files-from-raw', listing, '--checksum', '--header-upload', DAY,
+               '--header-upload', 'Content-Encoding: br', '--header-upload', 'Content-Type: application/octet-stream', '--progress')
+        Path(listing).unlink()
     copy_pass('page', NO, fresh=True)
     # out/maxpayne.wasm.br -> out/maxpayne.wasm: 125 MB raw, 14.8 MB brotli, fetched once whole by web/index.html:132 and
     # handed to instantiateStreaming, which needs application/wasm. A client with no br gets bytes it cannot read (the same
@@ -257,7 +270,7 @@ def main():
     parser.add_argument('--verify-live', default='', help='read-only live check against https://domain (uploads nothing)')
     parser.add_argument('--compare-dist', action='store_true', help='with --verify-live, assert live wasm sha256 and RN_V match --dist')
     # --only page,engine: a page or engine change re-sends 15 MB, not the 2.3 GB game pass (each go names what goes up).
-    parser.add_argument('--only', default='game,gamez,assets,page,engine', help='comma list of passes to send')
+    parser.add_argument('--only', default='game,gamez,assets,img,page,engine', help='comma list of passes to send')
     args = parser.parse_args()
     if args.verify_live:
         verify_live(args.verify_live, dist=args.dist.resolve(), compare_dist=args.compare_dist)

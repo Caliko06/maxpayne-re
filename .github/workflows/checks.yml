@@ -1,0 +1,29 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Repo contracts (opsec, docs, hygiene, coop, pool, telemetry)
+        run: python3 tools/check_contracts.py --only telemetry,assets,editions,coop,pool,publish,hygiene,opsec,docs
+
+      - name: Crash worker tests
+        run: node tools/crash/test_worker.mjs
+
+      - name: Recompiler Python syntax
+        run: python3 -m py_compile tools/recomp/*.py

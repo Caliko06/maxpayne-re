@@ -9,7 +9,11 @@ const MARK = '.mp-copied';            // written last by a copy: its absence mea
 if (typeof window === 'undefined') {
   // ---- worker: every write to OPFS, one at a time --------------------------------------------------------------------
   const dirOf = async (root, parts, create) => { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; };
-  const split = rel => rel.split('/').filter(Boolean);
+  const split = rel => {
+    const parts = String(rel || '').split('/').filter(Boolean);
+    if (parts.some(p => p === '.' || p === '..')) throw new Error('invalid OPFS path: ' + rel);
+    return parts;
+  };
   const writeChecked = async (dir, name, src) => {
     const h = await (await dir.getFileHandle(name, { create: true })).createSyncAccessHandle();
     try {
@@ -32,10 +36,11 @@ if (typeof window === 'undefined') {
   };
   const writeFile = async (dir, name, src) => {        // src: a Blob (copied in 8 MB slices) or bytes
     const tmp = name + '.mp-tmp';
-    await writeChecked(dir, tmp, src);
+    try { await writeChecked(dir, tmp, src); }
+    catch (e) { await dir.removeEntry(tmp).catch(() => {}); throw e; }
     const th = await dir.getFileHandle(tmp);
     if (typeof th.move === 'function') {
-      try { await th.move(dir, name); return; } catch {}
+      try { await th.move(name); return; } catch {}    // same-dir rename works in both Chrome and Safari (2-arg move throws in Safari)
     }
     await writeChecked(dir, name, src);
     await dir.removeEntry(tmp).catch(() => {});
@@ -58,9 +63,14 @@ if (typeof window === 'undefined') {
     } else {                         // host/files.c save_send: put / mkdir / del under save/
       const save = await root.getDirectoryHandle('save', { create: true }), p = split(m.rel);
       if (m.op === 'mkdir') await dirOf(save, p, true);
-      else if (m.op === 'put') await writeFile(await dirOf(save, p.slice(0, -1), true), p[p.length - 1], new Uint8Array(m.data));
-      else if (m.op === 'del') await (async () => (await dirOf(save, p.slice(0, -1), false)).removeEntry(p[p.length - 1], { recursive: true }))()
-        .catch(e => { if (e.name !== 'NotFoundError') throw e; });      // deleting what is gone: done
+      else if (m.op === 'put') {
+        if (!p.length) throw new Error('empty OPFS put path');
+        await writeFile(await dirOf(save, p.slice(0, -1), true), p[p.length - 1], new Uint8Array(m.data));
+      } else if (m.op === 'del') {
+        if (!p.length) throw new Error('empty OPFS del path');
+        await (async () => (await dirOf(save, p.slice(0, -1), false)).removeEntry(p[p.length - 1], { recursive: true }))()
+          .catch(e => { if (e.name !== 'NotFoundError') throw e; });      // deleting what is gone: done
+      }
     }
     postMessage({ id: m.id, done: true });
   }
@@ -78,9 +88,15 @@ if (typeof window === 'undefined') {
     }
   };
   globalThis.MPFiles = (() => {
-    let worker, seq = 0;
+    let worker, seq = 0, activeUrls = [];
     const waits = new Map();
-    const failAll = why => { for (const w of waits.values()) w.reject(new Error(why)); waits.clear(); worker = null; };   // a dead worker answers nobody
+    const revokeUrls = list => { for (const u of list) URL.revokeObjectURL(u); };
+    const failAll = why => {
+      const dead = worker; worker = null;
+      try { dead?.terminate?.(); } catch {}
+      for (const w of waits.values()) w.reject(new Error(why));
+      waits.clear();
+    };   // a dead worker answers nobody
     const call = (m, onProgress) => {
       worker ||= Object.assign(new Worker('opfs.js'), { onerror: e => failAll('opfs worker: ' + (e.message || 'error')), onmessageerror: () => failAll('opfs worker: bad message'), onmessage: ({ data: r }) => {
         const w = waits.get(r.id);
@@ -90,15 +106,20 @@ if (typeof window === 'undefined') {
         r.error ? w.reject(new Error(r.error)) : w.resolve();
       } });
       const id = ++seq;
-      return new Promise((resolve, reject) => { waits.set(id, { resolve, reject, onProgress }); worker.postMessage({ ...m, id }); });
+      const transfer = m.data instanceof ArrayBuffer ? [m.data] : [];
+      return new Promise((resolve, reject) => {
+        waits.set(id, { resolve, reject, onProgress });
+        try { worker.postMessage({ ...m, id }, transfer); }
+        catch (e) { waits.delete(id); reject(e); }
+      });
     };
     // Every file under dir: [path, size, blob URL] (directories [path, -1, '']).
-    async function walk(dir, pre, out) {
+    async function walk(dir, pre, out, urls) {
       for await (const [name, h] of dir.entries()) {
         if (name.endsWith('.mp-tmp')) continue;
         const p = pre + name;
-        if (h.kind === 'directory') { out.push([p, -1, '']); await walk(h, p + '/', out); }
-        else { const f = await h.getFile(); out.push([p, f.size, URL.createObjectURL(f)]); }
+        if (h.kind === 'directory') { out.push([p, -1, '']); await walk(h, p + '/', out, urls); }
+        else { const f = await h.getFile(); const u = URL.createObjectURL(f); urls?.push(u); out.push([p, f.size, u]); }
       }
       return out;
     }
@@ -133,44 +154,90 @@ if (typeof window === 'undefined') {
         this.mode = root ? 'ok' : 'ephemeral';
         this.listedFor = window.MP_PROFILE || '';        // web/index.html lists again if the profile changes after this
         if (!root && !ephemeral) return null;
-        if (globalThis.RN_PUBLIC || !root) {
-          const response = await mpFetch('/game-files.json');
-          if (!response.ok) throw new Error('game-files.json: HTTP ' + response.status);
-          const game = (await response.json()).filter(e => !skipAsset(e[0]));
-          const save = root ? await walk(await root.getDirectoryHandle('save', { create: true }), '', []) : [];
-          // The small files the boot and the first menu read (web/prefetch.json) come whole, 6 at a time, and the guest reads
-          // them from blob: URLs in memory. A Range request is one round trip each, and Safari does not answer it from the
-          // HTTP cache the way Chrome does (2026-11-19: menu at 23 s in Safari vs 12 s in Chrome, 50 ms per request).
-          const pre = await mpFetch('/prefetch.json').then(r => r.ok ? r.json() : { whole: [] }).catch(() => ({ whole: [] }));
-          const whole = (pre.whole || []).filter(p => !skipAsset(p.slice('/game/'.length))), blobs = new Map();
-          const size = new Map(game.map(e => [e[0], e[1]]));
-          let at = 0, asked = 0, got = 0;
-          for (const p of whole) asked += size.get(p.slice('/game/'.length)) || 0;
-          await Promise.all(Array.from({ length: 6 }, async () => {
-            while (at < whole.length) {
-              const p = whole[at++], r = await fetch(p).catch(() => null);
-              if (r?.ok) { const b = await r.blob(); got += b.size; blobs.set(p.slice('/game/'.length), URL.createObjectURL(b)); }
+        const nextUrls = [];
+        try {
+          if (globalThis.RN_PUBLIC || !root) {
+            const response = await mpFetch('/game-files.json');
+            if (!response.ok) throw new Error('game-files.json: HTTP ' + response.status);
+            const game = (await response.json()).filter(e => !skipAsset(e[0]));
+            let save = [];
+            if (root) {
+              const saveUrls = [];
+              try {
+                save = await walk(await root.getDirectoryHandle('save', { create: true }), '', [], saveUrls);
+                nextUrls.push(...saveUrls);
+              } catch (e) {
+                revokeUrls(saveUrls);
+                console.warn('opfs: save walk unavailable, falling back to ephemeral', e);
+                this.mode = 'ephemeral';
+                save = [];
+              }
             }
-          }));
-          window.MPCrash?.setMeta({ kb_of: Math.round(asked / 1024), kb: Math.round(got / 1024) });
-          for (const e of game) if (blobs.has(e[0])) e[2] = blobs.get(e[0]);
-          return URL.createObjectURL(new Blob([JSON.stringify({ game, save })], { type: 'application/json' }));
+            // The small files the boot and the first menu read (web/prefetch.json) come whole, 6 at a time, and the guest reads
+            // them from blob: URLs in memory. A Range request is one round trip each, and Safari does not answer it from the
+            // HTTP cache the way Chrome does (2026-11-19: menu at 23 s in Safari vs 12 s in Chrome, 50 ms per request).
+            const pre = await mpFetch('/prefetch.json').then(r => r.ok ? r.json() : { whole: [] }).catch(() => ({ whole: [] }));
+            const all = (pre.whole || []).filter(p => !skipAsset(p.slice('/game/'.length))), blobs = new Map();
+            const size = new Map(game.map(e => [e[0], e[1]]));
+            let at = 0, asked = 0, got = 0;
+            for (const p of all) asked += size.get(p.slice('/game/'.length)) || 0;
+            // A public package ships them as one or two bundles (tools/build_public.py boot_bundles): one request each, cut here into
+            // the same blobs. A bundle that fails, or a file it lacks, falls back to the per-file requests below.
+            await Promise.all((pre.bundles || []).map(async b => {
+              const rows = b.files.filter(([p]) => all.includes(p));
+              if (!rows.length) return;
+              try {
+                const r = await fetch(b.url);
+                if (!r?.ok) return;
+                const blob = await r.blob();
+                for (const [p, off, n] of rows) {
+                  if (off + n > blob.size) continue;
+                  const part = blob.slice(off, off + n), u = URL.createObjectURL(part);
+                  nextUrls.push(u); blobs.set(p.slice('/game/'.length), u); got += n;
+                }
+              } catch { /* per-file requests below */ }
+            }));
+            const whole = all.filter(p => !blobs.has(p.slice('/game/'.length)));
+            await Promise.all(Array.from({ length: 6 }, async () => {
+              while (at < whole.length) {
+                const p = whole[at++];
+                try {
+                  const r = await fetch(p);
+                  if (r?.ok) { const b = await r.blob(); got += b.size; const u = URL.createObjectURL(b); nextUrls.push(u); blobs.set(p.slice('/game/'.length), u); }
+                } catch { /* prefetch miss falls back to Range */ }
+              }
+            }));
+            window.MPCrash?.setMeta({ kb_of: Math.round(asked / 1024), kb: Math.round(got / 1024) });
+            for (const e of game) if (blobs.has(e[0])) e[2] = blobs.get(e[0]);
+            const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game, save })], { type: 'application/json' }));
+            nextUrls.push(manifest);
+            revokeUrls(activeUrls); activeUrls = nextUrls;
+            return manifest;
+          }
+          const game = await root.getDirectoryHandle('game').catch(() => null);
+          if (!game || !await hasFile(game, MARK)) return null;
+          const save = await root.getDirectoryHandle('save', { create: true });
+          const g = (await walk(game, '', [], nextUrls)).filter(([p, n]) => n >= 0 && p !== MARK && !skipAsset(p));
+          const s = await walk(save, '', [], nextUrls);
+          // Files tools/serve.py adds to the game folder (a_cheats.ras, tools/ras.py): the game finds them next to its own.
+          const extra = await fetch('/extra-files.json').then(r => r.ok ? r.json() : []).catch(() => []);
+          for (const [name, size] of extra) {
+            try {
+              const r = await fetch('/game/' + name);
+              if (r?.ok) { const u = URL.createObjectURL(await r.blob()); nextUrls.push(u); g.push([name, size, u]); }
+            } catch { /* optional extra file */ }
+          }
+          // The game takes the first *.RAS the listing names as the first archive searched (rea/map/ras_overlay.md), and OPFS lists in
+          // its own order: sort by path as tools/serve.py does, so a_cheats.ras comes before x_data.ras.
+          g.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game: g, save: s })], { type: 'application/json' }));
+          nextUrls.push(manifest);
+          revokeUrls(activeUrls); activeUrls = nextUrls;
+          return manifest;
+        } catch (e) {
+          revokeUrls(nextUrls);
+          throw e;
         }
-        const game = await root.getDirectoryHandle('game').catch(() => null);
-        if (!game || !await hasFile(game, MARK)) return null;
-        const save = await root.getDirectoryHandle('save', { create: true });
-        const g = (await walk(game, '', [])).filter(([p, n]) => n >= 0 && p !== MARK && !skipAsset(p));
-        const s = await walk(save, '', []);
-        // Files tools/serve.py adds to the game folder (a_cheats.ras, tools/ras.py): the game finds them next to its own.
-        const extra = await fetch('/extra-files.json').then(r => r.ok ? r.json() : []).catch(() => []);
-        for (const [name, size] of extra) {
-          const r = await fetch('/game/' + name).catch(() => null);
-          if (r?.ok) g.push([name, size, URL.createObjectURL(await r.blob())]);
-        }
-        // The game takes the first *.RAS the listing names as the first archive searched (rea/map/ras_overlay.md), and OPFS lists in
-        // its own order: sort by path as tools/serve.py does, so a_cheats.ras comes before x_data.ras.
-        g.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-        return URL.createObjectURL(new Blob([JSON.stringify({ game: g, save: s })], { type: 'application/json' }));
       },
       // Asks for the game folder in el (a button and an <input webkitdirectory>), copies it to OPFS, resolves when done.
       pick(el) {
@@ -203,8 +270,13 @@ if (typeof window === 'undefined') {
         const op = method === 'DELETE' ? 'del' : dir ? 'mkdir' : 'put';
         let data = body;
         if (ArrayBuffer.isView(body)) {   // only this view's bytes, never the whole backing buffer (subarray / SharedArrayBuffer)
-          data = new ArrayBuffer(body.byteLength);
-          new Uint8Array(data).set(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+          if (body instanceof Uint8Array && body.byteOffset === 0 && body.byteLength === body.buffer.byteLength &&
+              (typeof SharedArrayBuffer === 'undefined' || !(body.buffer instanceof SharedArrayBuffer))) {
+            data = body.buffer;
+          } else {
+            data = new ArrayBuffer(body.byteLength);
+            new Uint8Array(data).set(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+          }
         }
         return call({ op, rel, data });
       },

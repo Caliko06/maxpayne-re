@@ -29,9 +29,15 @@ const FRAME_MS = 1000 / 60;
 // ?gl=webgl2 asks for the WebGL 2 backend on a browser that has WebGPU too (the dist's fallback check): the shim replaces
 // navigator.gpu as soon as it is loaded, so the native path stays untaken.
 async function gpuAdapter(canvas = document.getElementById('screen')) {
-  if (!navigator.gpu || new URLSearchParams(location.search).get('gl') === 'webgl2') await import('./webgpu_gl.js');
-  if (navigator.gpu_js) navigator.gpu_js.canvas = canvas;
-  return navigator.gpu.requestAdapter({ featureLevel: 'compatibility' });
+  // WebGPU first; the WebGL 2 shim when the browser has none, or has the API but no adapter (blocklisted GPU, Linux, older
+  // Windows): 30 of 88 crash reports of 2026-12-06 were 'no graphics adapter' from Chrome with navigator.gpu present.
+  if (navigator.gpu && !navigator.gpu_js && new URLSearchParams(location.search).get('gl') !== 'webgl2') {
+    const native = await navigator.gpu.requestAdapter({ featureLevel: 'compatibility' }).catch(() => null);
+    if (native) return native;
+  }
+  if (!navigator.gpu_js) await import('./webgpu_gl.js');
+  navigator.gpu_js.canvas = canvas;
+  return navigator.gpu_js.requestAdapter({ featureLevel: 'compatibility' });
 }
 
 // onFirst: the first frame is on screen. onPacket(stats, t, runMs): after each packet, for web/telemetry.js (one row each).
@@ -51,11 +57,17 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   const core = adapter.features.has('core-features-and-limits') && !new URLSearchParams(location.search).has('compat');
   report(`gpu.js: adapter ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} ${adapter.info?.description || ''} ${core ? 'core' : 'compat'}`);
   const device = await adapter.requestDevice(core ? { requiredFeatures: ['core-features-and-limits'] } : {});
-  let errors = 0;
+  let errors = 0, lost = false;
   device.addEventListener('uncapturederror', e => { if (errors++ < 20) report('webgpu: ' + e.error.message); });
   // A lost device is a stop with its reason (web/index.html sends the crash report), never a silent freeze. The WebGL 2 shim
   // turns webglcontextlost into device.lost (web/webgpu_gl.js:3402), so one handler covers both paths.
-  device.lost.then(i => report(`STOP webgpu: device lost: ${i.reason} ${i.message}`));
+  device.lost.then(i => {
+    lost = true;
+    clearInterval(paceState.hiddenTimer);
+    paceState.hiddenTimer = 0;
+    lastSrc = null;
+    report(`STOP webgpu: device lost: ${i.reason} ${i.message}`);
+  });
   // D3DCOLOR vertices use 'unorm8x4-bgra' (VFMT). Chrome < 131 and iOS 26.0.1 reject it (RE-NFSU web/gpu.js:323);
   // when unsupported, pipeline() binds 'unorm8x4' and swizzles i.vN -> (i.vN.bgra) in WGSL. The WebGL2 shim supports it natively.
   let bgraOk = !new URLSearchParams(location.search).has('nobgra'), swzSeen = false;
@@ -71,7 +83,7 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     if (why || err) { bgraOk = false; report(`gpu.js: webgpu unorm8x4-bgra unsupported (${why || err.message}); using WGSL bgra swizzle`); }
   }
   const ctx = canvas.getContext('webgpu');
-  const screenFormat = navigator.gpu.getPreferredCanvasFormat();
+  const screenFormat = (navigator.gpu_js || navigator.gpu).getPreferredCanvasFormat();
   ctx.configure({ device, format: screenFormat, alphaMode: 'opaque' });
   const box = M._rn_gpu_mailbox() >>> 2;    // >>>: the heap passes 2^31
   const fail = msg => { throw new Error('gpu.js: ' + msg); };
@@ -163,7 +175,8 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   device.queue.writeTexture({ texture: lut }, lutData, { bytesPerRow: 1024 }, [256, 1]);
   const screenNear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
   // Display-pixel output (desktop opt-in via MP_VIDEO, mobile default via outVideo); guest resolution still owns input coordinates.
-  let canvasW = 0, canvasH = 0;
+  let canvasW = 0, canvasH = 0, screenDirty = false, resizeRedraw = false;
+  const hasResizeObserver = typeof ResizeObserver === 'function';
   const updateCanvasRect = () => { const r = canvas.getBoundingClientRect(); canvasW = r.width; canvasH = r.height; };
   const resizeScreen = () => {
     if (!canvasW || !canvasH) return;
@@ -173,10 +186,15 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
     const k = canvas.gameW ? Math.min(canvasW / canvas.gameW, canvasH / canvas.gameH) * dpr : dpr;
     const gw = canvas.gameW || canvasW, gh = canvas.gameH || canvasH;
     const w = Math.max(1, Math.min(limit, Math.round(gw * k))), h = Math.max(1, Math.min(limit, Math.round(gh * k)));
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
+    if (canvas.width !== w) { canvas.width = w; resizeRedraw = true; }
+    if (canvas.height !== h) { canvas.height = h; resizeRedraw = true; }
   };
   let image = null, enlarged = null, lastSrc = null, blitPipe, easuPipe, rcasPipe, outputSampler, outputSize;
+  const outputSizeData = new Float32Array(4);
+  const ua = navigator.userAgent || '';
+  const isWebKit = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+    || (/AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|OPX\/|SamsungBrowser|Android|Firefox\//.test(ua));
+  const needRepeatPresent = !navigator.gpu_js && isWebKit;
   if (outVideo) {
     const common = `
       @group(0) @binding(0) var input: texture_2d<f32>;
@@ -203,19 +221,33 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       return textureSampleLevel(input, sam, p.xy / outputSize.xy, 0.0);
     }`);
     updateCanvasRect();
-    if (typeof ResizeObserver === 'function') {
+    let viewportTimer = 0;
+    const applyViewportChange = () => {
+      if (lost) return;
+      updateCanvasRect();
+      resizeScreen();
+      screenDirty = true;
+    };
+    const onViewportChange = () => {
+      applyViewportChange();
+      clearTimeout(viewportTimer);
+      viewportTimer = setTimeout(applyViewportChange, 120);
+    };
+    if (hasResizeObserver) {
       new ResizeObserver(entries => {
         const cr = entries[0]?.contentRect;
         if (cr) { canvasW = cr.width; canvasH = cr.height; resizeScreen(); }
       }).observe(canvas);
     } else {
-      window.addEventListener('resize', () => { updateCanvasRect(); resizeScreen(); });
+      window.addEventListener('resize', onViewportChange);
     }
+    window.addEventListener('orientationchange', onViewportChange);
+    window.visualViewport?.addEventListener('resize', onViewportChange);
     resizeScreen();
   }
   const outputTex = (old, w, h) => {
     if (old && old.w === w && old.h === h) return old;
-    old?.tex.destroy();
+    if (old) { if (lastSrc === old) lastSrc = null; old.tex.destroy(); }
     const tex = device.createTexture({ size: [w, h], format: screenFormat,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     return { w, h, tex, view: tex.createView(), binds: new Map() };
@@ -241,22 +273,37 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   // What one packet did (web/telemetry.js columns); cleared after each packet.
   const pk = { present: 0, draws: 0, passes: 0, clears: 0, kb: 0, texKb: 0, pipes: 0, shaders: 0, targets: 0, reads: 0 };
   function showQueued(t) {
+    if (lost) return;
     requestAnimationFrame(showQueued);
     paceOnRaf(t);
-    if (outVideo) resizeScreen();
+    if (outVideo && (!hasResizeObserver || screenDirty)) {
+      if (screenDirty) updateCanvasRect();
+      screenDirty = false;
+      resizeScreen();
+    }
     const q = pacePopReady(t);
     if (!q) {
-      // At 30 fps (every phone) every other animation frame has no new game frame. Chrome keeps the canvas's last image;
-      // Safari/WebKit shows a stale or empty swap-chain buffer instead, so the menu blinked on iPhone. Each animation frame
-      // presents: a repeat draws the last finished image again (one output pass, no game work).
-      if (lastSrc) {
-        const e = device.createCommandEncoder();
-        device.queue.writeBuffer(outputSize, 0, new Float32Array([canvas.width, canvas.height, 0, 0]));
-        outputPass(e, rcasPipe || blitPipe, lastSrc, ctx.getCurrentTexture().createView());
-        device.queue.submit([e.finish()]);
+      // At 30 fps (every phone) idle rAF ticks have no new game frame. Chrome and WebGL 2 (preserveDrawingBuffer) keep the
+      // canvas's last image; Safari/WebKit WebGPU shows a stale or empty swap-chain buffer instead, so repeat-present only there
+      // (or once after a canvas resize clears the swapchain).
+      if ((needRepeatPresent || resizeRedraw) && lastSrc) {
+        resizeRedraw = false;
+        try {
+          const e = device.createCommandEncoder();
+          outputSizeData[0] = canvas.width; outputSizeData[1] = canvas.height;
+          device.queue.writeBuffer(outputSize, 0, outputSizeData);
+          outputPass(e, rcasPipe || blitPipe, lastSrc, ctx.getCurrentTexture().createView());
+          device.queue.submit([e.finish()]);
+        } catch (err) {
+          lastSrc = null;
+          if (!lost) report('webgpu: present repeat failed: ' + (err?.message || err));
+        }
+      } else {
+        resizeRedraw = false;
       }
       return;
     }
+    resizeRedraw = false;
     try {
       const e = device.createCommandEncoder();
       const view = ctx.getCurrentTexture().createView();
@@ -264,19 +311,21 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       // Pass 1: the game's FXAA, ramp and grade stay at the guest resolution.
       const p = e.beginRenderPass({ colorAttachments: [{ view: outVideo ? image.view : view, loadOp: 'clear', storeOp: 'store' }] });
       p.setPipeline(screenPipe); p.setBindGroup(0, q.bind); p.draw(3); p.end();
+      let src = null;
       if (outVideo) {
-        device.queue.writeBuffer(outputSize, 0, new Float32Array([canvas.width, canvas.height, 0, 0]));
-        let src = image;
+        outputSizeData[0] = canvas.width; outputSizeData[1] = canvas.height;
+        device.queue.writeBuffer(outputSize, 0, outputSizeData);
+        src = image;
         // Pass 2: EASU only enlarges; RCAS also handles equal-size, smaller, and direct mobile upscale output.
         if (easuPipe && (canvas.width > q.w || canvas.height > q.h)) {
           enlarged = outputTex(enlarged, canvas.width, canvas.height);
           outputPass(e, easuPipe, image, enlarged.view); src = enlarged;
-        } else if (enlarged) { enlarged.tex.destroy(); enlarged = null; }
+        } else if (enlarged) { if (lastSrc === enlarged) lastSrc = null; enlarged.tex.destroy(); enlarged = null; }
         // Pass 3: RCAS, or a single sampled blit for bilinear/nearest.
         outputPass(e, rcasPipe || blitPipe, src, view);
-        lastSrc = src;
       }
       device.queue.submit([e.finish()]);
+      if (outVideo) lastSrc = src;
       if (capture) window.RN_SCREEN_FRAME = { t: performance.now(), ...q.frame };
       paceMarkShown();
     } finally {
@@ -365,20 +414,23 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
       sk[k] = (w[t + T_AU] << 4 | w[t + T_AV]) << 12 | w[t + T_MAG] << 8 | w[t + T_MIN] << 4 | w[t + T_MIP] | w[t + T_ANISO] << 20;
       key += ':' + w[t + T_ID] + ',' + sk[k];
     }
-    let b = bindCache.get(key);
-    if (!b) {
-      const entries = [];
+    let entry = bindCache.get(key);
+    if (!entry) {
+      const entries = [], tids = [];
       for (let k = 0; k < GPU_STAGES; k++) if (mask >> k & 1) {
         const t = a + D_TEX + D_TEXN * k, tid = w[t + T_ID], r = res.get(tid);
         entries.push({ binding: 2 * k, resource: sampler(sk[k], w, t) });
         entries.push({ binding: 2 * k + 1, resource: r ? r.view : dummyView });
-        let ks = texBinds.get(tid);
-        if (!ks) texBinds.set(tid, ks = new Set());
-        ks.add(key);
+        if (tid) {
+          tids.push(tid);
+          let ks = texBinds.get(tid);
+          if (!ks) texBinds.set(tid, ks = new Set());
+          ks.add(key);
+        }
       }
-      bindCache.set(key, b = device.createBindGroup({ layout: texBgl(mask), entries }));
+      bindCache.set(key, entry = { bg: device.createBindGroup({ layout: texBgl(mask), entries }), tids });
     }
-    return b;
+    return entry.bg;
   }
   const pipes = new Map(), pipeWait = new Set(), pipeBad = new Set();    // key -> pipeline; keys still compiling; keys the device refused
   function blendState(w, a) {
@@ -649,7 +701,10 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
         if (rt.clear) settle(rt);
         endPass();
         if (!outVideo && (canvas.width !== w || canvas.height !== th)) { canvas.width = w; canvas.height = th; }
-        canvas.gameW = w; canvas.gameH = th;     // the game's frame size: resizeScreen keeps the buffer at this aspect (input.js maps from canvas.width/height)
+        if (canvas.gameW !== w || canvas.gameH !== th) {
+          canvas.gameW = w; canvas.gameH = th;     // the game's frame size: resizeScreen keeps the buffer at this aspect (input.js maps from canvas.width/height)
+          if (outVideo) screenDirty = true;
+        }
         const q = queueTex(w, th);
         if (capture) {
           const gs = M._rn_gamestate_addr() >>> 2;
@@ -670,14 +725,24 @@ async function startGpu(M, canvas, report, onFirst, onPacket) {
   }
   function free(id) {
     const t = res.get(id);
-    if (!t) return;
-    if (t.used === passState.encN || t === passState.rt || t === passState.ds) flushEnc();
-    t.tex.destroy();
-    res.delete(id);
+    if (t) {
+      if (t.used === passState.encN || t === passState.rt || t === passState.ds) flushEnc();
+      t.tex.destroy();
+      res.delete(id);
+    }
     const ks = texBinds.get(id);
     if (ks) {
-      for (const key of ks) bindCache.delete(key);
       texBinds.delete(id);
+      for (const key of ks) {
+        const entry = bindCache.get(key);
+        bindCache.delete(key);
+        if (!entry) continue;
+        for (const peer of entry.tids) {
+          if (peer === id) continue;
+          const ps = texBinds.get(peer);
+          if (ps) { ps.delete(key); if (!ps.size) texBinds.delete(peer); }
+        }
+      }
     }
   }
   // The rows reach the guest when the GPU has drawn them; the game thread waits on box.reads.

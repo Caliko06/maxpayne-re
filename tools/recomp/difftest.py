@@ -6,7 +6,7 @@ Every lifted function runs on random inputs in both, with all the functions it c
 bases (census/images.json) with every import resolved as the loader does; host imports point at fake addresses: both
 stop at the first host call, the function's return, the first access outside the mapped regions, or the first jump out of
 the images, and registers, MMX registers, x87 TOP, tags and st(0), and all memory are compared there. Uses build/gen from `build.py lift`.
-Writes census/difftest.json. Usage: [RN_FUNCS=<hex,...>|@file] [RN_JOBS=n] [RN_SECS=limit] .venv/bin/python tools/recomp/difftest.py [cases]
+Writes census/difftest.json. Usage: [RN_FUNCS=<hex,...>|@file] [RN_DT_HOST=1] [RN_JOBS=n] [RN_SECS=limit] .venv/bin/python tools/recomp/difftest.py [cases]
 """
 import collections, ctypes, json, math, mmap, os, pickle, random, re, signal, struct, subprocess, sys, time
 from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_HOOK_INSN, UC_HOOK_CODE, UC_HOOK_BLOCK
@@ -49,9 +49,14 @@ for j in jobs:
     running.append(subprocess.Popen(j))
 if any(p.wait() for p in running):
     sys.exit("compile failed")
-subprocess.run(["clang", "-O1", "-shared", "-fPIC", "-w", "-Ihost", "-DRN_REF_QEMU5", "-DRN_REF_MAP", "-o", "build/difftest.so", *objs,
-                "tools/recomp/difftest_rt.c", "host/cpu.c", "host/widescreen.c"], check=True)
-lib = ctypes.CDLL(os.path.abspath("build/difftest.so"))
+# RN_DT_HOST=1: host/fast.c replaces the weak "not handled" stubs, so a lifted entry runs its host function (patches.HOST_FUNCS)
+# against Unicorn running the original (difftest_rt.c stands in for the host code fast.c reaches outside it).
+HOSTFN = os.environ.get("RN_DT_HOST") == "1"
+SO = "build/difftest_host.so" if HOSTFN else "build/difftest.so"
+subprocess.run(["clang", "-O1", "-shared", "-fPIC", "-w", "-Ihost", "-DRN_REF_QEMU5", "-DRN_REF_MAP", "-o", SO, *objs,
+                "tools/recomp/difftest_rt.c", "host/cpu.c", "host/widescreen.c"]
+               + (["host/fast.c"] if HOSTFN else []), check=True)
+lib = ctypes.CDLL(os.path.abspath(SO))
 
 
 class Ctx(ctypes.Structure):     # host/rt.h
@@ -522,7 +527,7 @@ out = {"functions": len(entries), "functions_finished": finished, "crashed": {he
 out["known_reference_deviations"] = {hex(k): v for k, v in KNOWN.items() if k in failed}
 out["gate"] = "pass" if failed <= set(KNOWN) else "FAIL"
 if not ONLY:
-    json.dump(out, open("census/difftest.json", "w"), indent=1)
+    json.dump(out, open("build/difftest_host.json" if HOSTFN else "census/difftest.json", "w"), indent=1)
 print(json.dumps({k: out[k] for k in ("gate", "functions", "functions_finished", "crashed", "never_compared_by_kind", "cases", "compared_stop_kinds", "functions_compared",
                                     "functions_all_match", "functions_with_mismatch")}))
 print("mismatch funcs:", out["mismatch_funcs"][:30])
