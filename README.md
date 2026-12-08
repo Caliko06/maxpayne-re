@@ -1,8 +1,8 @@
-# Max Payne in the browser
+# maxpayne-re
 
-Max Payne (PC, 2001) statically recompiled from x86 to WebAssembly. You can play it right in a browser tab at **[maxpayne.cc](https://maxpayne.cc)** on desktop or phone, solo or 2-player online co-op.
+Static x86-32 / x87 / MMX to C to WebAssembly recompiler and browser runtime for **Max Payne (PC, 2001, v1.05)**. Live build: **[maxpayne.cc](https://maxpayne.cc)** (Chrome and Safari, desktop and phone, solo and 2-player online co-op).
 
-It is not an emulator and not a rewrite. The original Windows executable and its DLLs are translated function by function into C and compiled with Emscripten, with a host layer standing in for Windows, Direct3D 8, DirectInput, and DirectSound. Full story (Prologue through Part III and credits), graphic novel panels, bullet time, shootdodge, voices and music, widescreen, in-menu cheats, and saves that survive a page reload.
+All 10 original PE binaries (`MaxPayne.exe`, 5 Remedy MAX-FX engine DLLs, and 4 Visual C++ 6.0 runtime DLLs) are rebased into one flat 32-bit guest address space below `0x11000000`, IAT-linked, and lifted by `tools/recomp/lift.py` into C functions (`void f_<addr>(Ctx *c)`, 63,347 functions, 0 failed), then compiled with Emscripten (`-pthread`) into a single ~12.8 MB Brotli WebAssembly module. Direct calls become direct C calls; indirect calls and COM vtables go through `rn_call` into C host stubs (`host/`) implementing Win32, Direct3D 8 (fixed-function lowered to Shader Model 1 tokens and translated to WGSL for WebGPU, with a WebGL 2 fallback), DirectInput, and DirectSound. No game code is rewritten by hand, and only 11 byte patches touch the original binaries.
 
 ![Max Payne's main menu running in the browser](docs/screens/menu.jpg)
 
@@ -12,21 +12,19 @@ It is not an emulator and not a rewrite. The original Windows executable and its
 | **Graphic novel panels** | **Phone touch controls (cross-play co-op)** |
 | ![Graphic novel comic page](docs/screens/desktop-comic.jpg) | ![Phone touch controls and co-op](docs/screens/phone-play.jpg) |
 
-## How it works
-
-All 10 PE binaries from Max Payne v1.05 (`MaxPayne.exe`, 5 Remedy MAX-FX engine DLLs, and 4 Visual C++ 6.0 runtime DLLs) are rebased into a single flat address space below `0x11000000`, disassembled into functions, lifted from x86/x87/MMX into C, and compiled with Emscripten (`-pthread`) into one WebAssembly module (~12.8 MB Brotli-compressed).
+## How the pipeline fits together
 
 ```text
 10 PE binaries (your own copy of Max Payne PC v1.05)
-  -> tools/recomp/images.py + frontend.py   rebase below 0x11000000, wire IATs, find functions
-  -> tools/recomp/lift.py                   x86 / x87 / MMX -> C (63,347 functions)
-  -> build/gen/*.c + host/*.c               Win32, D3D8 (FFP + SM1 -> WGSL), DSound, DInput, co-op
+  -> tools/recomp/images.py + frontend.py   rebase below 0x11000000, wire IATs, discover functions
+  -> tools/recomp/lift.py                   x86 / x87 / MMX -> C (`void f_<addr>(Ctx *c)`, 63,347 funcs)
+  -> build/gen/*.c + host/*.c               Win32, D3D8 (FFP -> SM1 -> WGSL), DSound, DInput, co-op
   -> Emscripten (-pthread)                  web/out/maxpayne.wasm (~12.8 MB .br)
   -> web/*.js                               WebGPU (WebGL 2 fallback), AudioWorklet, OPFS, touch/gamepad
 ```
 
 <details>
-<summary>All 10 lifted binaries (63,347 functions, 0 failed)</summary>
+<summary>All 10 lifted PE binaries (63,347 functions, 0 failed)</summary>
 
 | PE image | Rebased base | Role | Lifted functions |
 |---|---|---|---:|
@@ -42,26 +40,25 @@ All 10 PE binaries from Max Payne v1.05 (`MaxPayne.exe`, 5 Remedy MAX-FX engine 
 | `grphmfc.dll` | `0x10200000` | Textures and embedded libjpeg 6a | 410 |
 | **Total** | | | **63,347** |
 
-Counts are recorded in `census/lift_report.json`.
+Counts come from `census/lift_report.json`.
 
 </details>
 
-### A few things under the hood
+### Under the hood
 
-- **Direct3D 8 on WebGPU (and WebGL 2):** `host/d3d8.c`, `host/ffp.c`, and `host/sm1.c` translate the fixed-function pipeline and Shader Model 1.x bytecode into WGSL for `web/gpu.js`. When a browser does not have WebGPU, `web/webgpu_gl.js` transparently falls back to WebGL 2. Widescreen is Hor+ via `host/widescreen.c`, scaling both the camera and portal culling.
-- **Very few patches to original bytes:** `tools/recomp/patches.py` holds all 11 byte patches across the game (keeping 32-bit textures enabled when skipping the startup dialog, wiring WASD/Space/Q in menus, speeding up JPEG alpha clear, and trimming a 0.5 s startup CPU speed test down to 10 ms). The build asserts the original bytes before patching. Another 24 hot routines (mostly embedded libjpeg 6a and texture conversion) have native C fast paths in `host/fast.c` that fall back to the lifted code and can be cross-checked against it with `RN_FASTCHECK`.
-- **Differential testing:** `tools/recomp/difftest.py` runs lifted functions side by side against Unicorn on the original x86 bytes. When a bug only shows up live in a level, `host/difftrace.c` can diff a single call instruction by instruction.
-- **Audio:** `host/dsound.c` mixes on a pthread into a `SharedArrayBuffer` ring buffer that `web/audio.js` plays inside an AudioWorklet, resampling for 48 kHz outputs like iOS Safari and Bluetooth headphones.
-- **Streaming and saves:** `host/files.c` fetches compressed chunks on demand instead of pulling the full install before booting. Saves go to the browser's Origin Private File System through a Worker using `createSyncAccessHandle()` (`web/opfs.js`), so they survive reloads in Safari too.
-- **Phones and controllers:** Desktop runs at 60 fps. Phones automatically use the lighter 2001 textures (no HD pack), a smaller memory budget, and a 30 fps cap, with landscape touch controls (`web/touch.js`). Standard gamepads also work via `web/gamepad.js` (the original 2001 PC build had no controller support).
+- **Lifter and differential oracle (`tools/recomp/lift.py`, `tools/recomp/difftest.py`, `host/difftrace.c`):** Each function keeps x86 registers and flags as C locals and flushes them back to `Ctx` at calls and exits; any unknown instruction emits an explicit `TRAP` with its address and mnemonic instead of guessing. `difftest.py` runs lifted functions against Unicorn on the original bytes, and `host/difftrace.c` can step a live call instruction by instruction when something diverges in-game.
+- **Direct3D 8 -> SM1 -> WGSL (`host/d3d8.c`, `host/ffp.c`, `host/sm1.c`, `web/gpu.js`):** D3D8 COM objects live directly in guest memory as `[vtable][host index]`, where each slot dispatches into C host methods. Fixed-function state is assembled into Shader Model 1 tokens by `host/ffp.c`, then `host/sm1.c` translates `vs_1_1` / `ps_1_4` bytecode to WGSL for WebGPU. Browsers without `navigator.gpu` fall back to WebGL 2 via `web/webgpu_gl.js`. Widescreen is Hor+ via mid-function hooks in `host/widescreen.c` that scale both the camera and portal culling.
+- **11 byte patches and 24 fast paths (`tools/recomp/patches.py`, `host/fast.c`):** Every binary patch asserts the original bytes at build time (32-bit texture flag when skipping the startup dialog, WASD/Space/Q menu keys, dword JPEG alpha clear, and trimming a 0.5 s startup CPU benchmark loop to 10 ms). Another 24 hot entries (mostly embedded libjpeg 6a and D3DX texture conversion) run native C fast paths with fallback to the lifted code and can be checked bit-for-bit with `RN_FASTCHECK`.
+- **Audio, streaming, and saves (`host/dsound.c`, `host/files.c`, `web/audio.js`, `web/opfs.js`):** A C mixer pthread feeds a `SharedArrayBuffer` ring buffer read by an AudioWorklet (with resampling for 48 kHz outputs like iOS Safari and Bluetooth). Game assets stream on demand in compressed 1 MB chunks instead of downloading the whole install up front, and saves write to OPFS through a Worker using `createSyncAccessHandle()` so they survive reloads in Safari too.
+- **Mobile and controllers (`web/touch.js`, `web/gamepad.js`):** Desktop runs at 60 fps; phones switch to the original 2001 textures (skipping the HD pack), a smaller guest memory tier, and a 30 fps cap with landscape touch controls. Standard gamepads map onto the game's keyboard/mouse inputs (the 2001 PC release had no joystick support).
 
 ## Online co-op
 
-There is 2-player online co-op wired directly into Max Payne's own 2001 menu (`host/coop.c`, `host/cheats.c`, `web/coop.js`). You can host a public game for drop-in play or send an invite link: when a partner joins mid-level, the host sends a live savegame snapshot so they load straight into the same chapter and appear next to you.
+2-player online co-op sits directly on top of guest memory and Max Payne's own 2001 menu (`host/coop.c`, `host/coop_dmg.c`, `host/coop_revive.c`, `host/cheats.c`, `web/coop.js`). C and JS talk through a shared binary `CoopBox` struct in WASM memory, while virtual `data/menu/menu.txt` entries are synthesized in `host/files.c` straight from the user's `x_data.ras` so public lobbies, invite codes, and cheats render in the original UI.
 
 ![Native 2001 menu with Chapters, Co-op lobbies, and Cheats](docs/screens/menu-coop.jpg)
 
-Sessions start immediately over a lightweight WebSocket relay (`tools/coop_relay.mjs` locally, `tools/coop/worker.js` on Cloudflare Durable Objects) and upgrade to a direct WebRTC DataChannel when available. Desktop and phone can cross-play together, Bullet Time is shared, and if one player goes down the other can hold Use nearby to revive them (or they respawn after 30 seconds). See [docs/coop.md](docs/coop.md) for how the sync works and [docs/coop_open.md](docs/coop_open.md) for what is still rough.
+The host is authoritative for enemy AI, HP, and Bullet Time; client hits are caught at the engine's damage choke point (`0x695eb0`) and sent in an 8-slot event ring piggybacked on every 30 Hz snapshot (15 Hz on phone). Sessions start immediately over a small WebSocket relay (`tools/coop_relay.mjs` locally, `tools/coop/worker.js` on Cloudflare Durable Objects) and upgrade to an unreliable WebRTC `RTCDataChannel` P2P link with automatic WS failover. Joining via an invite link transfers a live savegame snapshot from the host so the partner loads directly into the current chapter and spawns next to them. Architecture and measurements live in [docs/coop.md](docs/coop.md); remaining rough edges are tracked in [docs/coop_open.md](docs/coop_open.md).
 
 ## Build it yourself
 
@@ -92,14 +89,14 @@ RN_BR=0 .venv/bin/python tools/recomp/build.py web   # RN_BR=11 adds Brotli comp
 python3 tools/serve.py <game dir> 5181               # open http://127.0.0.1:5181/
 ```
 
-`tools/serve.py` adds the `COOP`/`COEP`/`CORP` headers needed for `SharedArrayBuffer`, serves your game folder under `/game/` with HTTP Range support, and keeps saves in `save-<port>/` next to it. Add `?debug=1` to open the in-page debug panel ([docs/debug.md](docs/debug.md)), or run `node tools/coop_relay.mjs 5189` alongside `serve.py` to test co-op locally across two tabs.
+`tools/serve.py` adds the `COOP`/`COEP`/`CORP` headers needed for `SharedArrayBuffer`, serves your game folder under `/game/` with HTTP Range support, and keeps saves in `save-<port>/` next to it. Add `?debug=1` for the in-page debug panel ([docs/debug.md](docs/debug.md)), or run `node tools/coop_relay.mjs 5189` alongside `serve.py` to test co-op locally across two tabs.
 
 ## Around the repo
 
 | Where | What is in there |
 |---|---|
 | `tools/recomp/` | Static recompiler (`images.py`, `frontend.py`, `lift.py`, `build.py`, `patches.py`) and Unicorn difftest (`difftest.py`) |
-| `host/` | C host runtime: Win32, D3D8 -> WGSL, DSound, DInput, files, widescreen, cheats, co-op, and fast paths |
+| `host/` | C host runtime: Win32, D3D8 -> SM1 -> WGSL, DSound, DInput, files, widescreen, cheats, co-op, and fast paths |
 | `web/` | Browser shell: WebGPU + WebGL 2 fallback, AudioWorklet, OPFS saves, launcher, touch HUD, gamepad, co-op |
 | [rea/map/](rea/map/) | Reverse-engineering notes by subsystem and chapter (addresses, structures, engine quirks) |
 | [docs/coop.md](docs/coop.md) | 2-player online co-op design, sync model, and relay setup ([open items](docs/coop_open.md)) |
@@ -108,7 +105,7 @@ python3 tools/serve.py <game dir> 5181               # open http://127.0.0.1:518
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to run checks locally, poke around, and open issues or PRs ([AGENTS.md](AGENTS.md) for coding agents) |
 | [HANDOFF.md](HANDOFF.md) | Short log of current live state and what is in flight |
 
-## Good to know
+## Known edges
 
 - **Browsers:** Tested on Chrome and Safari (desktop and phone). Firefox often works too, it just is not actively tested.
 - **Saves:** Stored locally in your browser's OPFS, so they do not roam between browsers or devices.

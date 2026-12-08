@@ -177,7 +177,7 @@
   // A join made inside a running page (open games list, a typed code, the game's own co-op menu). If the host is in a chapter, WELCOME
   // reloads this page as that game's invite link: the one fast path (web/index.html join gate: one boot into the host's savegame, no
   // chapter start, no opening scene). OWNER 2026-12-07: the list's JOIN loaded the chapter from its beginning.
-  let liveJoin = false;
+  let liveJoin = false, leaving = false;      // leaving: the reload is on its way, the old engine loads nothing more
   function makeWsUrl(rm) {
     const base = wsBaseParam || (location.protocol === 'https:' ? `wss://${location.host}` : `ws://${location.hostname}:5189`);
     return /\/ws\/[\w-]+$/.test(base) ? base.replace(/\/ws\/[\w-]+$/, '/ws/' + rm) : base.replace(/\/$/, '') + '/ws/' + rm;
@@ -519,6 +519,7 @@
             u.searchParams.set('coop', room); u.searchParams.delete('level'); u.searchParams.delete('coop_role');
             sessionStorage.setItem('mp.autojoin', room);      // the gate enters by itself: the JOIN was already clicked here
             showCaption(`JOINING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 8000, false, true);
+            leaving = true;
             location.replace(u.href);
             return;
           } catch { /* sandboxed: the follow below loads the chapter as before */ }
@@ -1944,7 +1945,7 @@
 
   function follow() {
     const ff = window.MPFF;
-    if (!ff?.read || !ff.module?.()) return;
+    if (leaving || !ff?.read || !ff.module?.()) return;
     const s = ff.read();
     if (!s) return;
     // Catch-up guard: if Client landed in a graphic novel (mode 2) while Host is already in live gameplay (mode 3) on the same chapter, skip it.
