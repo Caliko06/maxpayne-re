@@ -76,15 +76,17 @@ if (typeof window === 'undefined') {
   }
 } else {
   // ---- page -----------------------------------------------------------------------------------------------------------
-  // fetch with 3 tries (600 ms, then 1800 ms between them) for a network error or a 408/429/5xx: a phone on a weak network
-  // drops one request in a boot of hundreds. Any other status is the answer. web/index.html uses it for the engine and images.
+  // fetch with 3 retries (400, 1200, 2500 ms) for a network error or a 408/429/5xx: a phone on a weak network drops one request
+  // in a boot of hundreds ('Failed to fetch' / 'Load failed': 216 stops in 15 h, 2026-12-08). Any other status is the answer.
+  // web/index.html uses it for the engine and images (and mpNetRetry there for a body that breaks after the headers).
   globalThis.mpFetch = async (url, opts) => {
+    const wait = [400, 1200, 2500];
     for (let i = 0; ; i++) {
       try {
         const r = await fetch(url, opts);
-        if (r.ok || i === 2 || (r.status < 500 && r.status !== 408 && r.status !== 429)) return r;
-      } catch (e) { if (i === 2) throw e; }
-      await new Promise(ok => setTimeout(ok, i ? 1800 : 600));
+        if (r.ok || i === wait.length || (r.status < 500 && r.status !== 408 && r.status !== 429)) return r;
+      } catch (e) { if (i === wait.length) throw e; }
+      await new Promise(ok => setTimeout(ok, wait[i]));
     }
   };
   globalThis.MPFiles = (() => {
@@ -143,13 +145,24 @@ if (typeof window === 'undefined') {
         return root;
       } catch (e) { console.warn('opfs: unavailable', e); return null; } finally { clearTimeout(timer); }
     };
+    // /packs.tsv once per page: web/index.html reads it too (whether a boot pack replaces the game-z boot pieces).
+    let packsP = null;
+    const packsTsv = () => packsP ||= mpFetch('/packs.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+    const prefetchJson = () => mpFetch('/prefetch.json').then(r => r.ok ? r.json() : { whole: [] }).catch(() => ({ whole: [] }));
     const hasFile = async (dir, name) => { try { await dir.getFileHandle(name); return true; } catch (e) { if (e.name !== 'NotFoundError') console.warn('opfs hasFile', name, e); return false; } };
     return {
       // 'ok' (saves in OPFS) or 'ephemeral' (no OPFS: saves live only in host/files.c's table until the tab closes), after files().
       mode: '',
+      // {game, save[, packs]} of the last manifest files() returned: web/index.html adds slot 13 to it without reading the blob back.
+      lastManifest: null,
+      // The text of /packs.tsv ('' without one), one fetch per page.
+      get packsTsv() { return packsTsv(); },
       // The value of RN_FILES for host/files.c (a blob: URL of {game, save}), or null when OPFS holds no complete game.
       // Public build or ?files=opfs (ephemeral): the game tree from /game-files.json even with no OPFS at all, and save: [].
       async files(ephemeral = !!globalThis.RN_PUBLIC) {
+        // The public build always lists from the server: the listing, prefetch.json and packs.tsv start with the OPFS probe, not after it.
+        const early = globalThis.RN_PUBLIC ? Promise.all([mpFetch('/game-files.json'), prefetchJson(), packsTsv()]) : null;
+        early?.catch(() => {});
         const root = await opfsRoot();
         this.mode = root ? 'ok' : 'ephemeral';
         this.listedFor = window.MP_PROFILE || '';        // web/index.html lists again if the profile changes after this
@@ -157,11 +170,12 @@ if (typeof window === 'undefined') {
         const nextUrls = [];
         try {
           if (globalThis.RN_PUBLIC || !root) {
-            const response = await mpFetch('/game-files.json');
+            const [response, pre, tsv] = await (early || Promise.all([mpFetch('/game-files.json'), prefetchJson(), packsTsv()]));
             if (!response.ok) throw new Error('game-files.json: HTTP ' + response.status);
             const game = (await response.json()).filter(e => !skipAsset(e[0]));
             let save = [];
-            if (root) {
+            const saveWalk = async () => {
+              if (!root) return;
               const saveUrls = [];
               try {
                 save = await walk(await root.getDirectoryHandle('save', { create: true }), '', [], saveUrls);
@@ -172,22 +186,21 @@ if (typeof window === 'undefined') {
                 this.mode = 'ephemeral';
                 save = [];
               }
-            }
+            };
             // The small files the boot and the first menu read (web/prefetch.json) come whole, 6 at a time, and the guest reads
             // them from blob: URLs in memory. A Range request is one round trip each, and Safari does not answer it from the
             // HTTP cache the way Chrome does (2026-11-19: menu at 23 s in Safari vs 12 s in Chrome, 50 ms per request).
-            const pre = await mpFetch('/prefetch.json').then(r => r.ok ? r.json() : { whole: [] }).catch(() => ({ whole: [] }));
             const all = (pre.whole || []).filter(p => !skipAsset(p.slice('/game/'.length))), blobs = new Map();
             const size = new Map(game.map(e => [e[0], e[1]]));
             let at = 0, asked = 0, got = 0;
             for (const p of all) asked += size.get(p.slice('/game/'.length)) || 0;
             // A public package ships them as one or two bundles (tools/build_public.py boot_bundles): one request each, cut here into
             // the same blobs. A bundle that fails, or a file it lacks, falls back to the per-file requests below.
-            await Promise.all((pre.bundles || []).map(async b => {
+            const bundles = () => Promise.all((pre.bundles || []).map(async b => {
               const rows = b.files.filter(([p]) => all.includes(p));
               if (!rows.length) return;
               try {
-                const r = await fetch(b.url);
+                const r = await mpFetch(b.url);
                 if (!r?.ok) return;
                 const blob = await r.blob();
                 for (const [p, off, n] of rows) {
@@ -201,30 +214,32 @@ if (typeof window === 'undefined') {
             // first-read order, a few brotli segments (~10 MB for 23 MB read) fetched here while the engine downloads, handed over as
             // blob: URLs (host/files.c pk_fetch). It replaces ~52 MB of 1 MB gzip pieces and ranges; a byte it lacks is read as before.
             const packs = {};
-            await (async () => {
-              const tsv = await fetch('/packs.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+            const bootPack = async () => {
               const row = tsv.split('\n').map(l => l.split('\t')).find(f => f[0] === 'boot' && f[1] === (hdPack('data/database') ? 'light' : 'hd'));
               if (!row) return;
-              const base = '/packs/' + row[2] + '/', idx = await fetch(base + 'index.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+              const base = '/packs/' + row[2] + '/', idx = await mpFetch(base + 'index.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
               const n = +(/^seg (\d+)/m.exec(idx) || [])[1] || 0;
-              const segs = await Promise.all(Array.from({ length: n }, (_, k) => fetch(base + k + '.br').then(r => r.ok ? r.blob() : null).catch(() => null)));
+              const segs = await Promise.all(Array.from({ length: n }, (_, k) => mpFetch(base + k + '.br').then(r => r.ok ? r.blob() : null).catch(() => null)));
               if (!n || segs.some(b => !b)) return;      // all or nothing: the engine asks the server for each segment itself
               segs.forEach((b, k) => { const u = URL.createObjectURL(b); nextUrls.push(u); packs[base + k + '.br'] = u; });
               packs[base + 'index.tsv'] = base + 'index.tsv';
               window.MP_BOOTPACK = row[2];
-            })();
+            };
+            // The save walk, the boot bundles and the boot pack are independent: one round trip for all three.
+            await Promise.all([saveWalk(), bundles(), bootPack()]);
             const whole = all.filter(p => !blobs.has(p.slice('/game/'.length)));
             await Promise.all(Array.from({ length: 6 }, async () => {
               while (at < whole.length) {
                 const p = whole[at++];
                 try {
-                  const r = await fetch(p);
+                  const r = await mpFetch(p);
                   if (r?.ok) { const b = await r.blob(); got += b.size; const u = URL.createObjectURL(b); nextUrls.push(u); blobs.set(p.slice('/game/'.length), u); }
                 } catch { /* prefetch miss falls back to Range */ }
               }
             }));
             window.MPCrash?.setMeta({ kb_of: Math.round(asked / 1024), kb: Math.round(got / 1024) });
             for (const e of game) if (blobs.has(e[0])) e[2] = blobs.get(e[0]);
+            this.lastManifest = { game, save, packs };
             const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game, save, packs })], { type: 'application/json' }));
             nextUrls.push(manifest);
             revokeUrls(activeUrls); activeUrls = nextUrls;
@@ -246,6 +261,7 @@ if (typeof window === 'undefined') {
           // The game takes the first *.RAS the listing names as the first archive searched (rea/map/ras_overlay.md), and OPFS lists in
           // its own order: sort by path as tools/serve.py does, so a_cheats.ras comes before x_data.ras.
           g.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          this.lastManifest = { game: g, save: s };
           const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game: g, save: s })], { type: 'application/json' }));
           nextUrls.push(manifest);
           revokeUrls(activeUrls); activeUrls = nextUrls;

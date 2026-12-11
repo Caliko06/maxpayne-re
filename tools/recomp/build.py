@@ -279,7 +279,7 @@ def compile_web(srcs):
                     "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=Module.rnPool||8",   # per edition: web/index.html rnPool
                     "-sEXIT_RUNTIME=1",
                     "-sMODULARIZE=1", "-sEXPORT_NAME=MaxPayne", "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,HEAPF64",
-                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_sound_report,_rn_coop_box,_rn_coop_cam,_rn_coop_hud_data,_rn_menu_bridge",
+                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_sound_report,_rn_coop_box,_rn_coop_cam,_rn_coop_hud_data,_rn_menu_bridge,_rn_snap_buf,_rn_snap_stage,_rn_prefetch_buf,_rn_prefetch_go",
                     "-sFORCE_FILESYSTEM=1", "-sENVIRONMENT=web,worker"], check=True)
     print("built web/out/maxpayne.js + maxpayne.wasm")
     precompress("web/out/maxpayne.wasm")

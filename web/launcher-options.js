@@ -83,8 +83,6 @@
     // RN_MAXTEX: host/d3d8.c:216 caps the game's own texture sizes.
     { id: 'maxtex', group: 'options', section: 'Textures', video: true, label: 'Max texture size', hint: 'Caps the texture size the game keeps in memory.', type: 'select',
       values: values([1024, 2048, 4096]), def: '4096' },
-    // Cheats: console aliases of x_data 2_console.txt run as RN_JUMP lines once the level is up with control (host/jump.c:121-122).
-    // One statement per line ('|'), commas written '~' (jump.c:119 turns them back; the web ?env= list splits on ',').
     // Unlock all: launcher chapters past the furthest save, and the three difficulties the original opens only after the ending
     // (registry Game Level nightmare/hell/timedmode, read by 0x421b10 -> 0x44c050 for menu ids 7..10; web/launcher-controls.js writes them).
     { id: 'desbloquear', group: 'cheats', section: 'Progress', label: 'Unlock all', hint: 'Every chapter and every difficulty (Nightmare, Hell, New York Minute) open from the start. Off: as in the original, you open them by playing.', type: 'toggle',
@@ -103,17 +101,9 @@
     // own New Game menu; at boot it would need `gm_setgamelevel(` in jump.c's `sys` test (see the report), so it is left out.
   ];
 
-  // The lines of each cheat (statements as the console runs them: host/cheats.c:49-54 sends the same ones from F3/F4/F6, key handler :95).
-  const WEAPONS = ['leadpipe', 'baseballbat', 'beretta', 'berettadual', 'deserteagle', 'sawedshotgun', 'pumpshotgun', 'ingram', 'ingramdual',
-    'sniper', 'mp5', 'jackhammer', 'm79', 'grenade', 'molotov', 'painkiller'];                           // 2_console.txt:117
-  const AMMO = { berettadual: 1000, deserteagle: 1000, sawedshotgun: 1000, pumpshotgun: 1000, ingramdual: 1000, sniper: 1000, mp5: 1000, jackhammer: 1000, m79: 20, grenade: 20, molotov: 20, painkiller: 20 };
-  const CHEATS = {
-    dios: () => ['player->C_SetImmortal(false);', 'player->C_SetHealth(1);', 'player->C_SetImmortal(true);'],      // cheats.c GOD_ON
-    armas: () => WEAPONS.flatMap(w => [`player->c_pickupweapon(${w});`].concat(AMMO[w] ? [`player->c_pickupammo(${w}~${AMMO[w]});`] : [])),
-    municion: () => ['empty', ...WEAPONS].map(w => `player->C_SetInfiniteAmmo(${w}~1);`),               // 2_console.txt:118
-    bala: () => ['maxpayne_gamemode->GM_SetPlayerControlledSlowMotion(1);'],                              // 2_console.txt:76
-    noclip: () => ['player->C_EnableDOCollisions(false);'],                                               // cheats.c NOCLIP_ON
-  };
+  // The five in-game cheats, in the bit order of host/cheats.c CHEAT_*: the same switch as the game's Cheats page, sent as one
+  // '@cheats:<mask>' jump line (host/jump.c) that runs once the level is up. Never saved: off again after a reload.
+  const CHEAT_IDS = ['dios', 'armas', 'municion', 'bala', 'noclip'];
 
   // ---- saves --------------------------------------------------------------------------------------------------------------------
   // Where they live: OPFS save/ when the game files are in OPFS (web/opfs.js files(): save/ is walked into RN_FILES), else tools/serve.py
@@ -242,7 +232,8 @@
       jump.push(`x_modeswitch->S_LoadGame(${choice.save});`, 'x_modeswitch->s_modeswitch(game);');
     else if (HOST_LOADS && choice.mode === 'continue') jump.push('x_modeswitch->S_LoadLastSavedGame();', 'x_modeswitch->s_modeswitch(game);');
     // 'new': no line. The game's New Game menu asks for the difficulty and starts the Prologue itself.
-    for (const id in CHEATS) if (o[id] === '1') jump.push(...CHEATS[id]());     // wait for the level up with control (jump.c:121-122), also after a comic
+    const cheats = CHEAT_IDS.reduce((m, id, i) => o[id] === '1' ? m | 1 << i : m, 0);
+    if (cheats && choice.mode !== 'backdrop') jump.push(`@cheats:${cheats}`);   // the backdrop is not a game the player asked for
     if (jump.length) env.RN_JUMP = jump.join('|');
     if (!nonDesktop && o.resolucion) env.RN_SCREEN = o.resolucion;
     if (o.texturas !== '') env.RN_TEXDETAIL = o.texturas;
@@ -272,5 +263,5 @@
     const t = window.MP_LOADOUT?.[level]; if (!t) return [];
     return ['!@inv:' + t.own.join('~') + ':' + Object.entries(t.ammo).map(([w, n]) => w + '=' + n).join('~') + ':' + t.inf.join('~')];
   }
-  window.MPLaunch = { OPTIONS, PRESETS, LEVELS, MILE_EN, saves, apply, video, HOST_LOADS, loadoutLine };
+  window.MPLaunch = { OPTIONS, PRESETS, LEVELS, MILE_EN, saves, apply, video, HOST_LOADS, loadoutLine, CHEAT_IDS };
 })();

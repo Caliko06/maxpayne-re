@@ -78,7 +78,7 @@ cmd_sync() {
   local rsh="ssh -o BatchMode=yes -o ConnectTimeout=10 -i $AIR_KEY"
   # --checksum without -t: skip unchanged files (preserve warm .o cache), assign current Air mtime to any changed file.
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' "$ROOT/host/" "$AIR_HOST:$AIR_REPO/host/"
-  rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' --exclude 'out/' --exclude 'launcher/art/src/' --exclude 'launcher/art2/src/' "$ROOT/web/" "$AIR_HOST:$AIR_REPO/web/"
+  rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' --exclude 'out/' "$ROOT/web/" "$AIR_HOST:$AIR_REPO/web/"
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' --exclude 'crash/.wrangler/' --exclude '__pycache__/' "$ROOT/tools/" "$AIR_HOST:$AIR_REPO/tools/"
   rsync -rlpzc --delete -e "$rsh" --exclude '.DS_Store' "$ROOT/census/" "$AIR_HOST:$AIR_REPO/census/"
   rsync -lpzc -e "$rsh" "$ROOT/.gitignore" "$ROOT/AGENTS.md" "$ROOT/HANDOFF.md" "$ROOT/WORKLIST.md" "$AIR_HOST:$AIR_REPO/"

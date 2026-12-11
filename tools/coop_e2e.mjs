@@ -32,7 +32,7 @@ const { values: a } = parseArgs({ options: {
   outdir: { type: 'string', default: '' }, 'sweep-hold': { type: 'boolean', default: false },
   'census-from': { type: 'string', default: '' }, resume: { type: 'boolean', default: false },
   relay: { type: 'string', default: '5299' }, host: { type: 'string', default: '5193' }, client: { type: 'string', default: '5194' },
-  breakthrough: { type: 'boolean', default: false },
+  breakthrough: { type: 'boolean', default: false }, through: { type: 'boolean', default: false },
   impair: { type: 'string', default: '' }, 'trace-out': { type: 'string', default: '' }, 'cut-ms': { type: 'string', default: '0' },
 } });
 const hostDev = a['host-device'] || 'desktop';
@@ -485,6 +485,24 @@ try {
     assert(afterDeath.every(s => s.ff?.mode === 3 && s.ff.level === a.level && (s.ff.flags & 3) === 3 && !(s.ff.flags & 4)),
       'both players did not return to the same level alive through the retail death/reload path');
     console.log('PASS both-down: both pages returned to the same level with a live player after the retail reload');
+  } else if (a.through) {
+    // The heroes pass through each other (host/coop.c coop_hero_sweep). The client spawns on the host's own spot: it must
+    // be able to step away, then walk straight back through the standing host.
+    const gapNow = async () => { const s = await coop(C); return Math.hypot(s.localPos[0] - s.peerPos[0], s.localPos[2] - s.peerPos[2]); };
+    const spawnGap = await gapNow();
+    await C.page.keyboard.down('KeyS'); await sleep(450); await C.page.keyboard.up('KeyS'); await sleep(600);
+    const away = await gapNow();
+    console.log(`through: spawn gap ${spawnGap.toFixed(2)} m, after stepping back ${away.toFixed(2)} m`);
+    assert(away > 0.8, `client could not step away from the host: ${spawnGap.toFixed(2)} -> ${away.toFixed(2)} m`);
+    const spot = (await coop(C)).peerPos;
+    await facePartner(C, 0);
+    await traceOn(C);
+    await C.page.keyboard.down('KeyW'); await sleep(1000); await C.page.keyboard.up('KeyW'); await sleep(300);
+    const walked = (await traceOff(C)).l.map(([, x, , z]) => Math.hypot(x - spot[0], z - spot[2]));
+    const closest = Math.min(...walked), end = await gapNow();
+    await C.page.screenshot({ path: `${a.outdir || 'out'}/through_client.png` });
+    assert(closest < 0.35, `client could not walk through the host: closest ${closest.toFixed(2)} m, from ${away.toFixed(2)} m`);
+    console.log(`PASS through: client crossed the host, closest ${closest.toFixed(2)} m (from ${away.toFixed(2)} m, ends ${end.toFixed(2)} m)`);
   } else if (!a['spawn-only'] && !a.transition) {
     await Promise.all([H, C].map(async p => {
       await p.page.evaluate(() => window.MPFF.send(['player->c_pickupweapon(beretta);', 'player->c_pickupammo(beretta, 90);']));

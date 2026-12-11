@@ -44,7 +44,8 @@ static uint32_t guest_call(Ctx *c, uint32_t fn, int n, const uint32_t *args, int
     uint32_t saved[8];
     memcpy(saved, c->r, sizeof saved);
     for (int k = n - 1; k >= 0; k--) { c->r[ESP] -= 4; st(c, c->r[ESP], args[k], 4); }
-    uint32_t back = host_addr_of("rn", "callback_return");
+    static uint32_t back;
+    if (!back) back = host_addr_of("rn", "callback_return");
     c->r[ESP] -= 4;
     st(c, c->r[ESP], back, 4);
     rn_call(c, fn);

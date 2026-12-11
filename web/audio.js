@@ -27,7 +27,7 @@ class RingPlayer extends AudioWorkletProcessor {
       t = Math.max(0, w - this.target); this.frac = 0; fill = this.target; this.synced = true;
       this.ramp = 0;                                          // 3 ms fade: the jump is a step, not a click
     }
-    let peak = 0;
+    let peak = 0, sil = 0;
     const ratio = this.ratio;
     for (let k = 0; k < n; k++, t++) {
       let lv, rv;
@@ -38,13 +38,14 @@ class RingPlayer extends AudioWorkletProcessor {
       } else if (t < w) {
         const i = 2 * (t % this.size); lv = this.r[i]; rv = this.r[i + 1];
       } else {
-        L[k] = 0; if (R) R[k] = 0; Atomics.add(h, 4, 1); t = w - 1; continue;    // underrun: silence, wait for the mixer
+        L[k] = 0; if (R) R[k] = 0; sil++; t = w - 1; continue;    // underrun: silence, wait for the mixer
       }
       if (this.ramp < 1) { this.ramp = Math.min(1, this.ramp + 1 / 128); lv *= this.ramp; rv *= this.ramp; }
       if (R) { L[k] = lv; R[k] = rv; } else { L[k] = 0.5 * (lv + rv); }
       const m = Math.max(Math.abs(lv), Math.abs(rv)) * 32767 | 0;
       if (m > peak) peak = m;
     }
+    if (sil) Atomics.add(h, 4, sil);
     Atomics.store(h, 1, t);
     if (peak > Atomics.load(h, 6)) Atomics.store(h, 6, peak);
     return true;

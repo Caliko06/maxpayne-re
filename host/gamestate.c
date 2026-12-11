@@ -73,6 +73,8 @@ typedef struct {
     float fovmsg;               // 363 [GM+0x123c]
     float shake_t, shake_p;     // 364 [C+0x750], 365 [C+0x754]
     float fire_mult;            // 366 [C+0x2b8]
+    uint32_t cam_room;          // 367 active camera's room object [[GM+0x1074]+0x60] (rea/map/player.md): the frame of the view
+                                //     matrix host/coop.c publishes (web/hint.js maps a trigger from its room into this one)
 } GameState;
 // One node of the AI movement network (rea/map/ai.md, navigation): what the driver path-finds over, as 0x438820 does.
 typedef struct { int32_t id; int32_t kind; uint32_t room; float pos[3]; int32_t nb[4]; } NavNode;
@@ -456,6 +458,8 @@ void gamestate_frame(Ctx *c) {
             uint32_t ci = rd(c, gm + 0x93);
             if (ok(c, ci, 0x150) && ((rd(c, ci + 0x13f) && !c->mem[ci + 0x14b] && !c->mem[ci + 0x14d]) || c->mem[ci + 0x14e])) gs.control |= GSC_CAMERA;
             if (c->mem[gm + 0x12ce]) gs.control |= GSC_OVERLAY;
+            uint32_t cam = rd(c, gm + 0x1074);      // position +0x54 and rotation +0x30 are in this room's frame (host/coop.c view)
+            gs.cam_room = ok(c, cam, 0x64) ? rd(c, cam + 0x60) : 0;
             gs.trig_count = triggers(c, gm + 0x104);
             uint32_t im = rd(c, gm + 0x97);         // X_LevelItemImplementation (vtable 0x7d562c), map size at +0x18
             if (im) { gs.items = rd(c, im + 0x18); uint32_t head = rd(c, im + 0x10);

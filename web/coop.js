@@ -82,7 +82,7 @@
         isPublic: p && Number(p.v) >= 2 ? (p.isPublic !== false) : true,
         afkKick: p.afkKick !== false,
         shareCheats: !!p.shareCheats,
-        cheatsMask: Number.isInteger(p.cheatsMask) ? (p.cheatsMask & 31) : 0,
+        cheatsMask: 0,          // cheats are for this visit only
       };
     } catch {
       return { isPublic: true, afkKick: true, shareCheats: false, cheatsMask: 0 };
@@ -96,7 +96,6 @@
           isPublic: !!st.isPublic,
           afkKick: !!st.afkKick,
           shareCheats: !!st.shareCheats,
-          cheatsMask: st.cheatsMask & 31,
         }));
       }
     } catch { /* Safari Private Mode */ }
@@ -236,7 +235,11 @@
   // SNAP_BUSY_MS: a host that answers "busy" (in a scene, saving, just served one) is asked again every 1500 ms for this long before the
   // page gives up and loads the chapter from its start: waiting costs less than the chapter's own opening scene.
   const SNAP_CHUNK = 8000, SNAP_MAX = 4 << 20, SNAP_WAIT_MS = 5000, SNAP_BUSY_MS = 20000;   // 8000 + HDR stays under the relay's 8192-byte binary limit
-  const snap = { state: 'idle', id: 0, t0: 0, first: 0, count: 0, len: 0, crc: 0, got: 0, parts: [], save: null };   // + busy: asked, the host said later
+  const INPAGE_SNAP_WAIT_MS = 4500, INPAGE_BUSY_MS = 6000;
+  let inPageJoin = { active: false, room: '', level: '', epoch: 0, gen: 0, t0: 0, holdGen: 0 };
+  let inPageHoldTimer = 0;
+  let lastSnap = { blob: null, gz: null, gzTried: false, lv: '', ep: 0, at: -1e9 };
+  const snap = { state: 'idle', id: 0, t0: 0, first: 0, count: 0, len: 0, crc: 0, got: 0, parts: [], save: null, compressed: false };   // + busy: asked, the host said later
   const snapSet = (state, o = {}) => { Object.assign(snap, o, { state }); if (state === 'failed') snap.parts = []; };
   // Read-only for the boot screen (web/index.html bootUI): the snapshot transfer's state and counts, and the chapter labels.
   Object.defineProperties(st, { join: { get: () => ({ state: snap.state, got: snap.got, count: snap.count, len: snap.len }) }, chapterLabel: { value: CHAPTER_LABEL } });
@@ -272,9 +275,177 @@
   let p2LastActiveMs = 0, p2LastPos = null, p2LastYaw = null, p2LastPitch = null, p2WarnSentAt = 0;
   let localAfkCountdownEnd = 0, lastClientActiveSend = 0, lastPeerCheatsMask = 0, prevLocalYaw = null;
   let wasPeerDown = false, captionTimer = 0, captionInteractive = false;
-  let soloReloadGen = 0, soloReloadInflight = false, soloReloadTimer = 0, pendingJoinCode = '';
+  let soloReloadGen = 0, soloReloadTimer = 0;
+  let prevMenuVis = null;
 
+  let menuEnteredAt = 0, lastSpecLevel = '', hoverSpecTimer = 0, hoverSpecLevel = '';
   const M = () => window.RN_M;
+  const holdJoin = on => { if (typeof st.holdJoin === 'function') st.holdJoin(on); };
+  function prefetchLevel(lv, speculative = false) {
+    const target = validLevel(lv);
+    if (!target) return;
+    if (!speculative) {
+      lastSpecLevel = '';
+      if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
+      hoverSpecLevel = '';
+    }
+    const m = M();
+    if (!m || typeof m._rn_prefetch_buf !== 'function' || typeof m._rn_prefetch_go !== 'function') return;
+    const ptr = m._rn_prefetch_buf() >>> 0;
+    if (!ptr) return;
+    const s = ((speculative ? 'spec:' : '') + target).slice(0, 63);
+    for (let i = 0; i < s.length; i++) m.HEAPU8[ptr + i] = s.charCodeAt(i);
+    m.HEAPU8[ptr + s.length] = 0;
+    m._rn_prefetch_go();
+  }
+  function updateMenuEnteredAt() {
+    if (inGameMenu() && !isBootVisible() && !room && st.linkState === LINK_STATE.OFF) {
+      menuEnteredAt ||= performance.now();
+    } else {
+      menuEnteredAt = 0;
+      if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
+      hoverSpecLevel = '';
+    }
+  }
+  function maybeSpeculativePrefetch(preferredLv = '') {
+    if (isMobile) return;
+    if (['compact', 'ultralite', 'low', 'phone'].includes(window.MP_PROFILE || '')) return;
+    const conn = typeof navigator !== 'undefined' ? navigator?.connection : null;
+    if (conn?.saveData || /2g/i.test(conn?.effectiveType || '')) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isBootVisible() || !inGameMenu() || room || st.linkState !== LINK_STATE.OFF) return;
+    if (!(menuEnteredAt > 0)) return;   // no dwell: the guess yields to the guest's reads (host/files.c pre_main), and the line idles in the menu (bench_pf j1: 4 s at 0 MB/s before the click)
+    const pick = validLevel(preferredLv)
+      || validLevel(st.lobbies.find(x => x && x.inGame && validLevel(x.level) && !isBannedRoom(x.room))?.level)
+      || validLevel(st.lobbies.find(x => x && validLevel(x.level) && !isBannedRoom(x.room))?.level);
+    if (pick && pick !== lastSpecLevel) {
+      lastSpecLevel = pick;
+      prefetchLevel(pick, true);
+    }
+  }
+  let inPageLoadInflight = false, inPageLoadSeq = 0;   // the in-place S_LoadGame(13) is waiting for the JumpBox or queued (finishInPageJoin)
+  function cancelJumpBox() {
+    const m = M();
+    const jb = typeof m?._rn_jump_box === 'function' ? (m._rn_jump_box() >>> 0) : 0;
+    if (jb) {
+      const seq = Atomics.load(m.HEAPU32, jb >>> 2);
+      if (seq) Atomics.store(m.HEAPU32, (jb + 16) >>> 2, seq);
+    }
+  }
+  // host/jump.c runs the mailbox only between game frames, so a batch cancelled during a level load (a solo reload's gm_init) stays
+  // busy until that load ends: wait for it, bounded.
+  async function waitJumpIdle(ms) {
+    const m = M();
+    const jb = typeof m?._rn_jump_box === 'function' ? (m._rn_jump_box() >>> 2) : 0;
+    for (const end = performance.now() + ms; jb && performance.now() < end; await new Promise(r => setTimeout(r, 50))) {
+      if (Atomics.load(m.HEAPU32, jb) === Atomics.load(m.HEAPU32, jb + 1)) return true;
+    }
+    return false;
+  }
+  function clearInPageHoldTimer() {
+    if (inPageHoldTimer) {
+      if (typeof clearInterval === 'function') clearInterval(inPageHoldTimer);
+      inPageHoldTimer = 0;
+    }
+  }
+  function releaseInPageHold(holdGen, t0 = performance.now()) {
+    clearInPageHoldTimer();
+    const waitT0 = performance.now();
+    const check = () => {
+      if (inPageJoin.holdGen !== holdGen) { clearInPageHoldTimer(); return; }
+      const elapsed = performance.now() - waitT0;
+      if (!room || st.role !== 'client' || elapsed > 15000) {
+        clearInPageHoldTimer();
+        holdJoin(false);
+        return;
+      }
+      const s = window.MPFF?.read?.();
+      const ready = !!(s && s.mode === 3 && (s.flags & 3) === 3 && ((s.flags >> 8) & 15) === 1 && (s.control & 1));
+      const m = box ? M() : null;
+      const p2 = m?.HEAPU32 ? m.HEAPU32[(box + O.stat) >>> 2] : st.p2Ptr;
+      if (ready && (p2 || !st.connected || elapsed > 500)) {
+        clearInPageHoldTimer();
+        holdJoin(false);
+        try { window.RN_AUDIO?.ctx?.resume?.(); } catch {}
+        console.log(`[coop] in-place join: in the world ${((performance.now() - t0) / 1000).toFixed(2)} s`);
+      }
+    };
+    check();
+    if (inPageJoin.holdGen === holdGen && joinHold) {
+      inPageHoldTimer = setInterval(check, 16);
+    }
+  }
+  function finishInPageJoin(blob) {
+    if (!inPageJoin.active) return;
+    const { room: jRoom, level: lv, epoch: ep, t0, holdGen } = inPageJoin;
+    inPageJoin.active = false;
+    if (jRoom !== room || st.role !== 'client' || !st.connected) {
+      if (inPageJoin.holdGen === holdGen) holdJoin(false);
+      return;
+    }
+    if (blob && blob.length) {
+      const m = M();
+      let ptr = 0, rc = -1;
+      try {
+        if (m && typeof m._rn_snap_buf === 'function' && typeof m._rn_snap_stage === 'function') {
+          ptr = m._rn_snap_buf(blob.length) >>> 0;
+          const h = (m.wasmMemory && m.HEAPU8.buffer !== m.wasmMemory.buffer) ? new Uint8Array(m.wasmMemory.buffer) : m.HEAPU8;
+          if (ptr && h && ptr + blob.length <= h.length) {
+            h.set(blob, ptr);
+            rc = m._rn_snap_stage(13, blob.length);
+          } else {
+            ptr = 0;
+          }
+        }
+      } catch (e) {
+        console.warn('coop: stage failed', e);
+        ptr = 0;
+        rc = -1;
+      }
+      const ff = window.MPFF;
+      if (ptr && rc === 0 && ff?.send) {
+        const s = ff.read?.();
+        const lines = [];
+        if (s?.mode === 2) lines.push('!@skipcomic');
+        lines.push('x_modeswitch->S_LoadGame(13);', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic');
+        const fGen = followGen;
+        transition('FOLLOW_START', { gen: fGen, targetLevel: lv, targetEpoch: ep, kind: 'load' });
+        bootLevel = lv; bootEpoch = ep; bootLoadoutDue = false;
+        console.log(`[coop] in-place join: S_LoadGame(13) into ${lv} (snap ${(blob.length / 1024).toFixed(1)} KB in ${Math.round(performance.now() - t0)} ms)`);
+        // A solo reload's gm_init can still own the JumpBox (Leave, then Join during its load): MPFF.send gives a busy box 4 s, and
+        // the chapter fallback then replays the level's opening scene. follow() stays out meanwhile: its gm_init would replace the save.
+        const myLoad = ++inPageLoadSeq;
+        inPageLoadInflight = true;
+        Promise.resolve(waitJumpIdle(30000)).then(() => {
+          if (jRoom !== room || inPageJoin.holdGen !== holdGen || st.role !== 'client' || !st.connected) return false;
+          return ff.send(lines, 60000);
+        }).finally(() => {
+          if (inPageLoadSeq === myLoad) inPageLoadInflight = false;
+        }).then(ok => {
+          transition('FOLLOW_DONE', { gen: fGen, ok: !!ok, targetLevel: lv, targetEpoch: ep, kind: 'load' });
+          if (ok) {
+            releaseInPageHold(holdGen, t0);
+          } else if (inPageJoin.holdGen === holdGen) {
+            holdJoin(false);
+            lastFollowTry = -Infinity;
+            follow();
+          }
+        }, () => {
+          transition('FOLLOW_DONE', { gen: fGen, ok: false, targetLevel: lv, targetEpoch: ep, kind: 'load' });
+          if (inPageJoin.holdGen === holdGen) {
+            holdJoin(false);
+            lastFollowTry = -Infinity;
+            follow();
+          }
+        });
+        return;
+      }
+    }
+    if (inPageJoin.holdGen === holdGen) holdJoin(false);
+    lastFollowTry = -Infinity;
+    transition('REFRESH');
+    follow();
+  }
   const roleNum = () => st.role === 'host' ? 1 : st.role === 'client' ? 2 : 0;
   const r2 = v => Math.round(v * 100) / 100;
   const vec = (dv, at) => [r2(dv.getFloat32(at, true)), r2(dv.getFloat32(at + 4, true)), r2(dv.getFloat32(at + 8, true))];
@@ -385,6 +556,14 @@
         hostLevel = ''; hostLevelEpoch = 0; hostJumpInflight = false; hostJumpSettlingUntil = 0; sentLevel = ''; sentLevelEpoch = 0;
         initialSyncDone = false;
         bootLevel = urlLevel; bootEpoch = 0; bootLoadoutDue = false;
+        inPageJoin.active = false;
+        inPageJoin.holdGen++;
+        inPageLoadInflight = false;
+        clearInPageHoldTimer();
+        holdJoin(false);
+        snapSet('idle');
+        lastSnap = { blob: null, gz: null, gzTried: false, lv: '', ep: 0, at: -1e9 };
+        lastLobbyFetchMs = -Infinity;
         midLevelAtWelcome = false;
         clientEverSynced = false;
         hostLeftMidFollow = false;
@@ -417,6 +596,13 @@
       case 'CLOSE':
         ws = null;
         teardownP2p(false);
+        if (inPageJoin.active) {
+          inPageJoin.active = false;
+          inPageJoin.holdGen++;
+          clearInPageHoldTimer();
+          holdJoin(false);
+          snapSet('idle');
+        }
         st.connected = false;
         st.peerPos = null;
         st.peerDifficulty = -1;
@@ -512,28 +698,44 @@
         const ep = lv ? validEpoch(d.levelEpoch) : 0;
         st.peerLevel = lv;
         st.peerLevelEpoch = ep;
+        let startInPageSnap = false;
         if (liveJoin && st.role === 'client' && CHAPTER_LIST.includes(lv)) {
-          liveJoin = false;
-          try {
-            const u = new URL(location.href);
-            u.searchParams.set('coop', room); u.searchParams.delete('level'); u.searchParams.delete('coop_role');
-            sessionStorage.setItem('mp.autojoin', room);      // the gate enters by itself: the JOIN was already clicked here
-            showCaption(`JOINING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 8000, false, true);
-            leaving = true;
-            location.replace(u.href);
-            return;
-          } catch { /* sandboxed: the follow below loads the chapter as before */ }
+          const m = M();
+          const canInPlace = !!(m && typeof m._rn_snap_buf === 'function' && typeof m._rn_snap_stage === 'function' && window.MPFF?.send);
+          if (canInPlace) {
+            liveJoin = false;
+            prefetchLevel(lv);
+            cancelSoloReload();
+            inPageJoin = { active: true, room, level: lv, epoch: ep, gen: ++inPageJoin.gen, t0: performance.now(), holdGen: inPageJoin.holdGen + 1 };
+            holdJoin(true);
+            showCaption('JOINING ' + (CHAPTER_LABEL[lv] || lv).toUpperCase() + '…', 8000, false, true);
+            snap.first = 0;
+            startInPageSnap = true;
+          } else {
+            liveJoin = false;
+            try {
+              const u = new URL(location.href);
+              u.searchParams.set('coop', room); u.searchParams.delete('level'); u.searchParams.delete('coop_role');
+              sessionStorage.setItem('mp.autojoin', room);      // the gate enters by itself: the JOIN was already clicked here
+              showCaption(`JOINING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 8000, false, true);
+              leaving = true;
+              location.replace(u.href);
+              return;
+            } catch { /* sandboxed: the follow below loads the chapter as before */ }
+          }
         }
         liveJoin = false;
         joinDecide(st.role === 'client' && CHAPTER_LIST.includes(lv) ? lv : '');
-        if (st.role === 'client' && CHAPTER_LIST.includes(lv)) { bootOfferEpoch = ep; if (!(st.connected && !bootSettled && performance.now() - bootT0 < 1500 && snapRequest())) settleBoot(lv); } else settleBoot('');
+        if (!startInPageSnap) {
+          if (st.role === 'client' && CHAPTER_LIST.includes(lv)) { bootOfferEpoch = ep; if (!(st.connected && !bootSettled && performance.now() - bootT0 < 1500 && snapRequest())) settleBoot(lv); } else settleBoot('');
+        }
         if (st.role === 'client' && lv && lv === st.followedLevel && ep > 0 && ep < st.followedEpoch) {
           st.followedEpoch = 0;
         }
         const boxFlags = box ? (M().HEAPU32[(box + O.txFlags) >>> 2] & COOP_F_MASK) : 0;
         const ffFlags = window.MPFF?.read?.()?.flags || 0;
         midLevelAtWelcome = !!((st.localFlags | boxFlags | ffFlags) & 1);
-        if (st.role === 'client' && lv && !st.followedLevel && !initialSyncDone && ep <= 1 && !midLevelAtWelcome && (st.level === lv || (!st.level && bootLevel === lv))) {
+        if (!startInPageSnap && st.role === 'client' && lv && !st.followedLevel && !initialSyncDone && ep <= 1 && !midLevelAtWelcome && (st.level === lv || (!st.level && bootLevel === lv))) {
           st.followedLevel = lv;
           st.followedEpoch = ep;
           initialSyncDone = true;
@@ -552,6 +754,9 @@
         if (st.role === 'client') {
           if (st.connected) { clearTimeout(hostGoneTimer); hostGoneTimer = 0; }
           else armHostGoneTimer();
+        }
+        if (startInPageSnap) {
+          if (!(st.connected && snapRequest())) finishInPageJoin(null);
         }
         break;
       }
@@ -577,6 +782,13 @@
       case 'PEER_LEFT': {
         const wasFollowInflight = st.linkState === LINK_STATE.FOLLOW_INFLIGHT;
         teardownP2p(false);
+        if (inPageJoin.active) {
+          inPageJoin.active = false;
+          inPageJoin.holdGen++;
+          clearInPageHoldTimer();
+          holdJoin(false);
+          snapSet('idle');
+        }
         st.connected = false;
         st.peerPos = null;
         st.peerDifficulty = -1;
@@ -743,8 +955,6 @@
   function syncMenuBridge() {
     if (!mbPtr) { mbPtr = findMenuBridge(); st.menuBridge = !!mbPtr; }
     if (!mbPtr) return;
-    // Drain any pending C-side toggle/F-key commands BEFORE writing JS state back so draw()/transition() never clobber C flips.
-    if (!pollingCmds) pollMenuCommands();
     if (mbPtr !== lastMbPtr) {
       lastMbPtr = mbPtr;
       lastMbScalarSig = '';
@@ -775,6 +985,9 @@
       Atomics.store(u, (mbPtr + MB.cheatsMask) >>> 2, cm);
       Atomics.store(u, (mbPtr + MB.effectiveCheats) >>> 2, ec);
     }
+    // Publish JS state before draining the C command ring. A C toggle racing this sync is then either
+    // consumed after these stores, or enqueued after them and cannot be overwritten by stale JS values.
+    if (!pollingCmds) pollMenuCommands();
     const textKey = `${rNum}|${connBit}|${prBit}|${lrBit}|${pubBit}|${shBit}|${cm}|${ec}|${st.linkState}|${room}|${peerSuggested}|${lobbyRefreshSeq}|${st.lobbies.length}`;
     const inPlay = !inGameMenu() && (st.localMode === 2 || st.localMode === 3 || st.engineState === 3);
     if (inPlay) {
@@ -841,7 +1054,7 @@
         const target = st.lobbies[arg];
         if (target?.room) joinRoom(target.room);
       } else if (type === MCMD.REFRESH_LOBBIES || type === MCMD.OPEN_LOBBIES) {
-        refreshLobbies(type === MCMD.REFRESH_LOBBIES, { background: type === MCMD.OPEN_LOBBIES });
+        refreshLobbies(type === MCMD.REFRESH_LOBBIES, type === MCMD.OPEN_LOBBIES ? { background: true, minMs: 1000 } : {});
       } else if (type === MCMD.JUMP_CHAPTER) {
         const lv = CHAPTER_LIST[arg];
         if (lv) {
@@ -913,8 +1126,6 @@
   // ---- High-level Drop-in API (zero page reload) ---------------------------------------------------------------------
   function cancelSoloReload() {
     soloReloadGen += 1;
-    soloReloadInflight = false;
-    pendingJoinCode = '';
     clearTimeout(soloReloadTimer);
     soloReloadTimer = 0;
   }
@@ -929,10 +1140,8 @@
     clearTimeout(soloReloadTimer);
     soloReloadTimer = 0;
     const gen = ++soloReloadGen;
-    soloReloadInflight = true;
     const retry = () => {
       if (gen !== soloReloadGen) return;
-      soloReloadInflight = false;
       if (!isRetry && !room) {
         soloReloadTimer = setTimeout(() => {
           soloReloadTimer = 0;
@@ -943,13 +1152,6 @@
     };
     const finish = ok => {
       if (gen !== soloReloadGen) return;
-      soloReloadInflight = false;
-      if (pendingJoinCode) {
-        const next = pendingJoinCode;
-        pendingJoinCode = '';
-        joinRoom(next);
-        return;
-      }
       if (!ok) retry();
     };
     const run = async () => {
@@ -959,6 +1161,7 @@
         await Promise.resolve(ff.send(['!@skipcomic'], 30000)).catch(() => false);
         if (gen !== soloReloadGen) return false;
       }
+      prefetchLevel(target);
       return !!(await Promise.resolve(ff.send(chapterJumpLines(target), 180000)));
     };
     run().then(finish, () => finish(false));
@@ -976,7 +1179,7 @@
     recomputeEffectiveCheats();
     syncUrlRoom(room);
     connect();
-    showCaption(st.isPublic ? `PUBLIC GAME ${room} OPEN` : `PRIVATE GAME ${room} OPEN`);
+    showCaption(st.isPublic ? `PUBLIC GAME ${room} OPEN` : `PRIVATE GAME ${room} OPEN`, 3200, false, true);
     syncMenuBridge();
     draw();
     return room;
@@ -984,13 +1187,13 @@
   function joinRoom(code) {
     const clean = cleanRoomCode(code);
     if (!clean) return false;
-    if (soloReloadInflight) {
-      pendingJoinCode = clean;
-      showCaption('FINISHING SOLO LOAD…', 3200, false, true);
-      return true;
-    }
+    lastSpecLevel = '';
+    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
+    hoverSpecLevel = '';
     cancelSoloReload();
+    cancelJumpBox();
     if (room && st.linkState !== LINK_STATE.OFF) leaveRoom(true, { reload: false });
+    prefetchLevel(st.lobbies.find(x => x && x.room === clean)?.level);   // a listed room's level: its download starts now, not at WELCOME
     room = clean;
     wantRole = 'client';
     strictJoin = true; // interactive join: reject empty/typo rooms immediately with 4004 instead of ghost waiting
@@ -1001,14 +1204,14 @@
     st.localReady = false;
     syncUrlRoom(room);
     connect();
-    showCaption(`JOINING ${room}...`);
+    showCaption(`JOINING ${room}...`, 3200, false, true);
     syncMenuBridge();
     draw();
     return true;
   }
   async function quickJoin() {
     if (room && st.linkState !== LINK_STATE.OFF) return false;
-    if (!st.lobbies.length) await refreshLobbies(false);
+    if (!st.lobbies.length || performance.now() - lastLobbyFetchMs > 1500) await refreshLobbies(false);
     if (room && st.linkState !== LINK_STATE.OFF) return false;
     const pick = st.lobbies.find(x => x && x.room && x.inGame && !isBannedRoom(x.room))
       || st.lobbies.find(x => x && x.room && !isBannedRoom(x.room));
@@ -1033,14 +1236,15 @@
     return true;
   }
   function leaveRoom(silent = false, opts = {}) {
-    pendingJoinCode = '';
     const was = room, wasRole = st.role, prevLevel = currentLiveLevel();
     if (wasRole === 'host' && ws?.readyState === 1 && !opts.skipHostEnd) {
       send('{"type":"host_end"}');
     }
     transition('LEAVE');
     if (wasRole === 'client' && prevLevel && opts.reload !== false && !silent) {
-      reloadSoloChapter(prevLevel);
+      // One second before the solo gm_init: a Join right after Leave (joinRoom -> cancelSoloReload) then skips a whole level load.
+      clearTimeout(soloReloadTimer);
+      soloReloadTimer = setTimeout(() => { soloReloadTimer = 0; if (!room) reloadSoloChapter(prevLevel); }, 1000);
       showCaption('LEFT CO-OP · LOADING SOLO', 3600, false, true);
     } else if (!silent && was) {
       showCaption(wasRole === 'host' ? 'CO-OP ENDED · PLAYING SOLO' : 'BACK TO SOLO', 3200, false, true);
@@ -1049,9 +1253,10 @@
   }
   async function refreshLobbies(announce = false, opts = {}) {
     const bg = !announce && !!opts.background;
+    const minMs = Number.isFinite(opts.minMs) ? opts.minMs : 3500;
     if (bg) {
       if (typeof document !== 'undefined' && document.hidden) return st.lobbies;
-      if (lobbyFetchInflight || performance.now() - lastLobbyFetchMs < 3500) return st.lobbies;
+      if (lobbyFetchInflight || performance.now() - lastLobbyFetchMs <= minMs) return st.lobbies;
     }
     const seq = ++lobbyRefreshSeq;
     lastLobbyFetchMs = performance.now();
@@ -1069,15 +1274,16 @@
         ? data.lobbies.filter(x => x && x.room && x.room !== room && !isBannedRoom(x.room))
         : [];
       mbTextStale = true;
-      if (announce) showCaption(st.lobbies.length ? `${st.lobbies.length} OPEN GAME${st.lobbies.length > 1 ? 'S' : ''}` : 'NO OPEN GAMES');
+      if (announce) showCaption(st.lobbies.length ? `${st.lobbies.length} OPEN GAME${st.lobbies.length > 1 ? 'S' : ''}` : 'NO OPEN GAMES', 3200, false, true);
     } catch {
       if (seq !== lobbyRefreshSeq) return st.lobbies;
-      if (announce) showCaption('CANNOT REACH LOBBY SERVER');
+      if (announce) showCaption('CANNOT REACH LOBBY SERVER', 3200, false, true);
     } finally {
       if (seq === lobbyRefreshSeq) lobbyFetchInflight = false;
     }
     syncMenuBridge();
     drawLobby();
+    maybeSpeculativePrefetch();
     return st.lobbies;
   }
   function chapterJumpLines(lv) {
@@ -1094,9 +1300,12 @@
   }
   async function jumpChapter(lv) {
     if (!validLevel(lv) || st.role === 'client' || hostJumpInflight) return false;
+    lastSpecLevel = '';
+    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
+    hoverSpecLevel = '';
     const ff = window.MPFF;
     if (!ff?.send) return false;
-    showCaption(`LOADING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase());
+    showCaption(`LOADING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 3200, false, true);
     const prevLevel = hostLevel, prevEpoch = hostLevelEpoch;
     if (st.role === 'host') {
       st.peerReady = false; // Ready is a per-chapter handshake
@@ -1164,7 +1373,8 @@
     on = !!on && st.role === 'client';
     if (on === joinHold) return;
     joinHold = on; joinHoldT0 = performance.now();
-    clearInterval(joinHoldTimer); joinHoldTimer = 0;
+    if (joinHoldTimer && typeof clearInterval === 'function') clearInterval(joinHoldTimer);
+    joinHoldTimer = 0;
     if (on) joinHoldTimer = setInterval(() => {
       if (performance.now() - joinHoldT0 > 600000) { st.holdJoin(false); return; }
       if (st.connected && ws?.readyState === 1) send('{"type":"active"}');
@@ -1534,51 +1744,95 @@
   const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
   const crc32 = u8 => { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
   const snapHdr = (kind, id) => { const b = new Uint8Array(HDR); b[0] = kind; b[1] = roleNum(); new DataView(b.buffer).setUint32(4, id, true); return b; };
+  async function transformRaw(u8, Ctor) {
+    if (typeof Ctor !== 'function' || !u8 || !u8.length) return null;
+    try {
+      const strm = new Ctor('deflate-raw');
+      const w = strm.writable.getWriter();
+      const writing = Promise.all([w.write(u8), w.close()]).catch(() => {});
+      const r = strm.readable.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { value, done } = await r.read();
+        if (done) break;
+        if (value && value.length) { chunks.push(value); total += value.length; }
+      }
+      await writing;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.length; }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  const deflateRaw = u8 => transformRaw(u8, typeof CompressionStream === 'function' ? CompressionStream : null);
+  const inflateRaw = u8 => transformRaw(u8, typeof DecompressionStream === 'function' ? DecompressionStream : null);
 
   // Client: ask the host for its world. false when the request could not leave (the caller boots without a save).
   function snapRequest() {
     if (ws?.readyState !== 1) return false;
     const id = (snap.id + 1) >>> 0 || 1;
-    if (!send(snapHdr(K_SNAPREQ, id))) return false;
-    snapSet('requested', { id, t0: performance.now(), first: snap.first || performance.now(), count: 0, len: 0, crc: 0, got: 0, parts: [], save: null });
+    const h = snapHdr(K_SNAPREQ, id);
+    if (typeof DecompressionStream === 'function') new DataView(h.buffer).setUint16(2, 1, true);
+    if (!send(h)) return false;
+    snapSet('requested', { id, t0: performance.now(), first: snap.first || performance.now(), count: 0, len: 0, crc: 0, got: 0, parts: [], save: null, compressed: false });
     return true;
   }
   function snapRx(pk, dv) {
     if (st.role !== 'client' || (snap.state !== 'requested' && snap.state !== 'receiving') || pk.length < HDR) return;
     if (dv.getUint32(4, true) !== snap.id) return;
     const count = dv.getUint16(2, true), idx = dv.getUint32(8, true), len = dv.getUint32(12, true), crc = dv.getUint32(16, true);
-    const fail = () => { snapSet('failed'); settleBoot(st.peerLevel); };   // the page boots the host's level without the save
+    const fail = () => { snapSet('failed'); if (inPageJoin.active) finishInPageJoin(null); else settleBoot(st.peerLevel); };   // fall back to loading chapter without the save
     if (!count) {      // cannot. idx 1 = busy: ask again; a host of an older build sends 0
-      if (idx !== 1 || bootSettled || performance.now() - snap.first >= SNAP_BUSY_MS) return fail();
+      const waiting = !bootSettled || inPageJoin.active;
+      const maxBusy = inPageJoin.active ? INPAGE_BUSY_MS : SNAP_BUSY_MS;
+      if (idx !== 1 || !waiting || performance.now() - snap.first >= maxBusy) return fail();
       snapSet('busy', { t0: performance.now() });
-      setTimeout(() => { if (snap.state === 'busy' && !bootSettled && !snapRequest()) fail(); }, 1500);
+      setTimeout(() => { if (snap.state === 'busy' && (!bootSettled || inPageJoin.active) && !snapRequest()) fail(); }, 600);
       return;
     }
     if (snap.state === 'requested') {
       if (!len || len > SNAP_MAX || count !== Math.ceil(len / SNAP_CHUNK)) return fail();
-      snapSet('receiving', { count, len, crc, got: 0, parts: new Array(count) });
+      snapSet('receiving', { count, len, crc, got: 0, parts: new Array(count), compressed: !!(pk[1] & 0x80) });
     } else if (count !== snap.count || len !== snap.len || crc !== snap.crc) return fail();
     if (idx >= count || pk.length - HDR !== Math.min(SNAP_CHUNK, len - idx * SNAP_CHUNK)) return fail();
     if (snap.parts[idx]) return;
+    snap.t0 = performance.now();   // active transfer: keep deadline sliding as chunks arrive
     snap.parts[idx] = pk.slice(HDR);
     if (++snap.got < count) return;
     const blob = new Uint8Array(len);
     snap.parts.forEach((c, i) => blob.set(c, i * SNAP_CHUNK));
     if (crc32(blob) !== crc) return fail();
+    if (snap.compressed) {
+      const reqId = snap.id;
+      inflateRaw(blob).then(raw => {
+        if (snap.id !== reqId || snap.state !== 'receiving') return;
+        if (!raw || !raw.length || raw.length > SNAP_MAX) return fail();
+        snapSet('ready', { save: raw, parts: [] });
+        if (inPageJoin.active) finishInPageJoin(raw); else settleBoot(st.peerLevel);
+      }, () => {
+        if (snap.id === reqId && snap.state === 'receiving') fail();
+      });
+      return;
+    }
     snapSet('ready', { save: blob, parts: [] });
-    settleBoot(st.peerLevel);
+    if (inPageJoin.active) finishInPageJoin(blob); else settleBoot(st.peerLevel);
   }
 
   // Host: the bytes of the next slot-0 write, captured on their way to OPFS (Module.rnSave: host/files.c save_send). The original always
-  // runs, so the host's own autosave persists as before. Unwrappable (no rnSave: server saves) = cannot.
-  let snapServing = false, snapWaiter = null, snapServedAt = -1e9;   // one snapshot per 10 s: a peer cannot make the host autosave in a loop
+  // runs, so the host's own autosave persists as before (verified by tools/check_coop.mjs). Unwrappable (no rnSave: server saves) = cannot.
+  let snapServing = false, snapWaiter = null, snapServedAt = -1e9;   // 2 s capture cooldown + 3 s micro-cache
   function snapHook() {
     const m = M();
     if (!m || typeof m.rnSave !== 'function') return false;
     if (!m.rnSave.__snap) {
       const orig = m.rnSave;
       const wrap = function (method, rel, dir, body) {
-        if (snapWaiter && method === 'PUT' && !dir && body?.length && /(^|\/)savegame000\.mps$/i.test(rel)) { const w = snapWaiter; snapWaiter = null; w(new Uint8Array(body)); }
+        if (snapWaiter && method === 'PUT' && !dir && body?.length && /(^|\/)savegame000\.mps$/i.test(rel)) {
+          const w = snapWaiter; snapWaiter = null; w(new Uint8Array(body));
+        }
         return orig.apply(this, arguments);
       };
       wrap.__snap = true;
@@ -1592,38 +1846,62 @@
     if (!window.MPFF?.send || !snapHook()) return null;      // this page can never serve one
     if (!live) return 0;                                     // not now: a scene, a menu, a load
     const got = new Promise(r => { snapWaiter = r; });
-    const timer = new Promise(r => setTimeout(() => r(null), 3000));
+    const timer = new Promise(r => setTimeout(() => r(0), 3000));
     window.MPFF.send(['x_modeswitch->S_AutoSaveGame(database\\levels\\autosave\\P0L1.jpg);'], 3000).catch(() => {});   // exe 0x417ba0: slot 0, no HUD text, no save-limit use; the message takes the thumbnail path as the game's own scripts pass it (none: the host dies in DirectDrawError)
     const bytes = await Promise.race([got, timer]);
     snapWaiter = null;
     return bytes;
   }
-  async function snapServe(id) {
+  async function snapServe(id, clientFlags = 0) {
     if (st.role !== 'host' || !st.connected) return;
-    const reply = (count, idx, len, crc, payload) => {
+    const reply = (count, idx, len, crc, payload, hdrFlags = 0) => {
       const b = new Uint8Array(HDR + (payload ? payload.length : 0)); b.set(snapHdr(K_SNAP, id));
+      b[1] = roleNum() | hdrFlags;
       const dv = new DataView(b.buffer); dv.setUint16(2, count, true); dv.setUint32(8, idx, true); dv.setUint32(12, len, true); dv.setUint32(16, crc, true);
       if (payload) b.set(payload, HDR);
       return b;
     };
     const cannot = busy => { send(reply(0, busy ? 1 : 0, 0, 0), true); };      // idx 1: busy, ask again
-    if (snapServing || performance.now() - snapServedAt < 10000) return cannot(true);
+    if (snapServing) return cannot(true);
+    const now = performance.now();
+    const curLv = hostLevel || validLevel(window.MPFF?.read?.()?.level);
+    const curEp = hostLevelEpoch;
+    const cacheHit = !!(lastSnap.blob && now - lastSnap.at < 3000 && lastSnap.lv === curLv && lastSnap.ep === curEp);
+    if (!cacheHit && now - snapServedAt < 2000) return cannot(true);
     snapServing = true;
     try {
-      const blob = await snapTake();
-      if (blob === 0) return cannot(true);
-      if (!blob || !blob.length || blob.length > SNAP_MAX) return cannot();
-      snapServedAt = performance.now();   // the 10 s limit starts only with a save really taken and sent: a refusal (no live control yet) may be retried
-      const count = Math.ceil(blob.length / SNAP_CHUNK), crc = crc32(blob);
+      let blob;
+      if (cacheHit) {
+        blob = lastSnap.blob;
+      } else {
+        blob = await snapTake();
+        if (blob === 0) return cannot(true);
+        if (!blob || !blob.length || blob.length > SNAP_MAX) return cannot();
+        snapServedAt = performance.now();
+        lastSnap = { blob, gz: null, gzTried: false, lv: curLv, ep: curEp, at: snapServedAt };
+      }
+      let wire = blob, hdrFlags = 0;
+      if ((clientFlags & 1) && typeof CompressionStream === 'function') {
+        if (!lastSnap.gzTried && lastSnap.blob === blob) {
+          const gz = await deflateRaw(blob);
+          if (lastSnap.blob === blob) {
+            lastSnap.gzTried = true;
+            lastSnap.gz = (gz && gz.length < blob.length) ? gz : null;
+          }
+        }
+        const gz = lastSnap.blob === blob ? lastSnap.gz : await deflateRaw(blob);
+        if (gz && gz.length < blob.length) { wire = gz; hdrFlags = 0x80; }
+      }
+      const count = Math.ceil(wire.length / SNAP_CHUNK), crc = crc32(wire);
       let at = 0;
       await new Promise(done => {
-        // paced by the socket's own queue (never ~32 KiB queued); send() would drop these at 64 KiB, silently voiding the blob
+        // paced by the socket's own queue (never ~128 KiB queued); send() would drop these at 64 KiB, silently voiding the blob
         const pump = () => {
-          while (at < count && ws?.readyState === 1 && ws.bufferedAmount < 32768) {
-            send(reply(count, at, blob.length, crc, blob.subarray(at * SNAP_CHUNK, (at + 1) * SNAP_CHUNK)), true);
+          while (at < count && ws?.readyState === 1 && ws.bufferedAmount < 131072) {
+            send(reply(count, at, wire.length, crc, wire.subarray(at * SNAP_CHUNK, (at + 1) * SNAP_CHUNK), hdrFlags), true);
             at++;
           }
-          if (at < count && ws?.readyState === 1) setTimeout(pump, 20); else done();
+          if (at < count && ws?.readyState === 1) setTimeout(pump, 4); else done();
         };
         pump();
       });
@@ -1642,7 +1920,7 @@
       st.rttMs = Math.round(Math.min(1000, raw));
       return;
     }
-    if (kind === K_SNAPREQ) { snapServe(dv.getUint32(4, true)); return; }
+    if (kind === K_SNAPREQ) { snapServe(dv.getUint32(4, true), dv.getUint16(2, true)); return; }
     if (kind === K_SNAP) { snapRx(pk, dv); return; }
     if (kind !== K_STATE || pk.length < P_EN + PRESENCE || !st.connected) return;
     const fromRole = pk[1], pktSeq = dv.getUint32(4, true), pktEpoch = dv.getUint32(8, true);
@@ -1875,10 +2153,24 @@
 
   function tick() {
     pollMenuCommands();
+    updateMenuEnteredAt();
+    const menuVis = inGameMenu();
+    if (menuVis !== prevMenuVis) {
+      prevMenuVis = menuVis;
+      draw();
+    }
     if (!room) {
       if (!box) { box = findBox(); st.box = !!box; if (box) setHead(); }
       syncMenuBridge();
       return;
+    }
+    if (inPageJoin.active && (snap.state === 'requested' || snap.state === 'receiving' || snap.state === 'busy')) {
+      const refT = snap.state === 'busy' ? (snap.first || inPageJoin.t0) : (snap.t0 || inPageJoin.t0);
+      const limit = snap.state === 'busy' ? INPAGE_BUSY_MS : INPAGE_SNAP_WAIT_MS;
+      if (performance.now() - refT >= limit) {
+        snapSet('failed');
+        finishInPageJoin(null);
+      }
     }
     if (st.transport === 'p2p' && p2pLastRx > 0 && performance.now() - p2pLastRx > 1500) {
       teardownP2p(false);
@@ -1908,7 +2200,14 @@
         prevLocalYaw = st.localYaw;
         st.localDifficulty = dv.getInt32(P_EN + r.n * EN + 4, true);
         st.level = cstr(r.pk, P_LEVEL);
-        if (st.role === 'host') st.enemies = r.n;
+        if (st.role === 'host') {
+          st.enemies = r.n;
+          if ((st.localFlags & 8) && (lastSnap.blob || lastSnap.gz)) {
+            lastSnap.blob = null;
+            lastSnap.gz = null;
+            lastSnap.gzTried = false;
+          }
+        }
         if (st.role === 'client') {
           const deadNow = !!(st.localFlags & 8);
           if (deadNow) clientWasDead = true;
@@ -1945,7 +2244,7 @@
 
   function follow() {
     const ff = window.MPFF;
-    if (leaving || !ff?.read || !ff.module?.()) return;
+    if (leaving || inPageJoin.active || inPageLoadInflight || (!inPageJoin.active && joinHold && !initialSyncDone) || !ff?.read || !ff.module?.()) return;
     const s = ff.read();
     if (!s) return;
     // Catch-up guard: if Client landed in a graphic novel (mode 2) while Host is already in live gameplay (mode 3) on the same chapter, skip it.
@@ -1993,6 +2292,7 @@
     const lines = [`maxpayne_gamemode->gm_init(${lv});`];
     if (s.mode !== 3) lines.push('x_modeswitch->s_modeswitch(game);');
     lines.push('!@skipcomic', ...loadout);
+    prefetchLevel(lv);
     transition('FOLLOW_START', { gen, targetLevel: lv, targetEpoch: ep, kind: 'load' });
     ff.send(lines, 180000)
       .then(ok => {
@@ -2081,6 +2381,12 @@
     html[data-device="phone"] #coop-cap .cc-x,html[data-device="tablet"] #coop-cap .cc-x{min-width:44px;padding:0}
     html[data-device="phone"] #coop-cap input,html[data-device="tablet"] #coop-cap input{font-size:16px;min-height:44px;width:min(220px,46vw)}
 
+    /* Cheats on: stays up for as long as they are, so nobody plays a whole run with God Mode by accident. */
+    #coop-cheats{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));z-index:19;display:none;
+      padding:4px 8px 5px;background:#b5c0be;color:#10110f;border:2px solid #08090a;border-left:4px solid #c40000;box-shadow:2px 2px 0 #000;
+      font:800 11px/1.2 ${MONO};letter-spacing:.06em;text-transform:uppercase;pointer-events:none;user-select:none;-webkit-user-select:none}
+    #coop-cheats[data-show]{display:block}
+    html[data-device="phone"] #coop-cheats{font-size:9px;padding:3px 6px}
     #coop-hp{position:fixed;left:17%;bottom:max(12px,env(safe-area-inset-bottom));z-index:20;
       display:none;align-items:flex-end;gap:8px;pointer-events:none;user-select:none;-webkit-user-select:none;
       font:700 11px/1 "Barlow Condensed","Arial Narrow",sans-serif;letter-spacing:.11em;text-transform:uppercase;
@@ -2221,6 +2527,10 @@
     #coop-wp .cw-m.downed .cw-fill{background:#8a1a10}
     #coop-wp .cw-m.downed .cw-arrow{border-top-color:#8a1a10}
     #coop-wp .cw-m.off.downed .cw-arrow{border-top-color:transparent;border-left-color:#8a1a10}
+    #coop-wp .cw-m.hint .cw-lbl{background:#b5c0be;color:#10110f;border:2px solid #08090a;border-left:4px solid #c40000;box-shadow:2px 2px 0 #000;
+      font:800 12px/1.1 ${MONO};letter-spacing:.06em;padding:3px 7px}
+    #coop-wp .cw-m.hint .cw-arrow{border-top-color:#c40000}
+    #coop-wp .cw-m.hint.off .cw-arrow{border-top-color:transparent;border-left-color:#c40000}
     @media (prefers-reduced-motion:reduce){#coop-cap,#coop-hp .ch-fill,#coop-pill,#coop-pill button,#coop-lobby,#coop-lobby button,#coop-lobby .cl-row,#coop-cap input,#coop-cap button{transition:none}
       #coop-pill button:active,#coop-lobby button:active,#coop-cap button:active{transform:none}}
   `;
@@ -2232,6 +2542,25 @@
   cap.setAttribute('aria-live', 'polite');
   cap.innerHTML = '<span class="cc-txt"></span><span class="cc-act"></span>';
   const capTxt = cap.querySelector('.cc-txt'), capAct = cap.querySelector('.cc-act');
+
+  let cheatBadge = null;   // made on first use
+  const CHEAT_SHORT = ['God mode', 'All weapons', 'Ammo', 'Bullet time', 'Noclip'];
+  let lastBadge = '';
+  function drawCheats() {
+    const m = M(), g = m?._rn_gamestate_addr ? (m._rn_gamestate_addr() >>> 2) : 0;
+    const on = !!g && m.HEAPU32[g + 3] === 3 ? CHEAT_SHORT.filter((_, i) => st.effectiveCheats >> i & 1) : [];   // mode 3 = in a level
+    const text = on.length ? `Cheats: ${on.join(' · ')}` : '';
+    if (text === lastBadge) return;
+    lastBadge = text;
+    if (!cheatBadge) {
+      cheatBadge = document.createElement('div');
+      cheatBadge.id = 'coop-cheats';
+      cheatBadge.setAttribute('role', 'status');
+      document.body.appendChild(cheatBadge);
+    }
+    cheatBadge.textContent = text;
+    cheatBadge.toggleAttribute('data-show', !!text);
+  }
 
   const hpBar = document.createElement('div');
   hpBar.id = 'coop-hp';
@@ -2356,6 +2685,25 @@
   });
 
   wireOverlayIsolation(lobbyEl);
+  const scheduleHoverSpec = e => {
+    const row = e.target?.closest?.('.cl-row');
+    const lv = validLevel(row?.getAttribute?.('data-level') || row?.dataset?.level || '');
+    if (!lv || lv === lastSpecLevel) return;
+    if (hoverSpecTimer && hoverSpecLevel === lv) return;
+    clearTimeout(hoverSpecTimer);
+    hoverSpecLevel = lv;
+    hoverSpecTimer = setTimeout(() => {
+      hoverSpecTimer = 0;
+      hoverSpecLevel = '';
+      maybeSpeculativePrefetch(lv);
+    }, 150);
+  };
+  lobbyList.addEventListener('mouseover', scheduleHoverSpec);
+  lobbyList.addEventListener('focusin', scheduleHoverSpec);
+  lobbyList.addEventListener('mouseleave', () => {
+    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
+    hoverSpecLevel = '';
+  });
   lobbyEl.addEventListener('click', e => {
     e.stopPropagation();
     const btn = e.target?.closest?.('button');
@@ -2547,6 +2895,7 @@
   }
 
   function drawLobby() {
+    updateMenuEnteredAt();
     const bootVis = isBootVisible();
     const show = !room && st.linkState === LINK_STATE.OFF && inGameMenu() && !bootVis;
     if (!show) {
@@ -2583,16 +2932,19 @@
         lobbyList.innerHTML = list.map(item => {
           const ch = item.level ? chapterFull(item.level) : 'NO CHAPTER YET';
           const meta = (item.inGame ? 'PLAYING' : 'IN MENU') + (item.shareCheats ? ' · CHEATS' : '');
-          return `<div class="cl-row${item.inGame ? ' live' : ''}"><span class="cl-info"><span class="cl-ch">${escHtml(ch)}</span><span class="cl-meta">${escHtml(meta)}</span></span><button type="button" class="cl-join" data-room="${escHtml(item.room)}" aria-label="Join ${escHtml(ch)}">JOIN</button></div>`;
+          return `<div class="cl-row${item.inGame ? ' live' : ''}" data-level="${escHtml(item.level || '')}"><span class="cl-info"><span class="cl-ch">${escHtml(ch)}</span><span class="cl-meta">${escHtml(meta)}</span></span><button type="button" class="cl-join" data-room="${escHtml(item.room)}" aria-label="Join ${escHtml(ch)}">JOIN</button></div>`;
         }).join('');
       } else {
         lobbyList.innerHTML = '';
       }
     }
     if (lastLobbyShow !== true) { lobbyEl.setAttribute('data-show', ''); lastLobbyShow = true; }
+    maybeSpeculativePrefetch();
   }
 
   function draw() {
+    prevMenuVis = inGameMenu();
+    drawCheats();
     if (!room) {
       if (lastHpShow !== false) { hpBar.removeAttribute('data-show'); lastHpShow = false; }
       drawPill();
@@ -2689,35 +3041,14 @@
     }
   }
 
-  function hideWaypoint() {
-    st.waypoint.visible = false;
-    st.waypoint.offscreen = false;
-    st.waypoint.downed = false;
-    if (lastWpDisplay !== 'none') { wpM.style.display = 'none'; lastWpDisplay = 'none'; }
-  }
-
-  function updateWaypoint() {
-    if (!room || !st.connected || st.engineState !== 3) { hideWaypoint(); return; }
-    if (!readCam()) { hideWaypoint(); return; }
-    let px = 0, py = 0, pz = 0, distM = 0, hasPos = false;
-    const m = M();
-    if (typeof m?._rn_coop_hud_data === 'function') {
-      if (readHudData() && hudOut.valid === 1) {
-        px = hudPos[0]; py = hudPos[1]; pz = hudPos[2]; distM = hudOut.dist;
-        hasPos = Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz);
-      }
-    } else if (st.peerPos && st.localPos) {
-      px = st.peerPos[0]; py = st.peerPos[1]; pz = st.peerPos[2];
-      distM = Math.hypot(px - st.localPos[0], py - st.localPos[1], pz - st.localPos[2]);
-      hasPos = true;
-    }
-    if (!hasPos) { hideWaypoint(); return; }
-
-    const hy = py + 1.85;
-    const vcx = px * camV[0] + hy * camV[4] + pz * camV[8] + camV[12];
-    const vcy = px * camV[1] + hy * camV[5] + pz * camV[9] + camV[13];
-    const vcz = px * camV[2] + hy * camV[6] + pz * camV[10] + camV[14];
-    const vcw = px * camV[3] + hy * camV[7] + pz * camV[11] + camV[15];
+  // A point in the camera room's frame (host/coop.c cam_view) -> page pixels, clamped to the frame edge with the arrow angle
+  // when it is off screen. Shared by the partner marker and web/hint.js; null without a 3D camera.
+  function projectMarker(px, py, pz) {
+    if (!readCam()) return null;
+    const vcx = px * camV[0] + py * camV[4] + pz * camV[8] + camV[12];
+    const vcy = px * camV[1] + py * camV[5] + pz * camV[9] + camV[13];
+    const vcz = px * camV[2] + py * camV[6] + pz * camV[10] + camV[14];
+    const vcw = px * camV[3] + py * camV[7] + pz * camV[11] + camV[15];
     const cx = vcx * camP[0] + vcy * camP[4] + vcz * camP[8] + vcw * camP[12];
     const cy = vcx * camP[1] + vcy * camP[5] + vcz * camP[9] + vcw * camP[13];
     const cw = vcx * camP[3] + vcy * camP[7] + vcz * camP[11] + vcw * camP[15];
@@ -2727,7 +3058,7 @@
     let rectL = 0, rectT = 0, rectW = 0, rectH = 0, vpL = 0, vpT = 0, vpW = 0, vpH = 0;
     const r = cachedCanvasRect;
     if (canvasEl && r && r.width > 0 && r.height > 0) {
-      const bw = canvasEl.width || 0, bh = canvasEl.height || 0;
+      const bw = canvasEl.gameW || canvasEl.width || 0, bh = canvasEl.gameH || canvasEl.height || 0;
       if (bw > 0 && bh > 0) {
         const k = Math.min(r.width / bw, r.height / bh);
         rectW = bw * k; rectH = bh * k;
@@ -2743,16 +3074,6 @@
     }
     if (!rectW || !rectH) { rectW = window.innerWidth || 1280; rectH = window.innerHeight || 720; }
     if (!vpW || !vpH) { vpL = rectL; vpT = rectT; vpW = rectW; vpH = rectH; }
-    // Anchor desktop partner HUD inside Max Payne's own 4:3 HUD space just right of the Bullet Time hourglass + painkiller icon
-    // so it NEVER collides with Max's silhouette on 4:3, 16:10, 16:9, or ultrawide viewports.
-    if (!isMobile && rectW > 0 && rectH > 0) {
-      const innerW = Math.min(rectW, rectH * (4 / 3));
-      const innerL = rectL + (rectW - innerW) * 0.5;
-      const wantL = `${Math.round(innerL + innerW * 0.165)}px`;
-      const wantB = `${Math.max(12, Math.round((window.innerHeight || rectH) - (rectT + rectH)) + 12)}px`;
-      if (hpBar.style.left !== wantL) hpBar.style.left = wantL;
-      if (hpBar.style.bottom !== wantB) hpBar.style.bottom = wantB;
-    }
     const margin = isMobile ? 42 : 28, padTop = isMobile ? 48 : 28, padBot = isMobile ? 96 : 28;
     const minX = rectL + Math.min(margin, rectW * 0.25), maxX = rectL + rectW - Math.min(margin, rectW * 0.25);
     const minY = rectT + Math.min(padTop, rectH * 0.25), maxY = rectT + rectH - Math.min(padBot, rectH * 0.25);
@@ -2779,6 +3100,47 @@
       sx = midX + dx * t; sy = midY + dy * t;
       angleDeg = Math.atan2(dy, dx) * (180 / Math.PI);
     }
+
+    return { sx, sy, offscreen, angleDeg, rectL, rectT, rectW, rectH };
+  }
+
+  function hideWaypoint() {
+    st.waypoint.visible = false;
+    st.waypoint.offscreen = false;
+    st.waypoint.downed = false;
+    if (lastWpDisplay !== 'none') { wpM.style.display = 'none'; lastWpDisplay = 'none'; }
+  }
+
+  function updateWaypoint() {
+    if (!room || !st.connected || st.engineState !== 3) { hideWaypoint(); return; }
+    if (!readCam()) { hideWaypoint(); return; }
+    let px = 0, py = 0, pz = 0, distM = 0, hasPos = false;
+    const m = M();
+    if (typeof m?._rn_coop_hud_data === 'function') {
+      if (readHudData() && hudOut.valid === 1) {
+        px = hudPos[0]; py = hudPos[1]; pz = hudPos[2]; distM = hudOut.dist;
+        hasPos = Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz);
+      }
+    } else if (st.peerPos && st.localPos) {
+      px = st.peerPos[0]; py = st.peerPos[1]; pz = st.peerPos[2];
+      distM = Math.hypot(px - st.localPos[0], py - st.localPos[1], pz - st.localPos[2]);
+      hasPos = true;
+    }
+    if (!hasPos) { hideWaypoint(); return; }
+
+    const pr = projectMarker(px, py + 1.85, pz);
+    if (!pr) { hideWaypoint(); return; }
+    // Anchor desktop partner HUD inside Max Payne's own 4:3 HUD space just right of the Bullet Time hourglass + painkiller icon
+    // so it NEVER collides with Max's silhouette on 4:3, 16:10, 16:9, or ultrawide viewports.
+    if (!isMobile && pr.rectW > 0 && pr.rectH > 0) {
+      const innerW = Math.min(pr.rectW, pr.rectH * (4 / 3));
+      const innerL = pr.rectL + (pr.rectW - innerW) * 0.5;
+      const wantL = `${Math.round(innerL + innerW * 0.165)}px`;
+      const wantB = `${Math.max(12, Math.round((window.innerHeight || pr.rectH) - (pr.rectT + pr.rectH)) + 12)}px`;
+      if (hpBar.style.left !== wantL) hpBar.style.left = wantL;
+      if (hpBar.style.bottom !== wantB) hpBar.style.bottom = wantB;
+    }
+    const { sx, sy, offscreen, angleDeg } = pr;
 
     const downed = (st.peerFlags & 16) !== 0;
     const distRound = Math.max(0, Math.round(distM));
@@ -2842,6 +3204,32 @@
       wpRaf = requestAnimationFrame(wpLoop);
     }
   }
+
+  // Solo stuck hint (web/hint.js): the same projection, marker look and caption box as the partner marker, no second renderer.
+  function hudMarker(cls) {
+    const el = document.createElement('div');
+    el.className = 'cw-m ' + cls;
+    el.innerHTML = '<span class="cw-lbl"></span><i class="cw-arrow"></i>';
+    wpRoot.appendChild(el);
+    return { el, lbl: el.firstChild, arrow: el.lastChild, cls, key: '' };
+  }
+  function hudPlace(mk, pr, label) {
+    if (!pr) { if (mk.key !== 'none') { mk.el.style.display = 'none'; mk.key = 'none'; } return; }
+    const key = `${pr.sx.toFixed(1)},${pr.sy.toFixed(1)},${pr.offscreen ? pr.angleDeg.toFixed(1) : ''},${label}`;
+    if (key === mk.key) return;
+    mk.key = key;
+    mk.el.style.display = 'flex';
+    mk.el.className = `cw-m ${mk.cls}${pr.offscreen ? ' off' : ''}`;
+    mk.el.style.transform = `translate3d(${pr.sx.toFixed(1)}px,${pr.sy.toFixed(1)}px,0) translate(-50%,${pr.offscreen ? '-50%' : '-100%'})`;
+    mk.arrow.style.transform = pr.offscreen ? `rotate(${pr.angleDeg.toFixed(1)}deg)` : '';
+    if (mk.lbl.textContent !== label) mk.lbl.textContent = label;
+  }
+  window.MPHud = {
+    project: projectMarker, marker: hudMarker, place: hudPlace,
+    caption: (text, ms) => showCaption(text, ms),
+    uncaption: text => { if (!captionInteractive && capTxt.textContent === text) hideCaption(); },
+    downed: () => st.linkState === LINK_STATE.ACTIVE && (st.localFlags & 16) !== 0,
+  };
 
   const add = () => {
     document.body.appendChild(cap);

@@ -9,7 +9,7 @@ open http://127.0.0.1:5181/?debug=1
 ```
 
 - Level picker: the 25 ids of `web/level_hint.tsv`; reloads the page as `?level=<id>`.
-- god / all weapons / noclip: taps Backquote, Minus, Equal on the canvas, which `web/input.js` maps to the DIK codes the cheat menu listens for (`F3`, `F4`, `F6`; `host/cheats.c`).
+- god / all weapons / noclip: no keys. From the page, `window.__mpCoop.setCheat(i, true)` (0 god, 1 weapons, 2 ammo, 3 bullet time, 4 noclip); in a RN_JUMP list, `@cheats:<mask>` (`host/cheats.c`).
 - `RN_*` box + Reload: reopens the page as `?env=RN_A=1,RN_B=x` (comma-separated, each pair starts with `RN_`).
 - Other handy query flags: `?profile=full|medium|low|compact|ultralite` overrides the memory tier, `?nolauncher` skips the pre-game launcher, `?coop_p2p=0` forces WebSocket relay over WebRTC P2P, and `?telemetry=0` turns off the F7 overlay.
 - Live log: the last 60 lines of the page log, plus the page fps (the game's own fps is in `F7`).

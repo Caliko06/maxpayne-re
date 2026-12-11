@@ -90,9 +90,14 @@ _Static_assert(offsetof(CoopBox, session_id) == 16 && offsetof(CoopBox, tx_seq) 
 // box is shared with JS. tx is the game thread's private staging copy of box's TX block: coop_poll builds the whole frame
 // in tx (guest calls, spawn, teleports included) and publish_tx copies it into box inside the tx_seq critical section, so
 // tx_seq is odd for one memcpy instead of a whole frame of engine work (readTx in web/coop.js retries only 8 times).
+void files_prefetch_poll(void);    // host/files.c: the page's level prefetch requests, game thread
 static CoopBox box = {.magic = COOP_MAGIC, .version = COOP_VERSION}, rx, tx;
 static CoopEvent local_tx_evts[COOP_MAX_EVTS];
-static uint32_t p2, player_wrapper, scene, btns, pressed, rx_seen, last_session, evt_tx_seq, evt_rx_seen;
+static uint32_t p2, p2_owner, player_wrapper, scene, btns, pressed, rx_seen, last_session, evt_tx_seq, evt_rx_seen;
+static uint32_t evt_pub_seq; // evt_tx_seq as of the last publish_tx: slots above it have not reached box yet
+// Client join hold (coop_poll): the local Max held invulnerable (C+0x456) behind the join gate and its own byte.
+static uint32_t hold_ch;
+static uint8_t hold_saved;
 static float axes[2], yaw_delta, pitch_delta;
 static unsigned retargets, shots, hits, revives, rx_applied;
 static int shot_counter, moved, client_froze_ai, bt_pressed_prev, mobile_budget, p2_parked;
@@ -288,7 +293,21 @@ static uint32_t call(Ctx *c, uint32_t fn, uint32_t self, int count, const uint32
     return result;
 }
 
+// Damage events coalesce into an unpublished slot of the same (kind, target): a shotgun's 12 pellets on one enemy fill 1 of
+// the 8 ring slots instead of overwriting older events before JS sends them. A slot holds at most 100, the receiver's
+// per-event clamp (coop_poll EVT_PEER_DMG / EVT_ENEMY_DMG): the rest opens a new slot, so no damage is lost.
 static void emit_event(uint32_t kind, uint32_t target_id, float value) {
+    if (kind == EVT_ENEMY_DMG || kind == EVT_PEER_DMG) {
+        uint32_t first = evt_tx_seq > evt_pub_seq + COOP_MAX_EVTS ? evt_tx_seq - COOP_MAX_EVTS + 1 : evt_pub_seq + 1;
+        for (uint32_t s = first; s <= evt_tx_seq && value > 0; ++s) {
+            CoopEvent *e = &local_tx_evts[(s - 1) % COOP_MAX_EVTS];
+            if (e->seq != s || e->kind != kind || e->target_id != target_id || !(e->value < 100.f)) continue;
+            float add = fminf(value, 100.f - e->value);
+            e->value += add;
+            value -= add;
+        }
+        if (!(value > 0)) return;
+    }
     uint32_t seq = ++evt_tx_seq;
     CoopEvent *slot = &local_tx_evts[(seq - 1) % COOP_MAX_EVTS];
     slot->seq = seq;
@@ -300,7 +319,7 @@ static void emit_event(uint32_t kind, uint32_t target_id, float value) {
 static void reset_session_state(void) {
     rx_seen = 0;
     evt_rx_seen = 0;
-    evt_tx_seq = 0;
+    evt_tx_seq = evt_pub_seq = 0;
     bt_pressed_prev = 0;
     bt_hold_until = bt_retry_at = last_frame;
     bt_host_prev = -1;
@@ -340,9 +359,13 @@ void coop_vcall(Ctx *c, uint32_t target) {
     case 18: case 19: fpush(c, 0); break;                         // 0x4ceab0/0x4cead0
     case 20: result = !local_locked && !!(btns & USE); break;     // 0x4ceaf0
     case 21: result = !local_locked && !!(pressed & USE); break;  // 0x4ceb00
-    case 22: result = p2 ? get(c, p2 + 0x2a9) : 3; break;         // 0x4cec20: preferred weapon
-    case 23: fpush(c, yaw_delta); break;                          // 0x4cf2e0
-    case 24: fpush(c, pitch_delta); break;                        // 0x4cf2f0
+    case 22:                                                      // 0x4cec20: preferred weapon
+        // Downed local Max reads this table too (coop_revive_tick): keep its own weapon (C+0x2a9), never P2's.
+        if (local_locked) { uint32_t ch = player_wrapper ? get(c, player_wrapper + 8) : 0; result = ch ? get(c, ch + 0x2a9) : 3; }
+        else result = p2 ? get(c, p2 + 0x2a9) : 3;
+        break;
+    case 23: fpush(c, local_locked ? 0 : yaw_delta); break;       // 0x4cf2e0: downed camera stays put, not P2's aim
+    case 24: fpush(c, local_locked ? 0 : pitch_delta); break;     // 0x4cf2f0
     case 25: result = (local_locked ? c->r[ECX] : INPUT_OBJECT) + 0x21; break; // 0x4cf300
     case 5: case 26: case 27: case 32: case 33: case 37: case 39: case 40:
     case 42: case 43: case 44: case 48: args = 1; break;
@@ -403,7 +426,12 @@ static void follow_difficulty(Ctx *c, uint32_t gm, uint32_t ch, int32_t want) {
 // peers, and the Client's own enemy mirror lands from the Host's teleports (a fall) without anybody hurting it.
 void coop_damage_health(Ctx *c, uint32_t actor, float before, float requested, float after, const char *src, uint32_t mode, uint32_t via_hit, uint32_t attacker) {
     uint32_t role = __atomic_load_n(&box.role, __ATOMIC_ACQUIRE);
-    if (remote_health_depth || !isfinite(before) || !isfinite(requested) || !isfinite(after) || after >= before)
+    if (remote_health_depth || !isfinite(before) || !isfinite(requested) || !isfinite(after))
+        return;
+    // Client: a described enemy holds C+0x454 (enemy_freeze), so once at the .1 floor (0x6960b5) a hit leaves after == before;
+    // the hit is still real damage the Host must take (EVT_ENEMY_DMG carries before - requested).
+    int floored = role == CLIENT && via_hit && requested < before && span_ok(c, actor, CH_SPAN) && c->mem[actor + 0x454];
+    if (after >= before && !floored)
         return;
     uint32_t id = 0, local = player_wrapper ? get(c, player_wrapper + 8) : 0;
     const char *emit = "none";
@@ -457,6 +485,9 @@ static int give_weapon(Ctx *c, uint32_t actor, uint32_t weapon) {
     uint32_t arsenal = get(c, actor + 0x398);
     uint32_t pool = call(c, 0x729ed0, arsenal, 1, &weapon);
     if (!pool || c->halt || c->skipped) return 0;
+    // P2 only mirrors the partner's trigger; their ammo is counted on their machine. Pool +0xc = infinite (rea/map/loadout.md,
+    // host/gamestate.c inv_log), as C_SetInfiniteAmmo sets it, so the puppet never clicks dry while the partner still fires.
+    if (span_ok(c, pool, 0x1e)) c->mem[pool + 0xc] = 1;
     if (!(call(c, 0x748310, pool, 1, &weapon) & 0xff)) {
         call(c, 0x748370, pool, 2, (uint32_t[]){weapon, 1});
         call(c, 0x729bb0, arsenal, 2, (uint32_t[]){weapon, get(c, pool + 8)});
@@ -518,6 +549,29 @@ static uint32_t enemy_id(Ctx *c, uint32_t ch) {
     for (unsigned i = 0; i < 256 && c->mem[name + i]; ++i)
         hash = (hash ^ c->mem[name + i]) * 16777619u;
     return hash;
+}
+
+// 0x694ef0: X_Character's sweep against another character (self = ecx, other = the 3rd argument, ret 0x18, vtable
+// 0x7d59d0 slot 6): it shortens self's movement so the two spheres never overlap, and skips pairs with a dead one.
+// The two heroes pass through each other too: the Client loads the Host's save, so both can start on one spot and then
+// block each other (player report, 2026-12-10).
+int coop_hero_sweep(Ctx *c) {
+    uint32_t sp = c->r[ESP], self = c->r[ECX], other = ld(c, sp + 12, 4);
+    if (!p2 || !((self == p2 && other == p2_owner) || (self == p2_owner && other == p2))) return 0;
+    c->ret = ld(c, sp, 4);
+    c->r[ESP] += 4 + 0x18;
+    return 1;
+}
+
+// 0x695490: X_Character::collectContacts dispatch for a character collider. This is separate from the
+// movement sweep at 0x694ef0: its collector adds a P1/P2 contact to the manifold, whose later solver
+// separates the heroes even when their movement sweeps are skipped.
+int coop_hero_contact(Ctx *c) {
+    uint32_t sp = c->r[ESP], self = c->r[ECX], other = ld(c, sp + 8, 4);
+    if (!p2 || !((self == p2 && other == p2_owner) || (self == p2_owner && other == p2))) return 0;
+    c->ret = ld(c, sp, 4);
+    c->r[ESP] += 4 + 0x10;
+    return 1;
 }
 
 // 0x695eb0 entry (host/coop_dmg.c): should this hit be cancelled on this peer? Returns 1 to make the victim invulnerable for
@@ -611,22 +665,28 @@ static int portal_map(Ctx *c, uint32_t gm, uint32_t from_db, uint32_t to_db, con
 // Enemy pose through 0x642ed0 (__thiscall on C+0x1e: [ebp+8] room -> +0x60 = C+0x7e, [ebp+0xc] pos -> +0x54 = C+0x72,
 // [ebp+0x10] rot 3x3 -> +0x30 = C+0x4e, then dirty flags +0xb0/+0x88 and the listeners 0x64bfc0; capstone 0x642ed0..0x642f3c
 // and the Ghidra body agree). Unlike 0x6973a0 it neither lifts by the half-extent nor relinks the room: same room only.
-static void set_pose(Ctx *c, uint32_t ch, uint32_t room, const float pos[3], float yaw) {
-    float s = sinf(yaw), co = cosf(yaw);
-    const float rot[9] = {co, 0, -s, 0, 1, 0, s, 0, co};
+static void set_pose_rot(Ctx *c, uint32_t ch, uint32_t room, const float pos[3], const float rot[9]) {
     memcpy(c->mem + SCRATCH, pos, 12);
     memcpy(c->mem + SCRATCH + 12, rot, 36);
     call(c, 0x642ed0, ch + 0x1e, 3, (uint32_t[]){room, SCRATCH, SCRATCH + 12});
 }
 
+static void set_pose(Ctx *c, uint32_t ch, uint32_t room, const float pos[3], float yaw) {
+    float s = sinf(yaw), co = cosf(yaw);
+    const float rot[9] = {co, 0, -s, 0, 1, 0, s, 0, co};
+    set_pose_rot(c, ch, room, pos, rot);
+}
+
 static float wrap_angle(float a) { return atan2f(sinf(a), cosf(a)); }
 
-static float aim(Ctx *c, uint32_t ch, float yaw, float pitch) {
+// yaw/pitch deltas are radians per frame, read back unscaled by slots 23/24 (rea/map/look_move.md, player.md I+0x19/+0x1d):
+// a gain below 1 closes the error without overshoot, `lim` bounds one frame's turn.
+static float aim(Ctx *c, uint32_t ch, float yaw, float pitch, float gain, float lim) {
     float err = yaw - atan2f(ldf(c, ch + 0x66), ldf(c, ch + 0x6e));
     err = atan2f(sinf(err), cosf(err));
-    yaw_delta = fmaxf(-.12f, fminf(.12f, .35f * err));
+    yaw_delta = fmaxf(-lim, fminf(lim, gain * err));
     uint32_t view = get(c, ch + 0x498); // 0x6916d0
-    pitch_delta = view ? fmaxf(-.12f, fminf(.12f, .35f * (pitch - ldf(c, view + 0x20)))) : 0;
+    pitch_delta = view ? fmaxf(-lim, fminf(lim, gain * (pitch - ldf(c, view + 0x20)))) : 0;
     return fabsf(err);
 }
 
@@ -663,6 +723,39 @@ static unsigned drain_rx_events(CoopEvent out[COOP_MAX_EVTS]) {
     return n;
 }
 
+// Exact PlayerCamera View matrix for the page's markers (web/coop.js partner, web/hint.js stuck hint), in every role, Solo
+// included: e2_d3d8 leaves D3DTS_VIEW = I. GM+0x1074 -> +0x30 rot3x3, +0x54 pos, +0x60 room (rea/map/player.md). Returns the
+// camera's room (the frame of the view), or `own` when the camera has none.
+static uint32_t cam_view(Ctx *c, uint32_t gm, uint32_t own) {
+    uint32_t cam = gm ? get(c, gm + 0x1074) : 0, cam_room = own;
+    if (!span_ok(c, cam, 0x90)) return cam_room;
+    float R[9], cp[3];
+    memcpy(R, c->mem + cam + 0x30, sizeof R);
+    memcpy(cp, c->mem + cam + 0x54, sizeof cp);
+    uint32_t cr = get(c, cam + 0x60);
+    if (span_ok(c, cr, 16) && get(c, cr + 8)) cam_room = cr;
+    if (finite_vec(R, 9, 1.05f) && finite_vec(cp, 3, 1e5f)) {
+        float V[16] = {
+            R[0], R[3], R[6], 0,
+            R[1], R[4], R[7], 0,
+            R[2], R[5], R[8], 0,
+            -(cp[0] * R[0] + cp[1] * R[1] + cp[2] * R[2]),
+            -(cp[0] * R[3] + cp[1] * R[4] + cp[2] * R[5]),
+            -(cp[0] * R[6] + cp[1] * R[7] + cp[2] * R[8]),
+            1.f,
+        };
+        coop_cam_set_view(V);
+    }
+    return cam_room;
+}
+
+// End the join hold: give `live` (the current local Max, 0 when it is gone or another level's) its own C+0x456 back.
+// Every way out of the hold goes here (gate lifted, level change, !ready, co-op off), or the Max stays invulnerable in Solo.
+static void hold_release(Ctx *c, uint32_t live) {
+    if (hold_ch && hold_ch == live && span_ok(c, live, CH_SPAN)) c->mem[live + 0x456] = hold_saved;
+    hold_ch = 0;
+}
+
 void coop_poll(Ctx *c) {
     static int initialized;
     if (!initialized) {
@@ -675,13 +768,25 @@ void coop_poll(Ctx *c) {
                              !strcmp(mode, "client") ? CLIENT : 0, __ATOMIC_RELEASE);
     }
     menu_bridge_tick(c);
+    files_prefetch_poll();    // the page's level requests (host/files.c), on this thread in every role, Solo included
     uint32_t role = __atomic_load_n(&box.role, __ATOMIC_ACQUIRE);
     if (!role || role > LOCAL) {
         btns = pressed = 0;
         axes[0] = axes[1] = yaw_delta = pitch_delta = 0;
         box.state = tx.state = COOP_OFF; // one aligned word; JS shows it only as the HUD state
         coop_revive_off(c);   // co-op went off: the local input and health floor are the player's again (no-op when untracked)
+        if (hold_ch) {        // and its C+0x456, if co-op went off behind the join gate: only on the same level's live Max
+            uint32_t msh = get(c, 0x8a6338 + 0xc8), gmh = get(c, msh + 0x80);
+            uint32_t pwh = span_ok(c, gmh, GM_SPAN) ? get(c, gmh + 0x1080) : 0;
+            hold_release(c, pwh && pwh == player_wrapper ? get(c, pwh + 8) : 0);
+        }
         if (hud.valid) hud_publish(0, NULL, 0);
+        if (!c->halt && !c->skipped) {   // Solo: the view for web/hint.js
+            uint32_t m1, f1, fr1; int up1 = 0, ct1 = 0; const char *lv1 = "";
+            gamestate_view(&m1, &f1, &up1, &ct1, &lv1, &fr1);
+            uint32_t ms1 = get(c, 0x8a6338 + 0xc8), gm1 = get(c, ms1 + 0x80);
+            if (up1 && span_ok(c, gm1, GM_SPAN)) cam_view(c, gm1, 0);
+        }
         // Clean mid-level drop-out back to Solo: restore any client-frozen enemy AI, retarget enemies off P2, and park P2 once.
         if (client_froze_ai || p2 || last_session) {
             uint32_t ms = get(c, 0x8a6338 + 0xc8), gm = get(c, ms + 0x80);
@@ -743,6 +848,9 @@ void coop_poll(Ctx *c) {
         last_session = session_id;
         reset_session_state();
         prev_p1_room = 0;
+        // a new host or lobby behind the join gate (box.connected 2), even on this chapter: arrive next to the partner;
+        // never on a mid-play reconnect of the relay
+        if (role == CLIENT && __atomic_load_n(&box.connected, __ATOMIC_ACQUIRE) == 2) arrive_pending = 1;
     }
 
     uint32_t ms = get(c, 0x8a6338 + 0xc8), gm = get(c, ms + 0x80);
@@ -752,6 +860,7 @@ void coop_poll(Ctx *c) {
     int new_level = player_wrapper != wrapper || scene != world;
     if (new_level) arrive_pending = 1;
     if (new_level || !ready) {
+        hold_release(c, new_level ? 0 : ch); // a new level's Max may reuse the old address: never write the old byte into it
         p2 = 0;
         player_wrapper = wrapper;
         scene = world;
@@ -790,14 +899,11 @@ void coop_poll(Ctx *c) {
     int connected = link != 0, join_hold = link == 2;
     // Behind the join gate the player is not playing yet and takes no damage (C+0x456, C_SetInvulnerable 0x69a840: the health
     // write is skipped). part2_level3 two-peer run 2026-12-07: a joiner waiting at the level start burned down to .1 before JOIN.
-    static uint32_t hold_ch;
-    static uint8_t hold_saved;
     if (role == CLIENT && join_hold) {
-        if (hold_ch != ch) { hold_ch = ch; hold_saved = c->mem[ch + 0x456]; }
+        if (hold_ch != ch) { hold_release(c, ch); hold_ch = ch; hold_saved = c->mem[ch + 0x456]; }
         c->mem[ch + 0x456] = 1;
-    } else if (hold_ch) {
-        if (hold_ch == ch) c->mem[ch + 0x456] = hold_saved;
-        hold_ch = 0;
+    } else {
+        hold_release(c, ch);
     }
     peer_synced = role == LOCAL ||
         (connected && rx.rx_session == session_id && (rx.rx_flags & COOP_F_READY) &&
@@ -805,7 +911,7 @@ void coop_poll(Ctx *c) {
 
     if (role == CLIENT && peer_synced && mode == 3) follow_difficulty(c, gm, ch, rx.peer_difficulty);
     if (!p2 && mode == 3 && fade == 1 && control && peer_synced && allow_coop_level(level))
-        p2 = spawn(c, gm, ch);
+        p2 = spawn(c, gm, p2_owner = ch);
     if (c->halt || c->skipped) goto publish;
 
     // Arrival: a client joining a game in progress stands next to the partner, once per level object. Same gate as spawn().
@@ -1075,7 +1181,7 @@ void coop_poll(Ctx *c) {
             float error = 0;
             if (nearest) {
                 float x = target_pos[0] - pos[0], z = target_pos[2] - pos[2];
-                error = aim(c, p2, atan2f(x, z), atan2f(pos[1] - target_pos[1] + .15f, fmaxf(.3f, sqrtf(near_dist))));
+                error = aim(c, p2, atan2f(x, z), atan2f(pos[1] - target_pos[1] + .15f, fmaxf(.3f, sqrtf(near_dist))), .35f, .12f);
                 axes[0] = near_dist > 9 && error < .8f ? 1.f : 0.f;
             } else {
                 axes[0] = 1;
@@ -1107,10 +1213,13 @@ void coop_poll(Ctx *c) {
             uint32_t dest = find_room(c, gm, rx.peer_room);
             if (dest && finite_vec(rx.peer_pos, 3, 10000) && finite_vec(rx.peer_rot, 9, 1.01f)) {
                 // Net quality: P2 is simulated from the partner's axes, so it drifts from the partner's real position.
-                // Past 2 m (or another room) snap with the teleport call; inside that, close 30% of the horizontal gap per frame
-                // outside a 6 cm deadband by writing C+0x72/+0x7a (world position, rea/map/player.md) directly: 0x6973a0 lifts
-                // the character by its half-extent, so calling it every frame would climb. Was: teleport at >0.5 m (a 0.5 m jump).
-                float gap2 = distance2(pos, rx.peer_pos);
+                // Past 2 m (or another room) snap with the teleport call; inside that, close 30% of the 3D gap per frame
+                // outside a 6 cm deadband through 0x642ed0 (set_pose_rot: same room, no lift, sets the dirty flags and runs the
+                // listeners a raw C+0x72 write skipped), keeping P2's own rotation C+0x4e: 0x6973a0 lifts the character by its
+                // half-extent, so calling it every frame would climb. 3D, not 2D: on stairs, ledges and elevators the vertical
+                // gap alone stayed under the deadband and froze P2's y. rx.peer_pos already leads x/z by the one-way delay
+                // (web/coop.js lead()), so rx.peer_vel is not applied again here.
+                float gap2 = distance2_3d(pos, rx.peer_pos);
                 // 0x6973a0 (lines 70-85 of its Ghidra body) moves the character `lift` (0x658b50 radius + slack) along the
                 // matrix up row before 0x691180 writes it, so a teleported P2 stood ~1 m above the partner and every later snap
                 // stacked another lift (E2E: +1.02 m host, +1.97 m client). +0x76 is the same field the partner's y comes from: write it.
@@ -1118,12 +1227,14 @@ void coop_poll(Ctx *c) {
                     teleport(c, p2, dest, rx.peer_pos, rx.peer_rot);
                     stf(c, p2 + 0x76, rx.peer_pos[1]); /* 0x76 world y */
                 } else if (gap2 > .0036f) {
-                    stf(c, p2 + 0x72, pos[0] + .3f * (rx.peer_pos[0] - pos[0])); /* 0x72 world x */
-                    stf(c, p2 + 0x76, pos[1] + .3f * (rx.peer_pos[1] - pos[1])); /* 0x76 world y */
-                    stf(c, p2 + 0x7a, pos[2] + .3f * (rx.peer_pos[2] - pos[2])); /* 0x7a world z */
+                    float next[3], rot[9];
+                    for (int k = 0; k < 3; ++k) next[k] = pos[k] + .3f * (rx.peer_pos[k] - pos[k]);
+                    memcpy(rot, c->mem + p2 + 0x4e, sizeof rot); /* 0x4e rotation 3x3 */
+                    if (finite_vec(rot, 9, 1.01f)) set_pose_rot(c, p2, p2_room, next, rot);
                 }
+                if (c->halt || c->skipped) goto publish;
                 if (isfinite(rx.peer_pitch))
-                    aim(c, p2, atan2f(rx.peer_rot[6], rx.peer_rot[8]), fmaxf(-1.55f, fminf(1.55f, rx.peer_pitch)));
+                    aim(c, p2, atan2f(rx.peer_rot[6], rx.peer_rot[8]), fmaxf(-1.55f, fminf(1.55f, rx.peer_pitch)), .6f, .45f);
                 ++rx_applied;
                 const float *last = trail[(trail_n - 1) & 15];
                 if (!trail_n || trail_room[(trail_n - 1) & 15] != rx.peer_room || distance2(last, rx.peer_pos) > .0625f) {
@@ -1161,6 +1272,8 @@ void coop_poll(Ctx *c) {
             c->mem[p2 + 0x22c] = 0; // waiting for partner: park puppet out of collision and projectiles
             c->mem[p2 + 0x22d] = 0;
             c->mem[p2 + 0x454] = 1;
+            // P2 stays drawn while parked: rea/map has no verified render/visibility flag on X_Character (searched player.md,
+            // render.md, damage_path.md, coop.md, 2026-12-08), and hiding it by position is what broke below.
             // No per-frame world-y write (was stf(p2 + 0x76, -500) every frame, c5295a1): while it ran, the waiting peer's
             // GM+0xb4 pulsed 0->2->0 (load game) every ~150 ms and the game drew its loading screen (live trace 2026-12-07).
         }
@@ -1227,35 +1340,16 @@ publish:
         }
     }
     memcpy(tx.tx_evts, local_tx_evts, sizeof tx.tx_evts);
+    evt_pub_seq = evt_tx_seq;
     tx.stat_p2_ptr = p2;
     tx.stat_retargets = retargets;
     tx.stat_p2_shots = shots;
     tx.stat_p2_hits = hits;
     tx.stat_p2_revives = revives;
     tx.stat_rx_applied = rx_applied;
-    {   // Partner marker + exact PlayerCamera View matrix (GM+0x1074 -> +0x30 rot3x3, +0x54 pos, +0x60 room; player.md).
+    {   // Partner marker + exact PlayerCamera View matrix (cam_view).
         uint32_t own = ready && ch && gm ? get(c, ch + 0x7e) : 0;
-        uint32_t cam = ready && gm ? get(c, gm + 0x1074) : 0;
-        uint32_t cam_room = own;
-        if (span_ok(c, cam, 0x90)) {
-            float R[9], cp[3];
-            memcpy(R, c->mem + cam + 0x30, sizeof R);
-            memcpy(cp, c->mem + cam + 0x54, sizeof cp);
-            uint32_t cr = get(c, cam + 0x60);
-            if (span_ok(c, cr, 16) && get(c, cr + 8)) cam_room = cr;
-            if (finite_vec(R, 9, 1.05f) && finite_vec(cp, 3, 1e5f)) {
-                float V[16] = {
-                    R[0], R[3], R[6], 0,
-                    R[1], R[4], R[7], 0,
-                    R[2], R[5], R[8], 0,
-                    -(cp[0] * R[0] + cp[1] * R[1] + cp[2] * R[2]),
-                    -(cp[0] * R[3] + cp[1] * R[4] + cp[2] * R[5]),
-                    -(cp[0] * R[6] + cp[1] * R[7] + cp[2] * R[8]),
-                    1.f,
-                };
-                coop_cam_set_view(V);
-            }
-        }
+        uint32_t cam_room = cam_view(c, ready ? gm : 0, own);
         int synced = role == LOCAL ? p2 != 0 : peer_synced && mode == 3;
         float at[3] = {0}, at_own[3] = {0}, mine[3] = {0};
         int valid = 0, dist_ok = 0;

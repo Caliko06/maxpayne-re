@@ -74,12 +74,12 @@ WEAK int rn_ldb_import(Ctx *c) { (void)c; return 0; }
 WEAK int rn_map_readback(Ctx *c) { (void)c; return 0; }   // host/d3d8 stand-in: the lifted body is what difftest compares
 WEAK int rn_longjmp(Ctx *c) { (void)c; return 0; }
 WEAK int rn_cheats_key(Ctx *c) { (void)c; return 0; }
+WEAK int coop_hero_sweep(Ctx *c) { (void)c; return 0; }
 WEAK int rn_menu_item_select(Ctx *c) { (void)c; return 0; }
 WEAK int rn_menu_item_enabled(Ctx *c) { (void)c; return 0; }
 WEAK int rn_menu_set_toggle(Ctx *c) { (void)c; return 0; }
 WEAK int rn_menu_get_toggle(Ctx *c) { (void)c; return 0; }
 WEAK int rn_menu_submenu_enabled(Ctx *c) { (void)c; return 0; }
-void rn_cheats_game_key(Ctx *c) { (void)c; }
 // Co-op event hooks are disabled in randomized Unicorn function comparisons; E2E exercises the real host bridge.
 void coop_hit_begin(Ctx *c) { (void)c; }
 void coop_hit_end(Ctx *c) { (void)c; }

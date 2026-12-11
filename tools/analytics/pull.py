@@ -32,7 +32,7 @@ parse_iso = lambda s: dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(
 # always names WebGPU/OPFS, so it is not searched). One letter per class: the pages group by it.
 CLASSES = [
     ("E foreign extension", ("chrome-extension://", "moz-extension://", "safari-web-extension://", "window.ethereum")),
-    ("B no cross-origin isolation (COOP/COEP)", ("crossorigin", "sin aislamiento", "coop/coep", "sharedarraybuffer")),
+    ("B no cross-origin isolation (COOP/COEP)", ("crossorigin", "cross-origin isolated", "sin aislamiento", "coop/coep", "sharedarraybuffer")),
     ("C WASM out of memory", ("webassembly.memory", "could not allocate", "heapalloc", "out of memory")),
     ("F network / wasm fetch", ("wasm load", "failed to fetch", "networkerror", "load failed")),
     ("D GPU unsupported or lost", ("no graphics adapter", "device lost", "webgpu", "webgl")),

@@ -62,11 +62,12 @@
     }
     if (!ignoreCancel && ff.cancel) return false;
     const lv0 = read()?.level;
-    const chapterPick = lines.includes("!@skipcomic") && lines[0].includes("gm_init(");   // later lines wait for gm_init's level (jump.c want)
+    const chapterPick = lines.some(l => /(?:gm_init|s_loadgame|s_loadlastsavedgame)\(/i.test(l));   // later lines wait for the new level (jump.c want)
     const t = new TextEncoder().encode(lines.join('|')).subarray(0, 4095);
     M.HEAPU8.set(t, box * 4 + 20); M.HEAPU8[box * 4 + 20 + t.length] = 0;
     q = (u[box] + 1) >>> 0; Atomics.store(u, box, q);
-    for (const end = performance.now() + ms; performance.now() < end; await sleep(100)) {
+    const t0 = performance.now();
+    for (const end = t0 + ms; performance.now() < end; await sleep(performance.now() - t0 < 500 ? 16 : 50)) {
       if (Atomics.load(u, box + 1) === q) return true;
       const s = read();
       if ((!ignoreCancel && ff.cancel) || (!chapterPick && lv0 && s?.level && s.level !== lv0)) break;
@@ -429,5 +430,5 @@
       for (const l of c.levels) { if (l.chapter_title || l.title) TITLES[l.id] = l.chapter_title || l.title; if (l.cover?.path) COVERS[l.id] = (c.base || '/gamefile/') + l.cover.path; }
     } catch { /* no chapters: the rows show level ids */ }
   })();
-  window.MPFF = { start, run, autoplay, milestones, read, inControl, routeTotal: level => stepsOf(level).length, send, trigs, module: () => M, state: ff, ORDER, ready };   // send, trigs, module: the ghost tests
+  window.MPFF = { start, run, autoplay, milestones, read, inControl, routeTotal: level => stepsOf(level).length, route: level => ROUTES[level], send, trigs, module: () => M, state: ff, ORDER, ready };   // send, trigs, module: the ghost tests
 })();

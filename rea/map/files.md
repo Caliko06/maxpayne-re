@@ -222,6 +222,9 @@ Request state machine: +0xb4 pending (2 load, 3 save, 4 autosave), +0xb8 slot, +
 (0x7fffffff = unlimited). setPendingRequest 0x44be30, setPendingSlot 0x44bec0, set path 0x44bed0 (not in table), getSaveLimit 0x44c020.
 #25 loadGame 0x454230, #29 saveGame 0x454fa0; level FSM state 0x495630 (chunks 0, 0x13, 0x14), two bools 0x657950.
 Executor 0x451960 (not in table) runs the request.
+Runtime (web, RN_JUMPLOG, 2026-12-08): S_LoadGame(13) from live play in the same level reads +0xb4 = 2 right after the console
+send and 0 eight frames later; the level never reads down (GM+0x1074/+0x1080) at any input poll and the new player wrapper
+[GM+0x1080] comes back at the same address (15ed1058 -> 15ed1058). host/jump.c therefore waits on +0xb4, not on the wrapper.
 
 ##### Savegame config (script block "savegame"), parser 0x50cb10, ctor 0x50c890
 8 rs fields, 0x10 apart: +0 SaveScreen, +0x10 LoadHUDText, +0x20 SaveHUDText, +0x30 SaveLimitedHUDText,

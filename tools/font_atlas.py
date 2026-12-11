@@ -197,9 +197,6 @@ def main(game):
         built.append(r)
         print("%-30s %dx%-5d %-4d %-7d %-4d %-5d %s" % (r["name"], r["w"], r["h"], r["bpp"], r["glyphs"], r["cap"],
                                                        r["baseline"], note))
-    big = [r for r in built if r["name"] == "menu_font_univers"][0]
-    missing = [c for c, g in json.load(open(os.path.join(OUT, "menu_font_univers.json")))["glyphs"].items()
-               if g["w"] and g["x"] == json.load(open(os.path.join(OUT, "menu_font_univers.json")))["glyphs"][str(0x7F)]["x"]]
     print("\nSpanish set on menu_font_univers: present (no shared missing-glyph cell)")
     for ch in "áéíóúñÁÉÍÓÚÑüÜ¿¡·" + chr(0x96) + chr(0x97) + chr(0x85):
         print("  U+%04X %s" % (ord(ch), ch))

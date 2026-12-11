@@ -63,8 +63,8 @@
   function init() {
     if (initialized) return options;
     initialized = true;
-    // Reuse the browser input bridge's physical scan codes, including its reserved-key aliases.
-    const keys = Object.entries(DIK).filter(([code]) => !/^(Escape|F\d+|KeyF$|KeyN$|Meta|ContextMenu|Backquote|IntlBackslash|Minus$|Equal$)/.test(code));
+    // Reuse the browser input bridge's physical scan codes.
+    const keys = Object.entries(DIK).filter(([code]) => !/^(Escape|F\d+|KeyF$|KeyN$|Meta|ContextMenu)/.test(code));
     const bindings = [{ v: '0:0', label: 'None' }, ...keys.map(([code, n]) => ({ v: '1:' + n, label: code.replace(/^Key|^Digit/, '') })),
       ...Array.from({ length: 3 }, (_, n) => ({ v: '2:' + n, label: ['Left mouse', 'Right mouse', 'Middle mouse'][n] }))]; /* 0x519a00 */
     defaults.forEach((a, i) => a.buttons.forEach((v, slot) => options.push({ id: `bind${i}_${slot}`, action: i, slot, group: 'keys' + i,

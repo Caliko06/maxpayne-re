@@ -418,16 +418,23 @@ static uint32_t live_objs(void) { uint32_t n = 0; for (int k = 0; k < nobjs; k++
 // A recorded Set call (BeginStateBlock): handler, arguments, a host copy of what its pointer argument pointed to.
 typedef struct Rec { HostFn fn; uint32_t n, a[6]; int pidx; uint32_t bytes; } Rec;
 static uint32_t record(Ctx *c, HostFn fn, uint32_t n, int pidx, uint32_t bytes) {
-    if (dev.nrec == dev.caprec) dev.rec = realloc(dev.rec, sizeof(Rec) * (dev.caprec = dev.caprec ? 2 * dev.caprec : 64));
+    uint32_t d = 0;
+    if (pidx >= 0) {
+        if (!ARG(pidx)) return D3DERR_INVALIDCALL;
+        d = guest_alloc(bytes ? bytes : 4);
+        if (!d) return D3DERR_OUTOFVIDEOMEMORY;
+        memcpy(G(d), G(ARG(pidx)), bytes);
+    }
+    if (dev.nrec == dev.caprec) {
+        uint32_t cap = dev.caprec ? 2 * dev.caprec : 64;
+        Rec *nr = realloc(dev.rec, sizeof(Rec) * cap);
+        if (!nr) { if (d) guest_free(d); return D3DERR_OUTOFVIDEOMEMORY; }
+        dev.rec = nr; dev.caprec = cap;
+    }
     Rec *r = &dev.rec[dev.nrec++];
     r->fn = fn; r->n = n; r->pidx = pidx; r->bytes = bytes;
     for (uint32_t k = 0; k < n; k++) r->a[k] = ARG(k);
-    if (pidx >= 0) {
-        if (!r->a[pidx]) return D3DERR_INVALIDCALL;
-        uint32_t d = guest_alloc(bytes ? bytes : 4);
-        memcpy(G(d), G(r->a[pidx]), bytes);
-        r->a[pidx] = d;
-    }
+    if (pidx >= 0) r->a[pidx] = d;
     return D3D_OK;
 }
 #define REC(fn, n, pidx, bytes) do { if (dev.recording) return record(c, fn, n, pidx, bytes); } while (0)
@@ -540,7 +547,8 @@ static uint32_t IDirect3D8_CreateDevice(Ctx *c) {
 static uint32_t IDirect3DDevice8_TestCooperativeLevel(Ctx *c) { DEV(); return D3D_OK; }
 static uint32_t IDirect3DDevice8_GetAvailableTextureMem(Ctx *c) {
     DEV();
-    return (VRAM - vram_used + (1u << 19)) & ~((1u << 20) - 1);     // rounded to the nearest MB
+    uint32_t avail = vram_used < VRAM ? VRAM - vram_used : 0;
+    return (avail + (1u << 19)) & ~((1u << 20) - 1);     // rounded to the nearest MB
 }
 static uint32_t IDirect3DDevice8_ResourceManagerDiscardBytes(Ctx *c) { DEV(); return D3D_OK; }
 static uint32_t IDirect3DDevice8_GetDirect3D(Ctx *c) {
@@ -832,15 +840,28 @@ static uint32_t IDirect3DDevice8_GetMaterial(Ctx *c) { DEV(); if (!ARG(1)) retur
 // D3DLIGHT8 is 104 bytes: Type, Diffuse, Specular, Ambient (4 floats each), Position, Direction (3 each), Range,
 // Falloff, Attenuation0..2, Theta, Phi. Lights are indexed by any DWORD (see dev.light).
 static int light_slot(Ctx *c, uint32_t i, int make) {
-    for (uint32_t k = 0, h = i * 2654435761u >> 22; k < 1024; k++, h = (h + 1) & 1023) {
-        if (dev.light[h].set && dev.light[h].idx == i) return (int)h;
-        if (!dev.light[h].set) {
-            if (!make) return -1;
-            dev.light[h].idx = i; dev.light[h].set = 1; dev.light[h].on = 0;
-            return (int)h;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t k = 0, h = i * 2654435761u >> 22; k < 1024; k++, h = (h + 1) & 1023) {
+            if (dev.light[h].set && dev.light[h].idx == i) return (int)h;
+            if (!dev.light[h].set) {
+                if (!make) return -1;
+                dev.light[h].idx = i; dev.light[h].set = 1; dev.light[h].on = 0;
+                return (int)h;
+            }
+        }
+        if (!make || pass) break;
+        // Reclaim disabled lights from previous levels and rehash surviving enabled lights.
+        typeof(dev.light) tmp;
+        memcpy(tmp, dev.light, sizeof tmp);
+        memset(dev.light, 0, sizeof dev.light);
+        for (uint32_t k = 0; k < 1024; k++) {
+            if (!tmp[k].set || !tmp[k].on) continue;
+            uint32_t h = tmp[k].idx * 2654435761u >> 22;
+            while (dev.light[h].set) h = (h + 1) & 1023;
+            dev.light[h] = tmp[k];
         }
     }
-    if (make) rn_halt(c, "d3d8: more than 1024 lights");
+    if (make) rn_halt(c, "d3d8: more than 1024 active lights");
     return -1;
 }
 static uint32_t IDirect3DDevice8_SetLight(Ctx *c) {
@@ -1333,19 +1354,49 @@ static uint32_t IDirect3DDevice8_SetRenderTarget(Ctx *c) {
 
 // ---- vertex shaders, declarations ---------------------------------------------------------------
 // D3DVERTEXELEMENT9 lists for the backends: {WORD Stream, Offset; BYTE Type, Method, Usage, UsageIndex}.
+static uint32_t fnv1a(const void *p, size_t n, uint32_t h) {
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
+    return h ? h : 1u;
+}
 static uint32_t make_decl(Ctx *c, const uint8_t *el, uint32_t n) {
-    static struct { uint8_t el[8 * 17]; uint32_t n, k1; } cache[256];
-    static int ncache;
-    for (int k = 0; k < ncache; k++) if (cache[k].n == n && !memcmp(cache[k].el, el, 8 * n)) return cache[k].k1;
+    typedef struct { uint8_t el[8 * 17]; uint32_t n, k1, hash; } DeclEnt;
+    static DeclEnt *tab;
+    static uint32_t cap, count;
+    uint32_t h = fnv1a(el, 8u * n, 2166136261u ^ n);
+    if (tab) {
+        for (uint32_t s = h & (cap - 1); tab[s].k1; s = (s + 1) & (cap - 1))
+            if (tab[s].hash == h && tab[s].n == n && !memcmp(tab[s].el, el, 8u * n)) return tab[s].k1;
+    }
     if (!new_obj(c, I_SB)) return 0;        // a declaration is an object id the backends know (GPU_DECL), no COM object
     uint32_t k1 = idx(last) + 1;
     objs[k1 - 1].dead = 1;                  // not a state block token the game may use
     uint32_t *w = calloc(2 + 2 * n, 4);
+    if (!w) return 0;
     w[0] = k1; w[1] = n;
     memcpy(w + 2, el, 8u * n);
     gpu_cmd(GPU_DECL, (int)(2 + 2 * n), w);
     free(w);
-    if (ncache < 256) { memcpy(cache[ncache].el, el, 8 * n); cache[ncache].n = n; cache[ncache++].k1 = k1; }
+    if (!tab || count * 10 >= cap * 6) {
+        uint32_t ncap = cap ? cap * 2 : 512;
+        DeclEnt *nt = calloc(ncap, sizeof *nt);
+        if (nt) {
+            if (tab) {
+                for (uint32_t i = 0; i < cap; i++) if (tab[i].k1) {
+                    uint32_t s = tab[i].hash & (ncap - 1);
+                    while (nt[s].k1) s = (s + 1) & (ncap - 1);
+                    nt[s] = tab[i];
+                }
+                free(tab);
+            }
+            tab = nt; cap = ncap;
+        }
+    }
+    if (tab && count < cap - 1) {
+        uint32_t s = h & (cap - 1);
+        while (tab[s].k1) s = (s + 1) & (cap - 1);
+        memcpy(tab[s].el, el, 8u * n); tab[s].n = n; tab[s].k1 = k1; tab[s].hash = h; count++;
+    }
     return k1;
 }
 #define EL(type, usage, ui, size) do { uint8_t *e = el + 8 * ne++; e[0] = (uint8_t)stream; e[1] = 0; e[2] = (uint8_t)off; \
@@ -1412,7 +1463,9 @@ static uint32_t vsd_decl(Ctx *c, Obj *o, const uint32_t *t, int fixed, FfpVs *k)
         if (kind == 4) {
             uint32_t cnt = x >> 25 & 0xf, addr = x & 0x7f;
             if (o) {
-                o->cmem = realloc(o->cmem, 16u * (o->ncmem + cnt));
+                void *m = realloc(o->cmem, 16u * (o->ncmem + cnt));
+                if (!m) { rn_log("d3d8: out of memory, D3DVSD_CONST block dropped"); return 0; }
+                o->cmem = m;
                 if (!o->ncmem) o->cbase = addr;
                 if (addr != o->cbase + o->ncmem) { rn_halt(c, "d3d8: D3DVSD_CONST blocks not contiguous"); return 0; }
                 memcpy(o->cmem + o->ncmem, t + i + 1, 16u * cnt);
@@ -1431,17 +1484,20 @@ static uint32_t vsd_decl(Ctx *c, Obj *o, const uint32_t *t, int fixed, FfpVs *k)
 // A shader's tokens through the decoder, then GPU_SHADER (tokens and WGSL) for both backends. Returns its index + 1.
 static uint32_t shader_obj(Ctx *c, int iface, const uint32_t *tok, uint32_t n) {
     Sm1 *sm = calloc(1, sizeof *sm);
+    if (!sm) return 0;
     char err[128];
     if (sm1_decode(sm, tok, n, err, sizeof err)) { rn_halt(c, "d3d8: shader: %s", err); return 0; }
     if (!new_obj(c, iface)) return 0;
     Obj *o = last;
-    o->nblob = n;
-    o->blob = malloc(4u * n);
-    memcpy(o->blob, tok, 4u * n);
     o->sm = sm;
+    o->blob = malloc(4u * n);
+    if (!o->blob) { o->dead = 1; return 0; }   // never handed out (0: the caller fails the create)
+    o->nblob = n;
+    memcpy(o->blob, tok, 4u * n);
     char *wgsl = sm1_wgsl(sm);
-    uint32_t m = (uint32_t)strlen(wgsl), nw = 21 + n + (m + 4) / 4;
-    uint32_t *w = calloc(nw, 4);
+    uint32_t m = wgsl ? (uint32_t)strlen(wgsl) : 0, nw = 21 + n + (m + 4) / 4;
+    uint32_t *w = wgsl ? calloc(nw, 4) : NULL;
+    if (!w) { free(wgsl); o->dead = 1; return 0; }
     w[0] = idx(o) + 1; w[1] = iface == I_PS; w[2] = n; w[3] = m;
     for (int k = 0; k < 16; k++) if (sm->inputs >> k & 1) w[4 + k] = 1u << 31 | (uint32_t)sm->in_usage[k] << 8 | sm->in_index[k];
     w[20] = sm->tex_used;
@@ -1466,6 +1522,7 @@ static uint32_t IDirect3DDevice8_CreateVertexShader(Ctx *c) {
     while (ld(c, pd + 4 * nd, 4) != 0xffffffffu) if (++nd > 4096) return D3DERR_INVALIDCALL;
     nd++;
     uint32_t *vsd = malloc(4u * nd);
+    if (!vsd) return D3DERR_OUTOFVIDEOMEMORY;
     memcpy(vsd, G(pd), 4u * nd);
     uint32_t k1 = 0;
     if (pf) {
@@ -1474,22 +1531,26 @@ static uint32_t IDirect3DDevice8_CreateVertexShader(Ctx *c) {
         uint32_t n = ntok(f);
         if (f[0] >> 16 != 0xfffe || (f[0] & 0xffff) > 0x101) { free(vsd); return D3DERR_INVALIDCALL; }
         uint32_t *t = malloc(4u * (n + 3 * 17)), m = 0;
+        if (!t) { free(vsd); return D3DERR_OUTOFVIDEOMEMORY; }
         t[m++] = f[0];
         uint16_t seen = 0;
-        for (uint32_t i = 0; vsd[i] != 0xffffffffu; i++)
+        for (uint32_t i = 0; vsd[i] != 0xffffffffu; i++) {
+            if ((vsd[i] >> 29) == 4) { i += 4 * ((vsd[i] >> 25) & 0xf); continue; }
             if (vsd[i] >> 29 == 2 && !(vsd[i] >> 28 & 1)) {
-                uint32_t r = vsd[i] & 0xf;
-                if (seen >> r & 1) continue;
+                uint32_t r = vsd[i] & 0x1f;
+                if (r >= 16 || (seen >> r & 1)) continue;
                 seen |= (uint16_t)(1u << r);
                 t[m++] = OP_DCL; t[m++] = 0x80000000u | 5 | r << 16; t[m++] = 0x80000000u | 1u << 28 | 0xfu << 16 | r;
             }
+        }
         memcpy(t + m, f + 1, 4u * (n - 1));
         m += n - 1;
         k1 = shader_obj(c, I_VS, t, m);
         free(t);
         if (!k1) { free(vsd); return D3DERR_INVALIDCALL; }
         Obj *o = &objs[k1 - 1];
-        o->orig = malloc(4u * n); memcpy(o->orig, f, 4u * n); o->norig = n;
+        o->orig = malloc(4u * n);
+        if (o->orig) { memcpy(o->orig, f, 4u * n); o->norig = n; }   // NULL: GetVertexShaderFunction answers INVALIDCALL
         o->decl = vsd_decl(c, o, vsd, 0, NULL);
         if (rn_trace() || getenv("RN_VS")) { rn_log("d3d8 vertex shader %x:", k1); sm1_disasm(o->sm, disasm_line); }
     } else {
@@ -1654,9 +1715,14 @@ static uint32_t IDirect3DDevice8_GetTexture(Ctx *c) {
 
 // ---- fixed function: the vs/ps for the current state, cached by key ------------------------------
 static uint32_t ffp_cache(Ctx *c, int iface, const void *key, size_t n, uint32_t *(*gen)(const void *, uint32_t *, const char **)) {
-    static struct { int iface; uint8_t key[sizeof(FfpVs) > sizeof(FfpPs) ? sizeof(FfpVs) : sizeof(FfpPs)]; uint32_t k1; } cache[1024];
-    static int nc;
-    for (int k = 0; k < nc; k++) if (cache[k].iface == iface && !memcmp(cache[k].key, key, n)) return cache[k].k1;
+    typedef struct { int iface; uint8_t key[sizeof(FfpVs) > sizeof(FfpPs) ? sizeof(FfpVs) : sizeof(FfpPs)]; uint32_t k1, hash; } FfpEnt;
+    static FfpEnt *tab;
+    static uint32_t cap, count;
+    uint32_t h = fnv1a(key, n, 2166136261u ^ (uint32_t)iface);
+    if (tab) {
+        for (uint32_t s = h & (cap - 1); tab[s].k1; s = (s + 1) & (cap - 1))
+            if (tab[s].hash == h && tab[s].iface == iface && !memcmp(tab[s].key, key, n)) return tab[s].k1;
+    }
     uint32_t nt;
     const char *why = NULL;
     uint32_t *t = gen(key, &nt, &why);
@@ -1664,7 +1730,28 @@ static uint32_t ffp_cache(Ctx *c, int iface, const void *key, size_t n, uint32_t
     uint32_t k1 = shader_obj(c, iface, t, nt);
     if (k1 && getenv("RN_FFP")) { rn_log("d3d8 fixed-function %s %x:", iface == I_VS ? "vs" : "ps", k1); sm1_disasm(objs[k1 - 1].sm, disasm_line); }
     free(t);
-    if (k1 && nc < 1024) { cache[nc].iface = iface; memcpy(cache[nc].key, key, n); cache[nc++].k1 = k1; }
+    if (k1) {
+        if (!tab || count * 10 >= cap * 6) {
+            uint32_t ncap = cap ? cap * 2 : 2048;
+            FfpEnt *ntab = calloc(ncap, sizeof *ntab);
+            if (ntab) {
+                if (tab) {
+                    for (uint32_t i = 0; i < cap; i++) if (tab[i].k1) {
+                        uint32_t s = tab[i].hash & (ncap - 1);
+                        while (ntab[s].k1) s = (s + 1) & (ncap - 1);
+                        ntab[s] = tab[i];
+                    }
+                    free(tab);
+                }
+                tab = ntab; cap = ncap;
+            }
+        }
+        if (tab && count < cap - 1) {
+            uint32_t s = h & (cap - 1);
+            while (tab[s].k1) s = (s + 1) & (cap - 1);
+            tab[s].iface = iface; memcpy(tab[s].key, key, n); tab[s].k1 = k1; tab[s].hash = h; count++;
+        }
+    }
     return k1;
 }
 static uint32_t *gen_vs(const void *k, uint32_t *n, const char **why) { return ffp_vs(k, n, why); }
@@ -1797,7 +1884,7 @@ _Static_assert(FC_N == GPU_NVC, "fixed-function constants");
 typedef struct { uint32_t vs, ps, decl; uint16_t tex_used; } Bound;
 static int bind_draw(Ctx *c, Bound *b, GpuU *u) {
     FfpPs pk;
-    ffp_ps_state(&pk);
+    if (!dev.ps) ffp_ps_state(&pk);
     Obj *vso = (dev.vs & 1) ? vs_of(dev.vs) : NULL;
     if ((dev.vs & 1) && !vso) { rn_halt(c, "d3d8: draw with deleted vertex shader %x", dev.vs); return 0; }
     if (vso && vso->sm) {                                           // a programmable vertex shader
@@ -1961,9 +2048,11 @@ static uint32_t IDirect3DDevice8_EndStateBlock(Ctx *c) {
     DEV();
     if (!dev.recording || !ARG(1)) return D3DERR_INVALIDCALL;
     dev.recording = 0;
-    new_obj(c, I_SB);
+    Rec *rec = malloc(sizeof(Rec) * (dev.nrec ? dev.nrec : 1));
+    if (!rec) return D3DERR_OUTOFVIDEOMEMORY;
+    if (!new_obj(c, I_SB)) { free(rec); return D3DERR_OUTOFVIDEOMEMORY; }
     Obj *o = last;
-    o->rec = malloc(sizeof(Rec) * (dev.nrec ? dev.nrec : 1));
+    o->rec = rec;
     memcpy(o->rec, dev.rec, sizeof(Rec) * dev.nrec);
     o->nrec = dev.nrec;
     st(c, ARG(1), idx(o) + 1, 4);

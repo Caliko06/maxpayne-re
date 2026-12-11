@@ -338,30 +338,36 @@ static uint32_t QueryInterface_(Ctx *c) {
     return DSERR_NOINTERFACE;
 }
 static Obj *any_obj(Ctx *c) {
-    uint32_t k = ld(c, ARG(0) + 4, 4) - 1;
+    uint32_t k = ARG(0) ? ld(c, ARG(0) + 4, 4) - 1 : ~0u;
     if (k < (uint32_t)nobjs && objs[k].guest == ARG(0) && objs[k].iface >= 0) return &objs[k];
     rn_halt(c, "dsound: %08x is not a live object", ARG(0));
     return NULL;
 }
 static uint32_t AddRef_(Ctx *c) { Obj *o = any_obj(c); return o ? ++o->refs : 0; }
-// The last Release of a buffer stops it and frees its slot and data block (see Block pool); a 3D interface
-// releases its buffer with itself.
-static void release_slot(Obj *o) {                       // mx held
+// The last Release of a buffer stops it and frees its slot and data block (reused in pool[64] or freed via guest_free);
+// a 3D interface releases its buffer with itself.
+static void release_slot(Obj *o, uint32_t *to_free, int *nfree) {   // mx held
     if (--o->refs) return;
     int parent = o->parent;
     if (o->playing) play_end(o, E_RELEASED);
     o->playing = 0;
-    if (o->iface == I_BUF && !o->primary && o->data && !(o->flags & 0x80000000u) && npool < 64) pool[npool++] = (Block){o->data, o->size};
+    if (o->iface == I_BUF && !o->primary && o->data && !(o->flags & 0x80000000u)) {
+        if (npool < 64) pool[npool++] = (Block){o->data, o->size};
+        else if (*nfree < 4) to_free[(*nfree)++] = o->data;
+    }
     o->iface = -1;
-    if (parent >= 0 && objs[parent].iface >= 0) release_slot(&objs[parent]);
+    if (parent >= 0 && objs[parent].iface >= 0) release_slot(&objs[parent], to_free, nfree);
 }
 static uint32_t Release_(Ctx *c) {
     Obj *o = any_obj(c);
     if (!o || !o->refs) return 0;
+    uint32_t to_free[4];
+    int nfree = 0;
     pthread_mutex_lock(&mx);
     uint32_t r = o->refs - 1;
-    release_slot(o);
+    release_slot(o, to_free, &nfree);
     pthread_mutex_unlock(&mx);
+    for (int i = 0; i < nfree; i++) guest_free(to_free[i]);
     return r;
 }
 
@@ -442,8 +448,16 @@ static uint32_t at(const Obj *o, uint32_t frames, uint32_t a, int d) {
 }
 // 4-point, 3rd-order Hermite between frames a and a+1 (t in [0,1)); t = 0 gives frame a exactly.
 static float hermite(const Obj *o, uint32_t frames, uint32_t a, float t, int ch) {
-    float ym = sample(o, at(o, frames, a, -1), ch), y0 = sample(o, a, ch);
-    float y1 = sample(o, at(o, frames, a, 1), ch), y2 = sample(o, at(o, frames, a, 2), ch);
+    float ym, y0 = sample(o, a, ch), y1, y2;
+    if (a > 0 && a + 2 < frames) {
+        ym = sample(o, a - 1, ch);
+        y1 = sample(o, a + 1, ch);
+        y2 = sample(o, a + 2, ch);
+    } else {
+        ym = sample(o, at(o, frames, a, -1), ch);
+        y1 = sample(o, at(o, frames, a, 1), ch);
+        y2 = sample(o, at(o, frames, a, 2), ch);
+    }
     float c1 = 0.5f * (y1 - ym), c2 = ym - 2.5f * y0 + 2 * y1 - 0.5f * y2, c3 = 0.5f * (y2 - ym) + 1.5f * (y0 - y1);
     return ((c3 * t + c2) * t + c1) * t + y0;
 }
@@ -888,7 +902,7 @@ static uint32_t IDirectSoundBuffer_Play(Ctx *c) {
     SELF(I_BUF);
     uint32_t flags = ARG(3);
     if (o->primary && !(flags & 1)) return DSERR_INVALIDPARAM;
-    int cue = o->primary ? 0 : cue_of_buffer(c, ARG(0));
+    int cue = (soundlog() && !o->primary) ? cue_of_buffer(c, ARG(0)) : 0;
     pthread_mutex_lock(&mx);
     if (!o->primary) {
         acct.plays++;
@@ -966,6 +980,7 @@ static uint32_t vt_ticks, vt_full;
 static float gfl(Ctx *c, uint32_t a) { float f; memcpy(&f, G(a), 4); return f; }
 static uint8_t vwhy[VN];                // one line per name, the first time it is seen without a voice
 static void sound_virtual(Ctx *c) {
+    if (!soundlog()) return;
     uint32_t b = ld(c, 0x10315974, 4), e = ld(c, 0x10315978, 4), voices = ld(c, 0x10315020, 4), used = 0;
     if (b < LOW || e < b || e - b > 4096 || e > c->memsz) return;
     vt_ticks++;
@@ -988,7 +1003,8 @@ static void sound_virtual(Ctx *c) {
             pthread_mutex_unlock(&mx);
         } else {
             vt[j].virt++;
-            if (!vwhy[j]++) {                     // one line per name: audibility, 3D and distance
+            if (!vwhy[j]) {                        // one line per name: audibility, 3D and distance
+                vwhy[j] = 1;
                 uint32_t aud = ld(c, s + 0x13e, 1), is3d = ld(c, s + 0x147, 1);
                 float d = 0, hot = 0, fall = 0;
                 if (is3d) {                             // S_SoundOmni: hotspot +0x149, falloff +0x14d, position +0x151

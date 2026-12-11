@@ -859,6 +859,13 @@ async function checkWebCoopHarness() {
   }
 
   // (a) Wrong ABI version rejected cleanly.
+  // Cheats are for one visit: a saved God Mode is not read back and nothing writes it.
+  const stored = { 'mp.coop.prefs': JSON.stringify({ v: 2, cheatsMask: 31 }) };
+  const again = makePeer('?x=1', { localStorage: { getItem: k => stored[k] ?? null, setItem: (k, v) => { stored[k] = v; } } });
+  assert.equal(again.ctx.__mpCoop.cheatsMask, 0, 'a saved cheat mask came back after a reload');
+  again.ctx.__mpCoop.setCheat(0, true);
+  assert.equal(again.ctx.__mpCoop.cheatsMask, 1, 'setCheat did not turn God Mode on');
+  assert(!stored['mp.coop.prefs'].includes('cheatsMask'), 'co-op prefs stored the cheats');
   const bad = makePeer('?coop=VTEST');
   bad.HEAPU32[(bad.BASE + 4) >>> 2] = 99;
   bad.tick();
@@ -1526,7 +1533,18 @@ async function checkWebCoopHarness() {
   const lvCli = makePeer('?coop=LEAVE1&coop_role=client'); // mid-level by default (ffLevel=part1_level1)
   lvCli.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: '' });
   lvCli.ctx.__mpCoop.leaveRoom();
+  assert.equal(lvCli.ffSends.length, 0, 'client leaveRoom sent the solo gm_init before its 1 s grace');
+  for (const fn of lvCli.timers.splice(0)) fn();
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
   assert(lvCli.ffSends.length === 1 && lvCli.ffSends[0][0].includes('gm_init(part1_level1)'), 'client leaveRoom did not reload the chapter solo');
+  // Leave then Join inside the grace: no solo gm_init (the rejoin's in-place S_LoadGame would wait behind a whole level load).
+  const lvRj = makePeer('?coop=LEAVE3&coop_role=client');
+  lvRj.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: '' });
+  lvRj.ctx.__mpCoop.leaveRoom();
+  lvRj.ctx.__mpCoop.joinRoom('LEAVE3');
+  for (const fn of lvRj.timers.splice(0)) fn();
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(lvRj.ffSends.filter(l => l.some(x => /gm_init/.test(x))).length, 0, 'a Join inside the leave grace still reloaded the chapter solo');
   assert.equal(lvCli.cap._qMap['.cc-txt'].textContent, 'LEFT CO-OP · LOADING SOLO');
   const lvHost = makePeer('?coop=LEAVE2&coop_role=host');
   lvHost.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 2, level: '' });
@@ -1623,30 +1641,178 @@ async function checkWebCoopHarness() {
 
   let resSolo1 = null, resSolo2 = null;
   const calls1 = [], calls2 = [];
+  const JB_BASE = 9216;
   const ffWait1 = makePeer('?coop=WAIT1&coop_role=client', {
     ffSend: lines => { calls1.push(lines); return new Promise(r => { resSolo1 = r; }); },
   });
+  ffWait1.ctx.RN_M._rn_jump_box = () => JB_BASE;
+  Atomics.store(ffWait1.HEAPU32, JB_BASE >>> 2, 7); // active JumpBox seq=7
   ffWait1.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: '' });
   ffWait1.ctx.__mpCoop.leaveRoom();
+  for (const fn of ffWait1.timers.splice(0)) fn();   // past the 1 s leave grace: the solo reload is in flight
   assert.equal(calls1.length, 1, 'solo reload did not invoke MPFF.send');
   assert.equal(ffWait1.ctx.__mpCoop.joinRoom('NEXT1'), true);
-  assert.equal(ffWait1.sock().url.includes('WAIT1'), true, 'joinRoom opened NEXT1 before soloReloadInflight settled');
-  assert.equal(ffWait1.cap._qMap['.cc-txt'].textContent, 'FINISHING SOLO LOAD…');
+  assert(ffWait1.sock().url.includes('/ws/NEXT1'), 'joinRoom stalled instead of immediately switching to NEXT1');
+  assert.equal(Atomics.load(ffWait1.HEAPU32, (JB_BASE + 16) >>> 2), 7, 'joinRoom did not cancel active JumpBox batch');
+  assert.equal(ffWait1.cap._qMap['.cc-txt'].textContent, 'JOINING NEXT1...');
   resSolo1(true);
   await new Promise(r => setImmediate(r));
-  assert(ffWait1.sock().url.includes('/ws/NEXT1'), 'queued join did not auto-connect once soloReloadInflight resolved');
+  assert(ffWait1.sock().url.includes('/ws/NEXT1'), 'settled solo reload disturbed active NEXT1 join');
 
   const ffWait2 = makePeer('?coop=WAIT2&coop_role=client', {
     ffSend: lines => { calls2.push(lines); return new Promise(r => { resSolo2 = r; }); },
   });
   ffWait2.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: '' });
   ffWait2.ctx.__mpCoop.leaveRoom();
+  for (const fn of ffWait2.timers.splice(0)) fn();   // past the 1 s leave grace: the solo reload is in flight
   assert.equal(calls2.length, 1);
   ffWait2.ctx.__mpCoop.joinRoom('ABORT1');
+  assert(ffWait2.sock().url.includes('/ws/ABORT1'), 'joinRoom did not connect ABORT1 immediately');
   ffWait2.ctx.__mpCoop.leaveRoom(true);
   resSolo2(true);
   await new Promise(r => setImmediate(r));
-  assert(!ffWait2.sock().url.includes('ABORT1'), 'cancelled queued join still connected after soloReloadInflight resolved');
+  assert.equal(ffWait2.ctx.__mpCoop.room, '', 'cancelled join left stale room after soloReload resolved');
+
+  // (t2) Zero-reload in-page join + compressed K_SNAP + 3s host micro-cache + prefetchLevel + menu captions.
+  {
+    const PREFETCH_BUF = 9472, SNAP_BUF = 9728;
+    const rawSave = new Uint8Array(6000);
+    for (let i = 0; i < rawSave.length; i++) rawSave[i] = (i & 63) < 48 ? 0x41 : (i & 255); // compressible
+    const mkInPlacePeer = (search, opts = {}) => {
+      const p = makePeer(search, opts);
+      p.ctx.CompressionStream = globalThis.CompressionStream;
+      p.ctx.DecompressionStream = globalThis.DecompressionStream;
+      p.staged = [];
+      p.prefetched = [];
+      p.ctx.RN_M._rn_snap_buf = len => (len <= 6400 ? SNAP_BUF : 0);
+      p.ctx.RN_M._rn_snap_stage = (slot, len) => { p.staged.push({ slot, bytes: p.HEAPU8.slice(SNAP_BUF, SNAP_BUF + len) }); return 0; };
+      p.ctx.RN_M._rn_prefetch_buf = () => PREFETCH_BUF;
+      p.ctx.RN_M._rn_prefetch_go = () => {
+        let s = '';
+        for (let i = 0; i < 64 && p.HEAPU8[PREFETCH_BUF + i]; i++) s += String.fromCharCode(p.HEAPU8[PREFETCH_BUF + i]);
+        p.prefetched.push(s);
+      };
+      return p;
+    };
+    const cHost = mkInPlacePeer('?coop=ZJOIN1&coop_role=host');
+    cHost.setFfLevel('part1_level2');
+    cHost.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 2 });
+    cHost.ctx.RN_M.rnSave = () => Promise.resolve();
+
+    const cCli = mkInPlacePeer('');
+    cCli.setGsMode(1); // inside native menu
+    cCli.setFfMode(1);
+    cCli.setFfLevel('');
+    cCli.ctx.__mpCoop.joinRoom('ZJOIN1');
+    assert.equal(cCli.cap._qMap['.cc-txt'].textContent, 'JOINING ZJOIN1...', 'joinRoom caption suppressed in menu');
+    cCli.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level2', levelEpoch: 2 });
+    assert.deepEqual(cCli.prefetched, ['part1_level2'], 'in-page WELCOME did not call prefetchLevel');
+    const req1 = cCli.sock().out.find(f => f instanceof Uint8Array && f[0] === 4);
+    assert(req1, 'in-page WELCOME did not send K_SNAPREQ');
+    assert.equal(new DataView(req1.buffer, req1.byteOffset).getUint16(2, true), 1, 'K_SNAPREQ did not advertise deflate-raw support');
+    // follow() must NOT race gm_init while K_SNAP is in flight!
+    cCli.setNow(5000); cCli.tick();
+    assert.equal(cCli.ffSends.length, 0, 'follow() raced gm_init during in-page K_SNAP');
+
+    // Host serves compressed K_SNAP.
+    const hostOut0 = cHost.sock().out.length;
+    cHost.sock().emitBin(req1);
+    await new Promise(r => setImmediate(r));
+    await cHost.ctx.RN_M.rnSave('PUT', 'Max Payne Savegames/savegame000.mps', 0, rawSave);
+    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    const zFrames = cHost.sock().out.slice(hostOut0).filter(f => f instanceof Uint8Array && f[0] === 5);
+    assert.equal(zFrames.length, 1, `expected compressed K_SNAP (1 chunk), got ${zFrames.length}`);
+    assert(zFrames[0].length - 20 < rawSave.length, 'compressed K_SNAP payload was not smaller than rawSave');
+    assert.equal(zFrames[0][1] & 0x80, 0x80, 'compressed K_SNAP did not set bit 0x80 in hdr[1]');
+
+    // Second K_SNAPREQ within 3s hits host micro-cache (0 extra S_AutoSaveGame calls!).
+    const saveCallsBefore = cHost.ffSends.length;
+    const req2 = req1.slice(); new DataView(req2.buffer).setUint32(4, 99, true);
+    const hostOut1 = cHost.sock().out.length;
+    cHost.setNow(2500);
+    cHost.sock().emitBin(req2);
+    for (let i = 0; i < 6; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(cHost.ffSends.length, saveCallsBefore, 'host micro-cache did not absorb 2nd K_SNAPREQ within 3s');
+    assert(cHost.sock().out.slice(hostOut1).some(f => f instanceof Uint8Array && f[0] === 5), 'cached K_SNAPREQ produced no K_SNAP reply');
+
+    // Deliver compressed chunks to client -> stages slot 13 in WASM RAM and sends S_LoadGame(13) without reload!
+    for (const f of zFrames) cCli.sock().emitBin(f);
+    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(cCli.staged.length, 1, 'in-page join did not stage snapshot into slot 13');
+    assert.equal(cCli.staged[0].slot, 13);
+    assert.deepEqual([...cCli.staged[0].bytes], [...rawSave], 'inflated snapshot bytes mismatch');
+    assert.equal(cCli.ffSends.length, 1, 'in-page join did not send S_LoadGame(13)');
+    assert(cCli.ffSends[0].includes('x_modeswitch->S_LoadGame(13);'), 'in-page join missing S_LoadGame(13)');
+    assert.equal(cCli.ctx.__mpCoop.followedLevel, 'part1_level2');
+    assert.equal(cCli.ctx.__mpCoop.followedEpoch, 2);
+
+    // Fallback: if host replies cannot (count=0, idx=0), in-page join cleanly falls back to follow() gm_init (no reload)!
+    const cFb = mkInPlacePeer('');
+    cFb.setFfMode(1); cFb.setFfLevel('');
+    cFb.ctx.__mpCoop.joinRoom('ZFB1');
+    cFb.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level3', levelEpoch: 1 });
+    const fbReq = cFb.sock().out.find(f => f instanceof Uint8Array && f[0] === 4);
+    const fbNo = new Uint8Array(20); fbNo[0] = 5; new DataView(fbNo.buffer).setUint32(4, new DataView(fbReq.buffer, fbReq.byteOffset).getUint32(4, true), true);
+    cFb.setNow(5000);
+    cFb.sock().emitBin(fbNo);
+    assert.equal(cFb.ffSends.length, 1, 'failed in-page snapshot did not fall back to follow() gm_init');
+    assert(cFb.ffSends[0][0].includes('gm_init(part1_level3)'), 'fallback did not gm_init(part1_level3)');
+
+    // Speculative menu pre-warming (as soon as the menu shows an open game, no dwell), the listed room's level at JOIN, safe stage
+    // try/catch fallback, host-death lastSnap clear, and cold-boot joinHold guard.
+    const specCli = mkInPlacePeer('', {
+      fetch: async () => ({ ok: true, json: async () => ({ ok: true, lobbies: [{ room: 'SPEC1', level: 'part2_level1', inGame: true }] }) }),
+    });
+    specCli.setGsMode(1); specCli.setFfMode(1); specCli.setFfLevel('');
+    specCli.setNow(1000); specCli.draw();
+    await new Promise(r => setImmediate(r));
+    specCli.setNow(1200); specCli.draw();
+    assert.deepEqual(specCli.prefetched, ['spec:part2_level1'], 'speculative prefetch did not fire spec:part2_level1 once the lobby list arrived');
+    specCli.ctx.__mpCoop.joinRoom('SPEC1');
+    assert.deepEqual(specCli.prefetched, ['spec:part2_level1', 'part2_level1'], 'JOIN on a listed room did not start its level at the click');
+    assert(specCli.coopLobbyEls['.cl-list'].innerHTML.includes('data-level="part2_level1"'), 'lobby row missing data-level attribute');
+
+    const badStage = mkInPlacePeer('');
+    badStage.setFfMode(1); badStage.setFfLevel('');
+    badStage.ctx.RN_M._rn_snap_stage = () => { throw new Error('oom'); };
+    badStage.ctx.__mpCoop.joinRoom('ZERR1');
+    badStage.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level4', levelEpoch: 1 });
+    const errReq = badStage.sock().out.find(f => f instanceof Uint8Array && f[0] === 4);
+    const errId = new DataView(errReq.buffer, errReq.byteOffset).getUint32(4, true);
+    const errFrames = zFrames.map(f => { const c = f.slice(); new DataView(c.buffer).setUint32(4, errId, true); return c; });
+    badStage.setNow(5000);
+    for (const f of errFrames) badStage.sock().emitBin(f);
+    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    assert(badStage.ffSends.length === 1 && badStage.ffSends[0][0].includes('gm_init(part1_level4)'), 'stage exception did not release joinHold and fall back to follow()');
+
+    // Host death (COOP_F_DEAD = 8) invalidates lastSnap micro-cache so next K_SNAPREQ recaptures.
+    const dvCH = new DataView(cHost.HEAPU8.buffer, cHost.BASE);
+    dvCH.setUint32(32, 3, true); dvCH.setUint32(36, 9, true); // READY | DEAD
+    cHost.HEAPU8.set(Buffer.from('part1_level2\0'), cHost.BASE + 1680);
+    cHost.tick();
+    dvCH.setUint32(36, 1, true); cHost.tick(); // alive again
+    const savesBeforeDeathReq = cHost.ffSends.length;
+    const req3 = req1.slice(); new DataView(req3.buffer).setUint32(4, 100, true);
+    cHost.setNow(3100); // >2s capture cooldown, still <3s micro-cache TTL
+    cHost.sock().emitBin(req3);
+    await new Promise(r => setImmediate(r));
+    assert.equal(cHost.ffSends.length, savesBeforeDeathReq + 1, 'host death did not invalidate lastSnap micro-cache');
+
+    // Cold-boot joinHold blocks follow() from racing a competing gm_init before initialSyncDone.
+    const coldHold = makePeer('?coop=HOLD1&coop_role=client');
+    coldHold.setFfMode(1); coldHold.setFfLevel('');
+    coldHold.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level5', levelEpoch: 2 });
+    coldHold.ctx.__mpCoop.holdJoin(true);
+    coldHold.setNow(5000); coldHold.tick();
+    assert.equal(coldHold.ffSends.length, 0, 'follow() raced gm_init while cold-boot joinHold was active');
+    coldHold.ctx.__mpCoop.holdJoin(false);
+    coldHold.setNow(5100); coldHold.tick();
+    assert.equal(coldHold.ffSends.length, 1, 'follow() did not run after joinHold released');
+
+    // web/ffwd.js chapterPick must cover S_LoadGame / S_LoadLastSavedGame so warm lobby switch never self-cancels.
+    const ffwdJS = readFileSync(join(ROOT, 'web/ffwd.js'), 'utf8');
+    assert(/gm_init\|s_loadgame\|s_loadlastsavedgame/i.test(ffwdJS), 'web/ffwd.js chapterPick missing s_loadgame guard');
+  }
 
   // (u) Host-abandon hardening: 4004 evicts dead lobby from st.lobbies; WELCOME(peers=1) arms hostGoneTimer;
   //     PEER_LEFT mid-load avoids redundant double gm_init; mode===2 solo reload skips comic before gm_init.
@@ -1799,13 +1965,7 @@ async function checkCheatWeaponsAndBootGuards() {
   assert(seenAmmo.length >= 13 && seenAmmo.includes('mp5'), 'host/cheats.c AMMO_WEAPONS[] incomplete');
   assert(!/\bcoltcommando\b/i.test(cheatsC.replace(/\/\/[^\n]*/g, '')), 'host/cheats.c code still references invalid weapon "coltcommando"');
 
-  // 2. Validate web/launcher-options.js WEAPONS/AMMO and web/loadout.js MP_LOADOUT against the same weaponid.h whitelist.
-  const loJS = readFileSync(join(ROOT, 'web/launcher-options.js'), 'utf8');
-  const mLoWep = loJS.match(/const WEAPONS\s*=\s*\[([\s\S]*?)\];/);
-  assert(mLoWep, 'could not extract WEAPONS from web/launcher-options.js');
-  for (const m of mLoWep[1].matchAll(/'([a-z0-9_]+)'/gi)) {
-    assert(VALID_WEAPONS.has(m[1].toLowerCase()), `web/launcher-options.js WEAPONS uses invalid weapon "${m[1]}"`);
-  }
+  // 2. web/loadout.js MP_LOADOUT against the same whitelist.
   const loadoutJS = readFileSync(join(ROOT, 'web/loadout.js'), 'utf8');
   const loadoutCtx = { window: {} };
   vm.runInNewContext(loadoutJS, loadoutCtx);
@@ -1892,10 +2052,12 @@ async function checkCheatWeaponsAndBootGuards() {
   console.log('PASS cheats weaponid.h whitelist (17 IDs), MessageBoxA single-line/window, ResizeObserver guard, OPFS ephemeral fallback & MPControls guard');
 }
 
-checkAbi();
-checkWiring();
-await checkNodeRelay();
-await checkWorkerDO();
-await checkWebCoopHarness();
-await checkCheatWeaponsAndBootGuards();
+// The relay check is socket waits (~1.5 s); the rest is CPU. Run them side by side.
+await Promise.all([checkNodeRelay(), (async () => {
+  checkAbi();
+  checkWiring();
+  await checkWorkerDO();
+  await checkWebCoopHarness();
+  await checkCheatWeaponsAndBootGuards();
+})()]);
 console.log('ALL COOP CONTRACTS PASSED');

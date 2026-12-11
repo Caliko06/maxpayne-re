@@ -100,7 +100,7 @@
     const t = ctx.currentTime + (o.delay || 0), src = ctx.createBufferSource(), g = ctx.createGain();
     src.buffer = buf; src.playbackRate.value = o.rate || 1;
     g.gain.value = dbv((o.db ?? 0) + (o.peak ? 0 : (NORM[name] || 0))) * (o.peak ? 1 / buf.peak : 1);
-    let tail = src, pan = null;
+    let pan = null;
     if (o.pan != null && ctx.createStereoPanner) { pan = ctx.createStereoPanner(); pan.pan.value = clamp(o.pan, -1, 1); }
     src.connect(g); g.connect(pan || bus[o.bus || 'sfx']); if (pan) pan.connect(bus[o.bus || 'sfx']);
     const dur = o.dur || (buf.duration - (o.offset || 0));

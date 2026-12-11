@@ -17,14 +17,6 @@ const DIK = {
   Home: 0xc7, ArrowUp: 0xc8, PageUp: 0xc9, ArrowLeft: 0xcb, ArrowRight: 0xcd, End: 0xcf, ArrowDown: 0xd0,
   PageDown: 0xd1, Insert: 0xd2, Delete: 0xd3, MetaLeft: 0xdb, MetaRight: 0xdc, ContextMenu: 0xdd,
 };
-// Cheats on one key without fn (a Mac keyboard sends F3/F4/F6 to Mission Control, Spotlight and Focus, never to the page):
-// the key left of 1 (º on a Spanish Mac, ` elsewhere; Chrome on Mac ISO reports it as IntlBackslash) sends F3 = god mode,
-// the key right of 0 (' on Spanish, - on US) sends F4 = all weapons, the next one (¡ / =) sends F6 = noclip; host/cheats.c
-// toggles them in a running level. The game binds none of these keys by default (web/launcher-controls.js seeds 0x4cb0b3..0x4cb2e9).
-DIK.IntlBackslash = DIK.Backquote = DIK.F3;
-DIK.Minus = DIK.F4;
-DIK.Equal = DIK.F6;
-
 // Pointer-lock / Esc FSM states (single writer: setLockState).
 const LOCK_FREE = 0;           // pointer unlocked, no synthetic Esc pending
 const LOCK_ACTIVE = 1;         // canvas holds pointer lock
@@ -169,12 +161,22 @@ function startInput(M, canvas, steerLog) {
       setLockState(LOCK_FREE);
   });
   canvas.addEventListener('mousemove', e => {
+    const locked = document.pointerLockElement === canvas;
+    if (locked) {
+      const mx = Number.isFinite(e.movementX) ? e.movementX : 0, my = Number.isFinite(e.movementY) ? e.movementY : 0;
+      remX += mx * MOUSE;
+      remY += my * MOUSE;
+      const ix = Math.trunc(remX), iy = Math.trunc(remY);
+      remX -= ix; remY -= iy;
+      if (ix) Atomics.add(H(), base + 2, ix);
+      if (iy) Atomics.add(H(), base + 3, iy);
+      return;
+    }
     const r = canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
-    const locked = document.pointerLockElement === canvas;
     // The 640x480 menus stay centered 4:3 inside the fitted buffer of any shape.
     const fit = Math.min(r.width / canvas.width, r.height / canvas.height), sh = canvas.height * fit, sw = Math.min(canvas.width * fit, sh * 4 / 3);
-    if (!locked && inMenu()) {                          // absolute: the pointer's place in the centered 4:3 box, 640x480 units
+    if (inMenu()) {                                     // absolute: the pointer's place in the centered 4:3 box, 640x480 units
       const x = (e.clientX - r.left - (r.width - sw) / 2) / sw * 640, y = (e.clientY - r.top - (r.height - sh) / 2) / sh * 480;
       if (!(sw > 0 && sh > 0)) return;
       Atomics.store(H(), base + 7, Math.round(Math.min(480, Math.max(0, y)) * 16));
@@ -183,7 +185,7 @@ function startInput(M, canvas, steerLog) {
       return;
     }
     const mx = Number.isFinite(e.movementX) ? e.movementX : 0, my = Number.isFinite(e.movementY) ? e.movementY : 0;
-    const sx = locked ? MOUSE : (sw > 0 ? 512 / sw : 0), sy = locked ? MOUSE : (sh > 0 ? 384 / sh : 0);
+    const sx = sw > 0 ? 512 / sw : 0, sy = sh > 0 ? 384 / sh : 0;
     remX += mx * sx;
     remY += my * sy;
     const ix = Math.trunc(remX), iy = Math.trunc(remY);
@@ -401,10 +403,13 @@ function startMenuPad(input) {
   window.addEventListener('blur', releasePad);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releasePad(); });
   document.body.appendChild(pad);
+  let lastShow = null;
   const syncPad = () => {
     const fs = document.getElementById('fsguide');
     const blocked = (fs && !fs.hidden) || !!document.querySelector('#coop-cap[data-interactive]');
     const show = input.mode() === 1 && !blocked;
+    if (show === lastShow) return;
+    lastShow = show;
     pad.toggleAttribute('data-show', show);
     pad.setAttribute('aria-hidden', String(!show));
     for (const b of buttons) b.tabIndex = show ? 0 : -1;

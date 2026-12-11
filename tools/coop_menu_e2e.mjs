@@ -3,7 +3,7 @@
 // Discovery never uses ?coop= invite links: strangers find the public room on the Main Menu (#coop-lobby + native
 // Co-op (N Open) via MenuBridge). Covers public-by-default hosting, strict zero gameplay bloat (no lobby/pill
 // overlays in live play), host Kick Partner (4003) + anti-rejoin ban (4005), voluntary Leave Game, rejoin via
-// Quick Join, F3 God Mode in co-op, and host End Co-op (4006 immediate split, < 8 s).
+// Quick Join, God Mode in co-op, and host End Co-op (4006 immediate split, < 8 s).
 // Usage: node tools/coop_menu_e2e.mjs [--game ~/Games/maxpayne-cc] [--port 5197] [--relay-port 5198]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -330,7 +330,11 @@ try {
   await sleep(400);
   await pressKey(A, 'ArrowDown');
   await pressKey(A, 'Enter');
-  await waitUntil(async () => (await gs(A))?.mode === 3 && (await coop(A))?.level === LV, `Host reached live ${LV} via Root Chapters`, 90000);
+  await waitUntil(async () => {
+    const g = await gs(A), c = await coop(A);
+    const idle = await A.page.evaluate(() => { const m = window.RN_M; if (!m?._rn_jump_box) return false; const b = m._rn_jump_box() >>> 2; return m.HEAPU32[b] === m.HEAPU32[b + 1]; });
+    return idle && g?.mode === 3 && ((g.flags >> 8) & 15) === 1 && (g.flags & 2) && c?.level === LV;
+  }, `Host reached live ${LV} via Root Chapters`, 90000);
   await sleep(1000);
   await assertNoBloat(A, 'hosting alone');
   await A.page.screenshot({ path: `${SHOTS}/01_host_play_clean.png` });
@@ -341,7 +345,7 @@ try {
   await B.page.evaluate(() => { window.__noReloadSentinel = 'ALIVE_B'; });
   const lobRowOk = async p => {
     const u = await ui(p);
-    return u.lobbyShow && u.rows.some(r => r.room === hostRoom && r.ch.includes('PART I · CH. 1') && r.meta.includes('PLAYING')) ? u : null;
+    return u.lobbyShow && u.rows.some(r => r.room === hostRoom && (r.ch.includes('PART I · CHAPTER 1') || r.ch.includes('PART I · CH. 1')) && r.meta.includes('PLAYING')) ? u : null;
   };
   await waitUntil(() => lobRowOk(B), `Stranger B #coop-lobby lists ${hostRoom} PART I · CH. 1 PLAYING`, 15000);
   await waitUntil(async () => { const mb = await menuBridgeRead(B); return mb?.lobbyCount === 1 && mb.statusText.includes('Quick Join'); }, 'Stranger B MenuBridge lobbyCount 1 + Quick Join', 10000);
@@ -476,19 +480,18 @@ try {
   assert.equal(aLeave.level, LV);
   console.log('  PASS leave: host stays (0 reloads), room reopens 1/2, C reloads Solo chapter and plays');
 
-  // ---- 5. Rejoin after voluntary leave + F3 God Mode + host End Co-op (4006 immediate split) ----
-  console.log('[5/5] C rejoins via Quick Join, F3 God Mode in co-op, host End Co-op -> 4006 split...');
+  // ---- 5. Rejoin after voluntary leave + God Mode + host End Co-op (4006 immediate split) ----
+  console.log('[5/5] C rejoins via Quick Join, God Mode in co-op, host End Co-op -> 4006 split...');
   await C.page.evaluate(async () => { await window.__mpCoop.refreshLobbies(false); return window.__mpCoop.quickJoin(); });
   await syncedPair(A, C, LV, `Phone C rejoined host ${hostRoom} via Quick Join`);
   assert.equal((await coop(C)).room, hostRoom, 'Quick Join picked the wrong room');
   await keepActive(C);
-  await A.page.click('#screen');
-  await pressKey(A, 'F3');
-  await waitUntil(async () => ((await coop(A))?.effectiveCheats & 1) === 1, 'F3 did not toggle God Mode ON in co-op', 5000);
-  await pressKey(A, 'F3');
-  await waitUntil(async () => ((await coop(A))?.effectiveCheats & 1) === 0, 'F3 did not toggle God Mode OFF in co-op', 5000);
+  await A.page.evaluate(() => window.__mpCoop.setCheat(0, true));
+  await waitUntil(async () => ((await coop(A))?.effectiveCheats & 1) === 1, 'the Cheats toggle did not toggle God Mode ON in co-op', 5000);
+  await A.page.evaluate(() => window.__mpCoop.setCheat(0, false));
+  await waitUntil(async () => ((await coop(A))?.effectiveCheats & 1) === 0, 'the Cheats toggle did not toggle God Mode OFF in co-op', 5000);
   assert.equal((await coop(A)).localFlags & 16, 0, 'Host entered Downed while toggling God Mode');
-  console.log('  PASS rejoin after voluntary leave (not banned) + F3 God Mode ON -> OFF in co-op');
+  console.log('  PASS rejoin after voluntary leave (not banned) + God Mode ON -> OFF in co-op');
 
   await spyGmInit(A);
   await spyGmInit(C);

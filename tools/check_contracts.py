@@ -14,6 +14,7 @@ Usage: python3 tools/check_contracts.py [--strict-fresh] [--only opsec,docs,...]
 The pre-commit hook (tools/githooks) runs --only opsec,docs; tools/publish_snapshot.sh runs --only opsec on the snapshot.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ast
 import html.parser
 import json
@@ -243,7 +244,6 @@ def check_memory_contract(strict_fresh):
             )
 
     wasm_path = ROOT / "web/out/maxpayne.wasm"
-    br_path = ROOT / "web/out/maxpayne.wasm.br"
     if not wasm_path.exists():
         msg = "web/out/maxpayne.wasm missing (build on Air via tools/air.sh build-web)"
         (fail if strict_fresh else warn)("web/out/maxpayne.wasm:1", msg)
@@ -620,6 +620,7 @@ def check_hygiene_and_syntax():
         ROOT / "web/input.js",
         ROOT / "web/coi-serviceworker.js",
         ROOT / "web/coop.js",
+        ROOT / "web/hint.js",
         ROOT / "tools/crash/worker.js",
         ROOT / "tools/coop_relay.mjs",
         ROOT / "tools/coop/worker.js",
@@ -630,10 +631,11 @@ def check_hygiene_and_syntax():
         ROOT / "tools/test_compact_e2e.mjs",
         ROOT / "tools/crash/test_worker.mjs",
     ]
-    for p in js_files:
-        r = subprocess.run(["node", "--check", str(p)], capture_output=True, text=True)
-        if r.returncode != 0:
-            fail(f"{p.relative_to(ROOT)}:1", f"node --check failed: {r.stderr.strip()}")
+    procs = [(p, subprocess.Popen(["node", "--check", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)) for p in js_files]
+    for p, pr in procs:
+        err = pr.communicate()[1]
+        if pr.returncode != 0:
+            fail(f"{p.relative_to(ROOT)}:1", f"node --check failed: {err.strip()}")
 
     # Inline scripts in web/index.html
     parser = ScriptExtractor()
@@ -860,15 +862,15 @@ def main():
     ap.add_argument("--root", type=Path, default=ROOT, help="git checkout the opsec check reads (default: this repo)")
     args = ap.parse_args()
 
-    for name in (n.strip() for n in args.only.split(",") if n.strip()):
+    names = [n.strip() for n in args.only.split(",") if n.strip()]
+    for name in names:
         if name not in CHECKS:            # a typo used to die with a bare KeyError and no list of what exists
             ap.error(f"unknown check {name!r}; choose from {', '.join(CHECKS)}")
-        if name == "memory":
-            check_memory_contract(args.strict_fresh)
-        elif name == "opsec":
-            check_opsec(args.root)
-        else:
-            CHECKS[name]()
+    run = {"memory": lambda: check_memory_contract(args.strict_fresh), "opsec": lambda: check_opsec(args.root)}
+    # checks are independent and mostly wait on node/git subprocesses: run them side by side
+    with ThreadPoolExecutor(len(names) or 1) as pool:
+        for f in [pool.submit(run.get(n, CHECKS[n])) for n in names]:
+            f.result()
 
     for w in WARNINGS:
         print(w, file=sys.stderr)

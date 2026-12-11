@@ -6,7 +6,7 @@
 //   0x42b700 setToggle        (custom toggle IDs 10..29; retail handles 1..8)
 //   0x42b7b0 getToggle        (custom toggle IDs 10..29; retail handles 1..8)
 //   0x42bba0 isSubmenuEnabled (slot 37, custom submenu IDs 21/23; retail handles 0..5)
-// Plus MID hook 0x44c2a1 (F3/F4/F6 in-game cheat keys) and per-frame menu_bridge_tick() called from host/coop.c.
+// Plus per-frame menu_bridge_tick() called from host/coop.c. The cheats have no keys: menu or launcher only.
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -141,6 +141,8 @@ static uint32_t g_last_ch, g_last_eff, g_last_bt_frame;
 static float g_god_last_hp;
 static int g_has_last_abs;
 static float g_last_abs_x, g_last_abs_y;
+
+static uint32_t live_player(Ctx *c, uint32_t *out_gm);
 
 static int in_mem(Ctx *c, uint32_t p, uint32_t n) { return p >= LOW && n <= c->memsz && p <= c->memsz - n; }
 
@@ -363,11 +365,11 @@ static void update_coop_labels(Ctx *c) {
 }
 
 static const char *const CHEAT_BASE_TIPS[5] = {
-    "Invincible (F3) - stays on across chapters",
-    "Every weapon and ammo (F4) - stays on across chapters",
-    "Unlimited ammo - stays on across chapters",
-    "Unlimited Bullet Time - stays on across chapters",
-    "Walk through walls (F6) - stays on across chapters",
+    "Invincible - on until the page reloads",
+    "Every weapon and ammo - on until the page reloads",
+    "Unlimited ammo - on until the page reloads",
+    "Unlimited Bullet Time - on until the page reloads",
+    "Walk through walls - on until the page reloads",
 };
 
 static void refresh_page(Ctx *c, uint32_t page) {
@@ -540,6 +542,12 @@ int rn_menu_set_toggle(Ctx *c) {
         if (val) m |= (1u << (id - 10)); else m &= ~(1u << (id - 10));
         __atomic_store_n(&mb_box.cheats_mask, m, __ATOMIC_RELEASE);
         __atomic_store_n(&mb_box.effective_cheats, m, __ATOMIC_RELEASE);
+        // Console commands cannot run while the native Pause menu is open. Clear a stale save/revive floor now;
+        // the normal frame applier sends C_SetImmortal(false) as soon as gameplay resumes.
+        if (id == 10 && !val) {
+            uint32_t ch = live_player(c, NULL);
+            if (ch) c->mem[ch + 0x454] = 0;
+        }
     } else if (id == 20) __atomic_store_n(&mb_box.is_public, val, __ATOMIC_RELEASE);
     else if (id == 21) __atomic_store_n(&mb_box.local_ready, val, __ATOMIC_RELEASE);
     else if (id == 22) __atomic_store_n(&mb_box.afk_kick, val, __ATOMIC_RELEASE);
@@ -601,14 +609,11 @@ static void set_inf_ammo(Ctx *c, int on) {
 }
 
 static void apply_effective_cheats(Ctx *c, uint32_t ch, uint32_t prev, uint32_t eff, int fresh_player) {
-    uint32_t role = __atomic_load_n(&mb_box.role, __ATOMIC_ACQUIRE);
-    uint32_t peer = __atomic_load_n(&mb_box.peer_connected, __ATOMIC_ACQUIRE);
-    int coop_active = role != 0 && peer;
     if ((eff & CHEAT_GOD) && (fresh_player || !(prev & CHEAT_GOD))) {
         cheat_send(c, GOD_ON, N(GOD_ON));
         jump_send_line(c, "player->c_addhealth( 1000 );");
-    } else if (!(eff & CHEAT_GOD) && !fresh_player && (prev & CHEAT_GOD)) {
-        if (!coop_active) cheat_send(c, GOD_OFF, N(GOD_OFF));
+    } else if (!(eff & CHEAT_GOD) && (fresh_player || (prev & CHEAT_GOD))) {
+        cheat_send(c, GOD_OFF, N(GOD_OFF));
     }
     if ((eff & CHEAT_WEAPONS) && (fresh_player || !(prev & CHEAT_WEAPONS)))
         cheat_send(c, WEAPONS, N(WEAPONS));
@@ -622,7 +627,22 @@ static void apply_effective_cheats(Ctx *c, uint32_t ch, uint32_t prev, uint32_t 
         cheat_send(c, NOCLIP_ON, N(NOCLIP_ON));
     else if (!(eff & CHEAT_NOCLIP) && !fresh_player && (prev & CHEAT_NOCLIP))
         cheat_send(c, NOCLIP_OFF, N(NOCLIP_OFF));
-    (void)ch;
+    // The save keeps C+0x454 (0x692c10) and each pool's infinite flag (0x748050, pool+0xc), so a save made with a cheat on
+    // loads with it while the toggle is off. No level script makes the player immortal or gives a gun infinite ammo, so a new
+    // player object gets both cleared, in co-op too (coop_revive.c sets its own health floor again every frame, after this).
+    if (fresh_player) {
+        if (!(eff & CHEAT_GOD)) c->mem[ch + 0x454] = 0;
+        if (!(eff & CHEAT_INF_AMMO)) set_inf_ammo(c, 0);
+    }
+}
+
+// host/jump.c '@cheats:<mask>': the launcher's picks, as if toggled in the Cheats page (web/coop.js hears each one).
+void rn_cheats_enable(uint32_t mask) {
+    uint32_t m = __atomic_load_n(&mb_box.cheats_mask, __ATOMIC_ACQUIRE) | (mask & 31u);
+    __atomic_store_n(&mb_box.cheats_mask, m, __ATOMIC_RELEASE);
+    __atomic_store_n(&mb_box.effective_cheats, m, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < 5; i++)
+        if (mask >> i & 1) emit_cmd(MCMD_TOGGLE, ((10 + i) << 8) | 1);
 }
 
 // Called every frame from coop_poll() (even in Solo and in Menu mode).
@@ -639,6 +659,9 @@ void menu_bridge_tick(Ctx *c) {
     int in_menu = (ms_cur && ms_cur == ms_menu);
 
     if (in_menu) {
+        // A load can reuse the same character allocation. Reapply inactive cheats on Resume so
+        // God Mode's saved C+0x454 floor and C_SetImmortal state are both cleared.
+        g_last_ch = 0;
         ensure_pages(c, ms_menu);
         if (!g_menu_mode || !in_mem(c, g_menu_mode, 0x100)) return;
         uint32_t cur = ld(c, g_menu_mode + MODE_PAGE, 4);
@@ -784,23 +807,4 @@ void menu_bridge_tick(Ctx *c) {
         if (ldf(c, gm + 0x12f0) < 0.85f)
             jump_send_line(c, "maxpayne_gamemode->GM_SetPlayerControlledSlowMotion(1);");
     }
-}
-
-// MID hook at 0x44c2a1: F3 god, F4 all weapons, F6 noclip. Never runs call_guest inside the MID hook
-// (no halt/skipped unwind guard at L44c2a1); updates atomic MenuBridge state so menu_bridge_tick applies on the same frame.
-void rn_cheats_game_key(Ctx *c) {
-    uint32_t vk = ld(c, c->r[EBP] - 0x28, 4);
-    if (vk != 0x72 && vk != 0x73 && vk != 0x75) return;
-    uint32_t gm = 0, ch = live_player(c, &gm);
-    if (!ch) { rn_log("cheats: key %02x ignored, no player in a running level", vk); return; }
-    uint32_t tid = vk == 0x72 ? 10u : vk == 0x73 ? 11u : 14u;
-    if (!custom_enabled(tid)) return;
-    uint32_t bit = vk == 0x72 ? CHEAT_GOD : vk == 0x73 ? CHEAT_WEAPONS : CHEAT_NOCLIP;
-    uint32_t m = __atomic_load_n(&mb_box.cheats_mask, __ATOMIC_ACQUIRE);
-    uint32_t val = (m & bit) ? 0u : 1u;
-    if (val) m |= bit; else m &= ~bit;
-    __atomic_store_n(&mb_box.cheats_mask, m, __ATOMIC_RELEASE);
-    __atomic_store_n(&mb_box.effective_cheats, m, __ATOMIC_RELEASE);
-    emit_cmd(MCMD_TOGGLE, (tid << 8) | val);
-    rn_log("cheats: key %02x -> toggle %u=%u (mask=%x)", vk, tid, val, m);
 }

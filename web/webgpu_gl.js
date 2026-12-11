@@ -143,9 +143,6 @@
       }
    }
 
-   function ASSERT(val, info) {
-      if (!val) throw new Error('ASSERT: ' + info);
-   }
    function VALIDATE(ok, message) {
       if (!ok) throw new PolyfillValidationError(message);
    }
@@ -338,7 +335,6 @@
       float3: { channels: 3, size: 12, type: GL.FLOAT, norm: false, float: true },
       float4: { channels: 4, size: 16, type: GL.FLOAT, norm: false, float: true },
       uchar4norm: { channels: 4, size: 4, type: GL.UNSIGNED_BYTE, norm: true, float: true },
-      unorm8x4: { channels: 4, size: 4, type: GL.UNSIGNED_BYTE, norm: true, float: true },
    };
 
    const PRIM_TOPO = {
@@ -520,13 +516,6 @@
       if (gl === 'int' || gl.indexOf('ivec') === 0) return 'floatBitsToInt(' + args + ')';
       if (gl === 'float' || /^vec[234]$/.test(gl)) return 'uintBitsToFloat(' + args + ')';
       return 'uintBitsToFloat(' + args + ')';
-   }
-
-   function looksVectorExpr(e) {
-      e = String(e || '').trim();
-      return /^(vec[234]|ivec[234]|uvec[234]|bvec[234]|mat[234]|mix|clamp|normalize|cross|min|max|abs|floor|ceil|fract)\s*\(/.test(e)
-         || /^(?:equal|notEqual|lessThan|greaterThan|lessThanEqual|greaterThanEqual)\s*\(/.test(e)
-         || /^bvec/.test(e);
    }
 
    function emitSelect(f, t, c) {
@@ -2026,10 +2015,22 @@ vec4 webgpu_frag_coord() {
 
       destroy() {
          this._destroyed = true;
-         if (this._gl && this.device._gl) {
-            this.device._gl.deleteBuffer(this._gl);
-            this._gl = null;
+         const gl = this.device._gl;
+         if (gl) {
+            if (this._gl) { gl.deleteBuffer(this._gl); this._gl = null; }
+            if (this._glIdx) { gl.deleteBuffer(this._glIdx); this._glIdx = null; }
+            if (this._storageTex) {
+               for (const k in this._storageTex) if (this._storageTex[k]?.id) gl.deleteTexture(this._storageTex[k].id);
+               this._storageTex = null;
+            }
+            if (this._storageUbo) {
+               for (const k in this._storageUbo) if (this._storageUbo[k]?.id) gl.deleteBuffer(this._storageUbo[k].id);
+               this._storageUbo = null;
+            }
          }
+         this._cpu = null;
+         this._cpuU8 = null;
+         this._mapRange = null;
       }
    }
 
@@ -2574,10 +2575,6 @@ vec4 webgpu_frag_coord() {
    const FULLSCREEN_VS = `#version 300 es
 layout(location=0) in vec2 a_pos;
 void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
-   const FULLSCREEN_FS_EMPTY = `#version 300 es
-precision highp float;
-layout(location=0) out vec4 c;
-void main() { c = vec4(0.0); }`;
    const EMPTY_FS_NOCOLOR = `#version 300 es
 void main() {}`;
 
@@ -2690,6 +2687,14 @@ void main() {}`;
       return e && !(e.sampler.desc && e.sampler.desc.compare) ? e.sampler : null;
    }
 
+   function cachedUloc(gl, pipe, name) {
+      let m = pipe._uloc;
+      if (!m) m = pipe._uloc = Object.create(null);
+      let loc = m[name];
+      if (loc === undefined) loc = m[name] = gl.getUniformLocation(pipe.prog, name);
+      return loc;
+   }
+
       function applyBindGroup(gl, pipeline, index, bindGroup, dynamicOffsets) {
       if (!bindGroup) return;
       const dyn = (dynamicOffsets || []).slice();
@@ -2717,8 +2722,9 @@ void main() {}`;
             } else {
                gl.bindSampler(loc, colorSamplerFor(pipeline.device, pairedSampler(pipeline, index, bindGroup, texName) || filterSampler, e.textureView.tex));
             }
-            gl.uniform1i(gl.getUniformLocation(pipeline.prog, 'webgpu_g' + index + '_b' + e.binding), loc);
-            if (texName) gl.uniform1i(gl.getUniformLocation(pipeline.prog, texName), loc);
+            const ul1 = cachedUloc(gl, pipeline, 'webgpu_g' + index + '_b' + e.binding);
+            if (ul1) gl.uniform1i(ul1, loc);
+            if (texName) { const ul2 = cachedUloc(gl, pipeline, texName); if (ul2) gl.uniform1i(ul2, loc); }
          } else if (e.buffer) {
             const isStorage = e._layout && e._layout.kind === 'buffer' && e._layout.buffer.type !== 'uniform';
             if (isStorage) {
@@ -2760,7 +2766,6 @@ void main() {}`;
    }
 
    function findTextureUniformName(pipeline, group, binding) {
-      const compiled = pipeline._vs || pipeline._cs;
       const lists = [pipeline._vs, pipeline._fs, pipeline._cs].filter(Boolean);
       for (const c of lists) {
          const b = c.bindings.find(x => x.group === group && x.binding === binding);
@@ -2935,11 +2940,11 @@ void main() {}`;
             gl.bindFramebuffer(GL.FRAMEBUFFER, fb);
             pipe._setup(gl, fb, colors, ds, this._flipY);
             pipe._setVertexBuffers(gl, vbufs, firstInstance, baseVertex);
-            const fi = gl.getUniformLocation(pipe.prog, 'webgpu_first_instance');
+            const fi = cachedUloc(gl, pipe, 'webgpu_first_instance');
             if (fi) gl.uniform1ui(fi, firstInstance);
-            const fy = gl.getUniformLocation(pipe.prog, 'webgpu_flip_y');
+            const fy = cachedUloc(gl, pipe, 'webgpu_flip_y');
             if (fy) gl.uniform1f(fy, this._flipY ? -1 : 1);
-            const fh = gl.getUniformLocation(pipe.prog, 'webgpu_target_height');
+            const fh = cachedUloc(gl, pipe, 'webgpu_target_height');
             if (fh) gl.uniform1f(fh, this._size.height);
             groups.forEach((bg, i) => applyBindGroup(gl, pipe, i, bg, dyn[i]));
             if (pipe.depthStencil) {
@@ -3057,12 +3062,12 @@ void main() {}`;
       const totalZ = gz * sz;
 
       // Find first writable storage buffer
-      let storeBuf = null, storeEntry = null, storeMeta = cs.storageMeta && cs.storageMeta[0];
+      let storeBuf = null;
       groups.forEach((bg) => {
          if (!bg) return;
          for (const e of bg.desc.entries) {
             if (e.buffer && e._layout && e._layout.kind === 'buffer' && e._layout.buffer.type !== 'uniform') {
-               if (!storeBuf) { storeBuf = e.buffer.buffer; storeEntry = e; }
+               if (!storeBuf) storeBuf = e.buffer.buffer;
             }
          }
       });

@@ -21,6 +21,7 @@ void coop_presence_apply(Ctx *c, uint32_t actor, int32_t weapon, uint32_t presen
     uint32_t arsenal = get(c, actor + 0x398);
     uint32_t pool = call(c, 0x729ed0, arsenal, 1, (uint32_t[]){(uint32_t)weapon});
     if (!pool || c->halt || c->skipped) return;
+    if (pool >= LOW && pool <= c->memsz - 0x1e) c->mem[pool + 0xc] = 1; // infinite, as host/coop.c give_weapon: the partner counts the ammo
     if (!(call(c, 0x748310, pool, 1, (uint32_t[]){(uint32_t)weapon}) & 0xff)) {
         call(c, 0x748370, pool, 2, (uint32_t[]){(uint32_t)weapon, 1});
         call(c, 0x729bb0, arsenal, 2, (uint32_t[]){(uint32_t)weapon, get(c, pool + 8)});

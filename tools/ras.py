@@ -214,11 +214,11 @@ def menu_patch_pages():
                       tail=confirm_page)
 
     cheats_body = (
-        _toggle("God Mode", 10, 2, "Invincible (F3) - stays on across chapters") +
-        _toggle("All Weapons", 11, 2, "Every weapon and ammo (F4) - stays on across chapters") +
-        _toggle("Infinite Ammo", 12, 2, "Unlimited ammo - stays on across chapters") +
-        _toggle("Bullet Time", 13, 2, "Unlimited Bullet Time - stays on across chapters") +
-        _toggle("NoClip", 14, 2, "Walk through walls (F6) - stays on across chapters") +
+        _toggle("God Mode", 10, 2, "Invincible - on until the page reloads") +
+        _toggle("All Weapons", 11, 2, "Every weapon and ammo - on until the page reloads") +
+        _toggle("Infinite Ammo", 12, 2, "Unlimited ammo - on until the page reloads") +
+        _toggle("Bullet Time", 13, 2, "Unlimited Bullet Time - on until the page reloads") +
+        _toggle("NoClip", 14, 2, "Walk through walls - on until the page reloads") +
         _item('"Select Chapter"', 2, 103, "Jump to any chapter")
     )
     cheats_page = _page("Cheats", "Cheats", cheats_body, 1, 6, "Cheats and chapter select (F1)")

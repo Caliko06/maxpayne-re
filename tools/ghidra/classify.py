@@ -335,12 +335,10 @@ def build_graph(img, rows, feats):
 def propagate(img, rows, lab, edges, idx):
     n = len(rows)
     ent = [r['entry'] for r in rows]
-    sizes = [r['size'] for r in rows]
     # round schedule: (threshold, minimum share)
     sched = [(1.2, 0.7), (0.9, 0.65), (0.7, 0.6), (0.5, 0.55), (0.4, 0.5), (0.3, 0.5), (0.2, 0.45), (0.15, 0.4)][:5]
     for rnd, (theta, share) in enumerate(sched):
         new = {}
-        changed = True
         cur = {e: l[0] for e, l in lab.items()}
         for i, e in enumerate(ent):
             if e in lab:

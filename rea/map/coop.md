@@ -68,3 +68,22 @@ Decision: while the peer is synchronized, `host/coop_revive.c` enables the nativ
 - Evidence: Ghidra 12.2 `read_function_instructions(0x695fb0)` and `procedure_callers(0x695fb0)`; Capstone 5.0.7 over the same MaxPayne.exe (MD5 `cda1650af370e50f12e500831a834783`) confirms the entry, commit, return, and four direct call instructions. Runtime/difftest/E2E evidence is recorded in the branch report; until those pass, online melee/explosive replication remains unverified.
 - 2026-12-06 attacker hook: `0x695eb0` (entry, args at `[esp+4]` damage, `+8` mode, `+0xc` attacker; `ret 0x10` at `0x695fac`) is mid-hooked (`coop_hit_begin/end`). Ghidra 12.2 body `0x695eb0..0x695fae`, callers `0x6976f0` and `0x7097d0`; capstone E8 scan: call sites `0x70a030`, `0x697c5f`, `0x697c78`. Falls (`0x68dd52`) and C_CauseDamage (`0x699d54`) call `0x695b10` directly and skip it. Runtime (RN_DMG, run7): bullet commit shows `via_hit=1 att=17cba200 local=17cba200` so the attacker argument is the X_Character pointer. The Client sends `EVT_ENEMY_DMG` only when `attacker == local hero`. `0x7097d0` interception and `coop_projectile_hit` are deleted: its friendly-fire and "P2 hits an enemy on the Host" suppression now live in `coop_hit_gate` at `0x695eb0`, which also covers explosions and melee. Measured trap: the Host's P2 replica of a Client grenade hurt P2 itself (60 -> 16) and returned it as `EVT_PEER_DMG`; every Host hit with attacker == P2 is now cancelled.
 - Weapon ids (client `p1_weapon`): ingram 8, baseball bat 2, grenade 13, beretta 3. Number keys do not switch weapons in the headless harness (all 10 keys left id 8, run5); `C_RemoveAllWeapons(w)` + `c_pickupweapon(w)` equips `w` (run7).
+
+## Hero against hero collision (PC v1.05, 2026-12-10)
+- 0x694ef0 = X_Character vtable 0x7d59d0 slot 6 (the one reference, at 0x7d59e8): sphere sweep of self (ecx) against another
+  character (third argument, [ebp+0x10]). It skips dead pairs (0x6d6eb0) and scales the movement vector; `ret 0x18`.
+- 0x695490 = X_Character::collectContacts' character-collider dispatch (called at 0x695755). It independently checks that
+  neither character is dead, then calls 0x63fc40 to append the pair to the contact manifold (`ret 0x10`). The manifold
+  solver separates P1/P2 after movement, so skipping only 0x694ef0 still leaves the observed ~1 m stop. Host hook
+  `coop_hero_contact` skips only the owner/P2 pair; other character contacts remain intact. Evidence: Ghidra 12.2
+  `procedure_pseudo_code`/`procedure_assembly` at 0x695490 show the dead checks, second stack argument +0x8, and call to
+  0x63fc40; independent `objdump -D -Mintel` of MaxPayne.exe MD5 `cda1650af370e50f12e500831a834783` confirms the same
+  instructions at 0x695490..0x6954df, including `ret 0x10`. Caller 0x6954f0 identifies character colliders and calls
+  0x695490 at 0x695755.
+- C+0x22c ("DO collisions", msg 0x69b9d0) is not it: it only gates 0x694fe0 and 0x695390 (dynamic objects).
+- The client's hero arrives on the host's own spot, and the sweep then holds both bodies. HOST_FUNCS 0x694ef0 ->
+  host/coop.c `coop_hero_sweep` skips it for the co-op pair only (p2 and its owner); enemies and NPCs still collide.
+  HOST_FUNCS 0x695490 -> `coop_hero_contact` also skips that pair in the later contact manifold; all other pairs still
+  reach the original functions.
+- Measured without the hook (part1_level1, tools/coop_e2e.mjs --through): spawn gap 0.00 m; walking back at the host from
+  1.91 m stops at 1.50 m.

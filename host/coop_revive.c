@@ -9,7 +9,6 @@ int rn_personal_god(void); /* host/cheats.c: explicit God Mode flag, separate fr
 #define RESPAWN_SECS 30.f /* OWNER rule: a downed player gets up by the partner after 30 s; only both down reloads. */
 
 static uint32_t local_input, original_vtable, tracked_gm, tracked_ch;
-static uint8_t saved_floor;   /* C+0x454 as it was before co-op held it: F3 god mode (C_SetImmortal) stays on */
 static int downed;
 static float down_secs;
 uint32_t coop_revive_locked_input;
@@ -32,7 +31,8 @@ static void set_health(Ctx *c, uint32_t ch, float hp) {
 }
 
 static void release_floor(Ctx *c, uint32_t ch) {
-    if (ch && ch == tracked_ch) c->mem[ch + 0x454] = rn_personal_god() ? 1 : saved_floor; /* 0x695fb0: immortal health floor */
+    // 0x695fb0: immortal health floor. Only God Mode keeps it: a floor read from the byte can be a God Mode save's (0x692c10).
+    if (ch && ch == tracked_ch) c->mem[ch + 0x454] = rn_personal_god() ? 1 : 0;
 }
 
 static void restore_input(Ctx *c) {
@@ -62,8 +62,6 @@ uint32_t coop_revive_tick(Ctx *c, uint32_t gm, uint32_t ch, int peer_synced,
         restore_input(c);
         tracked_gm = gm;
         tracked_ch = ch;
-        // Never capture personal God Mode's own C+0x454=1 as the retail script floor, or turning God Mode OFF would stay immortal in Solo.
-        saved_floor = rn_personal_god() ? 0 : c->mem[ch + 0x454];
         local_input = input;
         original_vtable = get(c, local_input);
     }
@@ -111,7 +109,8 @@ uint32_t coop_revive_tick(Ctx *c, uint32_t gm, uint32_t ch, int peer_synced,
         if ((peer_flags & 1u) && peer_room == own_room && (peer_btns & 8u) && peer_pos) {
             float dx = ldf(c, ch + 0x72) - peer_pos[0];
             float dz = ldf(c, ch + 0x7a) - peer_pos[2]; /* C+0x7a = Z in position vector C+0x72. */
-            if (dx * dx + dz * dz <= 2.25f) {
+            float dy = ldf(c, ch + 0x76) - peer_pos[1]; /* C+0x76 = Y: no revive through a floor or ceiling */
+            if (dx * dx + dz * dz <= 2.25f && fabsf(dy) <= 1.5f) {
                 set_health(c, ch, 25.f);
                 release_floor(c, ch);
                 downed = 0;

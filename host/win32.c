@@ -46,20 +46,22 @@ uint64_t now_us(void) {
 static uint32_t brk_ptr, vtop, heap_top, heap_used, heap_high, heap_base, heap_limit;
 #define NBIN 64
 static uint32_t bins[NBIN];     // free list heads (guest addresses of blocks)
+static uint64_t bin_mask;       // bit k set iff bins[k] != 0
 #define HDR 16u
 #define B_SIZE(b) ld(c, (b), 4)
 #define B_PREV(b) ld(c, (b) + 4, 4)
 #define B_NEXTF(b) ld(c, (b) + 8, 4)
 #define B_PREVF(b) ld(c, (b) + 12, 4)
 static int bin_of(uint32_t sz) {
-    int b = 0;
-    sz >>= 5;
-    while (sz > 1 && b < NBIN - 1) { sz = sz * 3 / 4 > 1 ? sz * 3 / 4 : 1; b++; }
-    return b;
+    if (sz < 64) return 0;
+    int msb = 31 - __builtin_clz(sz);
+    int b = (msb - 6) * 2 + (int)((sz >> (msb - 1)) & 1u) + 1;
+    return b < NBIN ? b : NBIN - 1;
 }
 static void unlink_free(Ctx *c, uint32_t b) {
     uint32_t n = B_NEXTF(b), p = B_PREVF(b), sz = B_SIZE(b) & ~1u;
-    if (p) st(c, p + 8, n, 4); else bins[bin_of(sz)] = n;
+    if (p) st(c, p + 8, n, 4);
+    else { int k = bin_of(sz); bins[k] = n; if (!n) bin_mask &= ~(1ull << k); }
     if (n) st(c, n + 12, p, 4);
 }
 static void push_free(Ctx *c, uint32_t b, uint32_t sz) {
@@ -69,6 +71,7 @@ static void push_free(Ctx *c, uint32_t b, uint32_t sz) {
     st(c, b + 12, 0, 4);
     if (bins[k]) st(c, bins[k] + 12, b, 4);
     bins[k] = b;
+    bin_mask |= 1ull << k;
     if (b + sz < brk_ptr) st(c, b + sz + 4, sz, 4);
 }
 // The guest heap in boundary-tag order: totals and blocks in use by size, powers of two (the walk is O(blocks); on a failed
@@ -112,7 +115,8 @@ static uint32_t heap_alloc(Ctx *c, uint32_t n) {
     uint32_t need = (n + HDR + 15) & ~15u;
     if (need < 32) need = 32;
     if (need < n) return 0;
-    for (int k = bin_of(need); k < NBIN; k++) {
+    for (uint64_t m = bin_mask & (~0ull << bin_of(need)); m; m &= m - 1) {
+        int k = __builtin_ctzll(m);
         for (uint32_t b = bins[k], tries = 0; b && tries < 64; b = B_NEXTF(b), tries++) {
             uint32_t sz = B_SIZE(b);
             if (sz < need) continue;
@@ -147,7 +151,9 @@ static uint32_t heap_alloc(Ctx *c, uint32_t n) {
 }
 static uint32_t heap_size(Ctx *c, uint32_t p) { return (B_SIZE(p - HDR) & ~1u) - HDR; }
 static void heap_free(Ctx *c, uint32_t p) {
-    uint32_t b = p - HDR, sz = B_SIZE(b) & ~1u;
+    uint32_t b = p - HDR, hdr = B_SIZE(b);
+    if (!(hdr & 1)) return;                // guard against double-free corrupting bins[]
+    uint32_t sz = hdr & ~1u;
     heap_used -= sz;
     uint32_t nx = b + sz;
     if (nx < brk_ptr && !(B_SIZE(nx) & 1)) { unlink_free(c, nx); sz += B_SIZE(nx); }
@@ -509,7 +515,11 @@ static uint32_t IsValidLocale_(Ctx *c) { return ARG(0) == 0x0409; }
 static int nbig;
 static uint32_t big_min(void) { static int v = -1; if (v < 0) v = getenv("RN_BIGALLOC") ? atoi(getenv("RN_BIGALLOC")) : 0; return (uint32_t)v; }
 static uint32_t HeapCreate_(Ctx *c) { (void)c; return new_handle(H_HEAP); }
-static uint32_t HeapDestroy_(Ctx *c) { (void)c; return 1; }
+static uint32_t HeapDestroy_(Ctx *c) {
+    Handle *h = get_handle(ARG(0));
+    if (h && h->kind == H_HEAP) h->kind = H_FREE;
+    return 1;
+}
 static uint32_t HeapAlloc_(Ctx *c) {
     uint32_t flags = ARG(1), n = ARG(2);
     uint32_t p = heap_alloc(c, n ? n : 1);
@@ -527,6 +537,7 @@ static uint32_t HeapFree_(Ctx *c) {
 static uint32_t HeapSize_(Ctx *c) { return heap_size(c, ARG(2)); }
 static uint32_t HeapReAlloc_(Ctx *c) {
     uint32_t flags = ARG(1), p = ARG(2), n = ARG(3);
+    if (!p) return 0;
     uint32_t old = heap_size(c, p);
     if (n <= old) return p;
     if (flags & 0x10) return 0;              // HEAP_REALLOC_IN_PLACE_ONLY
@@ -949,6 +960,7 @@ static uint32_t create_file(Ctx *c, const char *name) {
         if (id == -2) { rn_halt(c, "CreateFileA outside the game and save folders: %s", name); return INVALID_HANDLE; }
         if (id < 0) { set_error(c, err[-id]); return INVALID_HANDLE; }
         uint32_t h = new_handle(H_FILE);
+        if (!h) { gf_close(id); set_error(c, 8); return INVALID_HANDLE; }
         get_handle(h)->gf = id;
         snprintf(get_handle(h)->path, sizeof get_handle(h)->path, "%s", name);
         if (rn_trace()) rn_log("open for writing %s (disp %u) -> %x", name, disp, h);
@@ -963,6 +975,7 @@ static uint32_t create_file(Ctx *c, const char *name) {
         return INVALID_HANDLE;
     }
     uint32_t h = new_handle(H_FILE);
+    if (!h) { gf_close(id); set_error(c, 8); return INVALID_HANDLE; }
     get_handle(h)->gf = id;
     snprintf(get_handle(h)->path, sizeof get_handle(h)->path, "%s", name);
     if (rn_trace()) rn_log("open %s -> %x", name, h);
@@ -1049,6 +1062,7 @@ static uint32_t FindFirstFileA_(Ctx *c) {
     st(c, fd + 32, (uint32_t)size, 4);
     memcpy(G(fd + 44), name, strlen(name) + 1);
     uint32_t h = new_handle(H_FIND);
+    if (!h) { set_error(c, 8); return INVALID_HANDLE; }
     snprintf(get_handle(h)->pattern, sizeof get_handle(h)->pattern, "%s", pat);
     get_handle(h)->pos = 1;
     return h;
@@ -1293,7 +1307,12 @@ static void key_add(const char *path) {          // and its parents
         if (*q == '\\' || !*q) {
             char ch = *q; *q = 0;
             if (key_index(p) < 0) {
-                if (nkeys == cap_keys) keys = realloc(keys, sizeof *keys * (cap_keys = cap_keys ? 2 * cap_keys : 64));
+                if (nkeys == cap_keys) {
+                    int cap = cap_keys ? 2 * cap_keys : 64;
+                    char (*n)[256] = realloc(keys, sizeof *keys * cap);
+                    if (!n) { rn_log("registry: out of memory, key %s dropped", p); return; }
+                    keys = n; cap_keys = cap;
+                }
                 snprintf(keys[nkeys++], sizeof *keys, "%s", p);
             }
             *q = ch;
@@ -1310,7 +1329,12 @@ static void value_set(const char *key, const char *name, uint32_t type, const ui
     key_add(key);
     RegValue *v = value_find(key, name);
     if (!v) {
-        if (nvalues == cap_values) values = realloc(values, sizeof *values * (cap_values = cap_values ? 2 * cap_values : 64));
+        if (nvalues == cap_values) {
+            int cap = cap_values ? 2 * cap_values : 64;
+            RegValue *n = realloc(values, sizeof *values * cap);
+            if (!n) { rn_log("registry: out of memory, value %s\\%s dropped", key, name); return; }
+            values = n; cap_values = cap;
+        }
         v = &values[nvalues++];
         memset(v, 0, sizeof *v);
         snprintf(v->key, sizeof v->key, "%s", key);
@@ -1320,6 +1344,7 @@ static void value_set(const char *key, const char *name, uint32_t type, const ui
     free(v->data);
     v->type = type; v->len = len;
     v->data = malloc(len ? len : 1);
+    if (!v->data) { v->len = 0; rn_log("registry: out of memory, value %s\\%s emptied", key, name); return; }
     memcpy(v->data, data, len);
     if (save) reg_save();
 }

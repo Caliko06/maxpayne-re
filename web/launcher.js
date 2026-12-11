@@ -86,11 +86,13 @@
 
     // ---- state: one named object, one writer per transition (K4) ------------------------------------------------------------------
     const last = store.get();
+    // The in-game cheats are for this visit only: never written, and an older saved value is not read back.
+    const unsaved = o => Object.fromEntries(Object.entries(o || {}).filter(([id]) => !MPLaunch.CHEAT_IDS.includes(id)));
     const ui = {
       screen: 'main', active: { id: null, source: 'key' }, returnId: null, choice: null, saves: [], progress: null,
       mode: 'cold',                        // cold | intro (reveal, input skips it) | reveal (rows live) | idle | transition | exit
       entering: false,
-      opts: Object.assign({}, last.opts), rows: [], failed: false, device: null,
+      opts: unsaved(last.opts), rows: [], failed: false, device: null,
       covers: {}, narr: {}, narrText: {}, titles: {}, order: {}, base: '/gamefile/', newest: null, queue: null, noFiles: false,
       miles: [], mile: 0,                  // milestones of the focused chapter, and which one Enter starts from
     };
@@ -134,11 +136,7 @@
     const allOn = () => cheatOpts().every(o => optVal(o).v === '1');
     // Unlock all off: chapters past the furthest save stay closed, as in the original (the Prologue is always open).
     const isLocked = id => optVal(OPTIONS.find(o => o.id === 'desbloquear') || { values: [{ v: '1' }] }).v === '0' && ordOf(id) > Math.max(1, ui.progress?.furthest || 0);
-    // The cheat keys in the running game (web/input.js:20-26 -> host/cheats.c F3/F4/F6), named as this keyboard prints them.
-    const CHEAT_KEY = { dios: ['Backquote', 'the key left of 1'], armas: ['Minus', 'the key right of 0'], noclip: ['Equal', 'the second key right of 0'] };
-    const keyName = id => { const k = CHEAT_KEY[id]; if (!k) return ''; const c = ui.layout?.get(k[0]); return c ? `the ${c.toUpperCase()} key` : k[1]; };
-    navigator.keyboard?.getLayoutMap?.().then(m => { ui.layout = m; }).catch(() => {});
-    const persist = () => store.set({ opts: ui.opts });
+    const persist = () => store.set({ opts: unsaved(ui.opts) });
     const fixedByUrl = o => o.id === 'perfil' && q.has('profile');
     const titleOf = id => ui.titles[id] || chapEs(lv(id));
     const whereOf = id => { const l = lv(id); return l ? `${l.part}, ${chapEs(l)}` : ''; };
@@ -258,7 +256,7 @@
       list.toggleAttribute('data-fail', ui.failed);
       ui.active = { id: null, source: ui.active.source }; list.removeAttribute('data-has-active');
       heading.textContent = HEADINGS[screen] || '';
-      headSub.textContent = screen === 'chapters' && ui.progress ? `${ui.progress.reached.length} of ${STORY.length} reached` : screen === 'main' ? '' : screen === 'cheats' ? `${cheatOpts().length} cheats, remembered on this device` : `${ui.rows.length} ${screen === 'saves' ? 'saves' : screen === 'keys' ? 'actions' : 'options'}`;
+      headSub.textContent = screen === 'chapters' && ui.progress ? `${ui.progress.reached.length} of ${STORY.length} reached` : screen === 'main' ? '' : screen === 'cheats' ? 'Off again when the page reloads; Unlock all stays' : `${ui.rows.length} ${screen === 'saves' ? 'saves' : screen === 'keys' ? 'actions' : 'options'}`;
       paintLegend(); setHint('');
     }
     function setHint(t) { if (tip.textContent !== t) tip.textContent = t; }
@@ -348,13 +346,9 @@
         lines: [d.disabled ? 'Locked: play up to it, or turn on Unlock all in Cheats' : ui.progress && ui.progress.current === d.level ? 'Your last game' : isReached(d.level) ? 'Played' : 'Not played yet'], body: ui.narrText[d.level] || '', miles: !d.disabled };
       if (d.save) return { pic: d.save.thumb ? d.save.thumb() : ui.covers[d.save.level], photo: true, kick: 'Saved game', title: d.save.level ? titleOf(d.save.level) : d.label, lines: [whereOf(d.save.level), d.save.date] };
       if (d.kind === 'option') return { kick: d.label, title: optVal(d.opt).label, body: d.disabled ? 'Set by the URL' : d.opt.hint };
-      if (d.kind === 'toggle') {
-        const id = d.opt.id, key = !TOUCH && keyName(id);
-        return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint,
-          lines: [id === 'desbloquear' ? 'Remembered on this device' : 'Applies to New Game, Chapters and Load Game. Remembered on this device',
-            key ? `In game: press ${key} to switch it` : ''].filter(Boolean) };
-      }
-      if (d.kind === 'all') return { kick: `${cheatCount()} of ${cheatOpts().length} on`, title: d.label, body: 'Every cheat on this page in one press. Each one stays as you leave it.' };
+      if (d.kind === 'toggle') return { kick: optVal(d.opt).v === '1' ? 'On' : 'Off', title: d.label, body: d.opt.hint,
+        lines: [d.opt.id === 'desbloquear' ? 'Remembered on this device' : 'Applies to New Game, Chapters and Load Game. Off again when the page reloads'] };
+      if (d.kind === 'all') return { kick: `${cheatCount()} of ${cheatOpts().length} on`, title: d.label, body: 'Every cheat on this page in one press.' };
       if (d.to === 'controls' || d.to === 'keys' || /^keys\d+$/.test(d.to || '')) return { kick: 'Controls', title: d.label, body: 'Sensitivity, invert and four bindings per action, saved when the game starts. Esc and the function keys keep their use; F and N are kept for skipping ahead.' };
       switch (d.id) {
         case 'continuar': return { pic: nw?.thumb ? nw.thumb() : ui.covers[nw?.level], photo: true, kick: 'Where you left off', title: nw?.level ? titleOf(nw.level) : 'Last game', lines: [[whereOf(nw?.level), ago(nw?.when)].filter(Boolean).join(' · ')], ticks: true };
@@ -434,7 +428,6 @@
     }
 
     // ---- row actions ---------------------------------------------------------------------------------------------------------------------
-    const busy = () => ui.mode === 'transition' || ui.mode === 'exit';
     const interactive = () => ui.mode === 'idle' || ui.mode === 'reveal';
     function press(r) {
       const el = r.el; el.setAttribute('data-pressed', '');

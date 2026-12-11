@@ -23,9 +23,11 @@ function startGamepad(input) {
       return !!(pads && [...pads].some(p => p && p !== dropped && p.connected !== false));
     } catch { return false; }
   }
+  const WASD = [[1, K.W], [2, K.S], [4, K.A], [8, K.D]];
+  const curve = v => Math.abs(v) < DEAD ? 0 : Math.sign(v) * ((Math.abs(v) - DEAD) / (1 - DEAD)) ** 2 * LOOK;
   function releaseAll() {
     for (const [i, a] of pressed) { act(a, false); pressed.delete(i); }
-    if (moved) { [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if (moved & b) input.key(k, false); }); moved = 0; }
+    if (moved) { for (let i = 0; i < 4; i++) if (moved & WASD[i][0]) input.key(WASD[i][1], false); moved = 0; }
     seen = false;
   }
   function stopLoop() {
@@ -57,12 +59,10 @@ function startGamepad(input) {
         // Sticks: left walks (the game moves by keys), right aims. In a menu the left stick stays off: the D-pad moves.
         const [lx = 0, ly = 0, rx = 0, ry = 0] = pad.axes || [];
         const next = !play ? 0 : (ly < -0.4 ? 1 : 0) | (ly > 0.4 ? 2 : 0) | (lx < -0.4 ? 4 : 0) | (lx > 0.4 ? 8 : 0);
-        [[1, K.W], [2, K.S], [4, K.A], [8, K.D]].forEach(([b, k]) => { if ((next ^ moved) & b) input.key(k, !!(next & b)); });
+        const diff = next ^ moved;
+        if (diff) for (let i = 0; i < 4; i++) if (diff & WASD[i][0]) input.key(WASD[i][1], !!(next & WASD[i][0]));
         moved = next;
-        if (play) {
-          const curve = v => Math.abs(v) < DEAD ? 0 : Math.sign(v) * ((Math.abs(v) - DEAD) / (1 - DEAD)) ** 2 * LOOK;
-          input.move(curve(rx), curve(ry));
-        }
+        if (play) input.move(curve(rx), curve(ry));
       }
     }
     rafId = requestAnimationFrame(tick);

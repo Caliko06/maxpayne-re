@@ -135,3 +135,11 @@ shoot-dodging Max).
 - 0x693860 / 0x6938b0 (the vfn+0x20 slot-8 radius), 0x691710 / 0x538b90 / 0x658b50 (corpse radius), 0x697db0.
 - Body of 0x657f00 after its prologue; the exact sort comparator 0x64f410 / 0x680e60 / 0x650140.
 - Whether `C+0x22d` defaults to 1 for every spawned character (0x6838f0 sets it, 1): only that reset path read.
+
+## Cheat flags in saves and level changes (PC v1.05, 2026-12-10)
+- C+0x454 (immortal) and C+0x456 (invulnerable) are written by the character serializer 0x692c10 (loader 0x692c60), so a
+  game saved in God Mode loads immortal. The ammo pool's infinite byte (+0x0c) is written the same way by 0x748050.
+- No level script sets either flag on the player (25 .ldb dumped with tools/ras.py + tools/ldb_dump.py): C_SetImmortal only
+  targets named NPCs, and the player's infinite ammo is set true only for the pipe and the bat.
+- So host/cheats.c may clear both on a freshly seen hero when God Mode / infinite ammo are off, solo and co-op (coop_revive.c
+  keeps no copy of the old byte).

@@ -107,6 +107,11 @@ HOST_FUNCS = {
     0x42b700: "rn_menu_set_toggle",     # slot 30, thiscall(id, val), ret 8: retail handles 1..8
     0x42b7b0: "rn_menu_get_toggle",     # slot 31, thiscall(id), ret 4: retail handles 1..8
     0x42bba0: "rn_menu_submenu_enabled",# slot 37, thiscall(id), ret 4: retail handles 0..5 (greys Open Games id 21 while in room)
+    # exe X_Character sweep against another character (Ghidra + capstone), thiscall, ret 0x18: co-op's two heroes skip it.
+    0x694ef0: "coop_hero_sweep",
+    # exe X_Character::collectContacts character-collider dispatch (Ghidra + objdump), thiscall, ret 0x10:
+    # skip only the P1/P2 manifold contact; without it the later contact solver pushes the heroes apart.
+    0x695490: "coop_hero_contact",
 }
 
 
@@ -127,9 +132,6 @@ MID_HOOKS = {
     0x67a12d: "rn_ws_portal_first",     # getFirstSceneToRender: portal frustum as wide as the view
     0x67aeba: "rn_ws_portal_next",      # getSceneToRender: the same
     0x10108594: "rn_ws_sprite",         # e2mfc P_Sprite::executeAlways: fades cover the wide screen
-    # exe MaxPayne_GameMode tick 0x44c1b0, right after OnKey returns for a typed key (vk at [ebp-0x28]; unused F-keys fall to its
-    # default at 0x44c26b): F3 god, F4 all weapons, F6 noclip as console lines (host/cheats.c; menu.txt cannot carry player->).
-    0x44c2a1: "rn_cheats_game_key",
     # X_Character::setHealth entry/commit. Every successful character HP write passes 0x69625b;
     # the entry captures the requested (pre-clamp) HP so co-op can replicate lethal damage too.
     # X_Character::causeDamageFromHit entry/ret: who dealt the damage (arg3), so co-op replicates only hits the local player caused.

@@ -143,8 +143,14 @@ function startTouch(input, canvas) {
     for (const rec of touch.pointers.values()) next = rec.state;
     touch.state = next;
   }
+  const WASD = [[1, TK.W], [2, TK.S], [4, TK.A], [8, TK.D]];
   function setWasd(next) {
-    [[1, TK.W], [2, TK.S], [4, TK.A], [8, TK.D]].forEach(([bit, k]) => { if ((next ^ touch.wasd) & bit) input.key(k, !!(next & bit)); });
+    const diff = next ^ touch.wasd;
+    if (!diff) return;
+    for (let i = 0; i < 4; i++) {
+      const bit = WASD[i][0];
+      if (diff & bit) input.key(WASD[i][1], !!(next & bit));
+    }
     touch.wasd = next;
   }
   function updateStick(rec, e) {

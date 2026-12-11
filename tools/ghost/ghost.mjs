@@ -85,7 +85,9 @@ const VIEW = (([w, h, d]) => ({ viewport: { width: +w, height: +h }, deviceScale
   (opt.view || `${opt.plan === 'final' || +opt['camera-frames'] > 0 ? 1000 : 1280}x900@1`).split(/[x@]/));
 const browser = await chromium.launchPersistentContext(opt.profile || `build/chrome-gate-${opt.port}`,   // --profile: a fresh Chrome profile (a cached half-downloaded wasm from a rebuild is revalidated by ETag as good)
    { headless: true, args: [...args, ...lean],
-  executablePath: process.env.RN_CHROME || undefined, ...VIEW });
+  // Same browser pick as tools/webgate.mjs: chrome-bot on a Mac (the Air has no Playwright headless shell installed).
+  executablePath: process.env.RN_CHROME || (process.platform === 'darwin' && fs.existsSync(path.join(os.homedir(), '.local/bin/chrome-bot'))
+    ? path.join(os.homedir(), '.local/bin/chrome-bot') : undefined), ...VIEW });
 const page = browser.pages()[0] || await browser.newPage();
 let stop = '';
 // Sound accounting (host/dsound.c "Sound accounting", printed by RN_SOUNDLOG every 3 s): Play calls the game made and

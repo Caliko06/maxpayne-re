@@ -199,6 +199,9 @@ Embedded siblings in the same ctor: GM+0x258 MaxPayne_PlayerInput (0x4ce4f0, vt 
 - Level loaded: u32[GM+0x1080] != 0. Level name: entry = u32[GM+0xf8]; s = u32[entry+0x14] (len u32[entry+0x18]).
 - Pending: u32[GM+0xb4] (1 = level init queued, name rs at GM+0xdc: ptr u32[GM+0xe0], len u32[GM+0xe4]).
 - Camera: active = u32[GM+0x1074]; position = f32x3[active+0x54]; rotation = f32x9[active+0x30]; player camera is the active one iff active == GM+0x2e9.
+  Room = u32[active+0x60]: the setter 0x642ed0 that writes the position (+0x54) and rotation (+0x30) also stores its room argument at +0x60
+  (host/coop.c set_pose, capstone 0x642ed0..0x642f3c); position and rotation are in that room's frame. Published as host/gamestate.c
+  word 367 (cam_room) for web/hint.js.
 - Note: GM+0x2e9 is an address inside GameMode (embedded), not a pointer to load.
 
 ### Method notes

@@ -3,6 +3,8 @@
 Rules for anyone, human or coding agent, working in this repository. If `AGENTS.local.md` exists, read it too: it holds
 the maintainer's own machines, workers and publishing targets, and it wins over this file where they differ.
 
+**Repíteme = prove you understood (blocking, OWNER 2026-12-09).** When the OWNER asks you to repeat, restate or state back a prompt ("repíteme", "con tus palabras", "restate", "state them back"), it is literal. Before any other tool, skill or subagent, send a message readable in full (T3: `send_to_user`) that says in your own words, in Spanish, every principle and every request in the text just sent, none merged or dropped, each with what you will concretely do about it in this task. Pasting the text back, quoting a canonical version instead (even if a skill says to), listing only the tasks, or restating after you already started all count as ignoring it. Then continue, and keep those commitments until the task closes.
+
 ## First minute
 - `git config core.hooksPath tools/githooks` once per clone: pre-commit runs `tools/check_contracts.py --only opsec,docs`
   (no personal data, secrets or dead doc paths in tracked files); post-checkout links the gitignored setup into new worktrees.
@@ -69,6 +71,8 @@ Run the first row the change can break, once.
 - Web gate: `node tools/webgate.mjs http://127.0.0.1:5186/ 120 build/webgate.png`. Its `gateStop` is the one list of
   gate lines (STOP, abort, JS error or rejection, failed save, refused pipeline, pool exceeded); webgate,
   `test_compact_e2e.mjs` and `sweep.mjs` all fail on it.
+- Co-op load bench (online numbers only): `ONLINE=1 PACKS=1 node tools/bench_online.mjs <outdir>` on the Air; it serves
+  build/public-cdn, not web/, and refuses a stale package (rebuild with `tools/build_public.py --cdn`).
 - Contracts: `python3 tools/check_contracts.py [--strict-fresh]` (fresh = files match `web/out/maxpayne.inputs.json`,
   the stamp build.py writes; an `RN_BR=0` build has no .br and is never shippable).
 - One function vs Unicorn: `RN_FUNCS=<addr,..> .venv/bin/python tools/recomp/difftest.py`; every MMX form: `tools/recomp/difftest_mmx.py`.
