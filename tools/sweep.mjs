@@ -1,5 +1,6 @@
 // Usage: node tools/sweep.mjs [--levels a,b] [--jobs 2] [--secs 600]
 //        [--gpu webgpu|webgl] [--device desktop|phone] [--baseline results.json] [--launcher] [--saveload]
+//        [--query gpuworker=0,gl=webgl2]   (extra page parameters)
 //        [--env RN_HEAPPEAK=1,RN_GPALOG=1]   (extra host env; every console line goes to <level>/console.txt, 4 MB cap)
 import { fork, spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, symlinkSync, createWriteStream } from 'node:fs';
@@ -15,8 +16,8 @@ const script = fileURLToPath(import.meta.url);
 const round = n => +n.toFixed(2);
 const games = join(homedir(), 'Games/maxpayne-cc');
 
-async function browserRun({ port, level, gpu, device, dir, lastLevel, stopAt, launcher, saveload, profile, nomovies, nomusic, crash, env }) {
-  const { gateStop, launchGate } = await import('./webgate.mjs');
+async function browserRun({ port, level, gpu, device, dir, lastLevel, stopAt, launcher, saveload, profile, nomovies, nomusic, crash, env, query }) {
+  const { gateStop, launchGate, blankPicture } = await import('./webgate.mjs');
   // Quiet the launcher soundtrack in headless Chrome. Game mixing stays on.
   const lobby = new URL(`http://127.0.0.1:${port}/?launcher=1&quiet=1&files=server&device=${device}&env=RN_SOUNDLOG=1${env ? ',' + env : ''}`);
   if (gpu === 'webgl') lobby.searchParams.set('gl', 'webgl2');
@@ -24,6 +25,7 @@ async function browserRun({ port, level, gpu, device, dir, lastLevel, stopAt, la
   if (nomovies) lobby.searchParams.set('nomovies', '1');
   if (nomusic) lobby.searchParams.set('nomusic', '1');
   if (crash) lobby.searchParams.set('crash', '1');
+  for (const kv of query ? query.split(',') : []) lobby.searchParams.set(...kv.split('='));
   const url = new URL(lobby);
   if (!launcher) {
     url.searchParams.delete('launcher');
@@ -146,6 +148,8 @@ async function browserRun({ port, level, gpu, device, dir, lastLevel, stopAt, la
         }
         update({ reachedControl: true, startMs: controlSince, actualGpu: s.webgl ? 'webgl' : 'webgpu', actualDevice: s.device });
         await shot('control');
+        const blank = await blankPicture(page);
+        if (blank) fail(blank);
         if ((gpu === 'webgl') !== s.webgl) throw new Error('requested GPU backend unavailable');
         if (!s.total) throw new Error('level has no route');
         await page.evaluate(level => {
@@ -169,7 +173,7 @@ async function browserRun({ port, level, gpu, device, dir, lastLevel, stopAt, la
 }
 
 function telemetry(dir, row) {
-  const file = join(dir, 'webcheck.telemetry.ndjson');
+  const file = join(dir, `webcheck${row.port < 5200 ? '' : '-' + row.port}.telemetry.ndjson`);     // tools/serve.py names it
   const messages = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [];
   const header = messages.find(m => m.kind === 'session');
   row.deaths = header ? messages.filter(m => m.kind === 'death' && m.level === row.level && m.t <= (row.endMs ?? Infinity)).length : null;
@@ -262,7 +266,7 @@ function runLevel(level, options, output) {
         worker.once('close', code => finish(code ? 'browser worker exited: ' + code : ''));
         worker.send({ port, level, gpu: options.gpu, device: options.device, dir, lastLevel: level === order.at(-1), stopAt,
           launcher: options.launcher, saveload: options.saveload, profile: options.profile, nomovies: options.nomovies,
-          nomusic: options.nomusic, crash: options.crash, env: options.env });
+          nomusic: options.nomusic, crash: options.crash, env: options.env, query: options.query });
       });
     };
     serve(options.portBase);
@@ -317,7 +321,7 @@ if (process.argv[2] === '--worker') {
     const { values: options } = parseArgs({ options: {
       launcher: { type: 'boolean' }, saveload: { type: 'boolean' },
       nomovies: { type: 'boolean' }, nomusic: { type: 'boolean' }, crash: { type: 'boolean' },
-      profile: { type: 'string' }, env: { type: 'string' }, 'port-base': { type: 'string', default: '5190' },
+      profile: { type: 'string' }, env: { type: 'string' }, query: { type: 'string' }, 'port-base': { type: 'string', default: '5190' },
       levels: { type: 'string' }, jobs: { type: 'string', default: '2' }, secs: { type: 'string', default: '600' },
       gpu: { type: 'string', default: 'webgpu' }, device: { type: 'string', default: 'desktop' }, baseline: { type: 'string' }
     } });

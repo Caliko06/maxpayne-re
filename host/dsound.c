@@ -6,8 +6,13 @@
 // Output: web = a ring in the shared heap that web/audio.js plays; native = RN_WAV=out.wav records it.
 #include <math.h>
 #include <pthread.h>
+#include <strings.h>
 #include <time.h>
 #include "host.h"
+#include "moment.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #define DS_OK 0u
 #define DSERR_INVALIDPARAM 0x80070057u
@@ -16,7 +21,8 @@
 #define DSERR_NOINTERFACE 0x80004002u
 #define DSERR_PRIOLEVELNEEDED 0x88780046u
 #define RATE 44100
-#define LEAD 2048                       // frames mixed ahead of the clock (46 ms)
+#define LEAD 2048                       // frames mixed ahead of the clock (46 ms; 0 underruns across load spikes, DRC-locked)
+#define OUT_GAIN 0.67f                  // web/audio.js output gain; saturate ring at +-1/OUT_GAIN for +3.5 dB headroom
 
 #define TR(...) do { if (rn_trace()) rn_log("dsound " __VA_ARGS__); } while (0)
 // RN_SOUNDLOG: the first buffers, Plays and Stops (what the game feeds and for how long) and, every 3 s while the game
@@ -86,6 +92,7 @@ typedef struct {
     uint32_t pframes, pheld;
     float pin, pgain, p3max, pout;
     uint16_t nm;                        // index in vt[]: the name of the S_Sound that holds this voice (#11)
+    uint8_t play_fresh;                 // the current Play started at frame 0 (web/subs.js: a new voice, not a resume)
 } Obj;
 #define MAXO 512
 static Obj objs[MAXO];
@@ -136,19 +143,30 @@ static struct {
 } acct;
 // Per-name accounting of the sounds the game asks for (#11): sound_virtual names them every tick, play_begin/play_end
 // count the Plays that got a voice and one that left the mixer. Declared here because the mixer counts too.
-#define VN 384
-static struct { char name[48]; uint32_t virt, voiced, plays, audible; } vt[VN] = {{"unknown"}};
+#define VN 1024
+static struct { char name[64]; uint32_t virt, voiced, plays, audible; uint8_t voice; } vt[VN] = {{"unknown"}};
 static int nvt = 1;                     // slot 0 is "unknown": nm starts at 0 from the memset of a new slot
-// Index in vt[] of the file name of the S_Sound at guest s (data +0x114, length +0x118); a new name is added. -1 if full.
+// The sound folders with spoken lines (web/subs.js): comic voices, in-level lines, enemy barks, Max.
+static int is_voice(const char *nm) {
+    return !strncasecmp(nm, "story\\", 6) || !strncasecmp(nm, "ingame\\", 7) || !strncasecmp(nm, "enemy\\", 6) || !strncasecmp(nm, "characters\\max\\", 15);
+}
+// Index in vt[] of the file name of the S_Sound at guest s (data +0x114, length +0x118); a new name is added. -1 if full, or if
+// only subtitles want names and this is no voice: effects would fill the table in a long session.
 static int vt_index(Ctx *c, uint32_t s) {
-    char nm[48]; uint32_t np = 0, nl = 0, k = 0;
+    char nm[64]; uint32_t np = 0, nl = 0, k = 0;
     if (s >= LOW && s <= c->memsz - 0x120) { np = ld(c, s + 0x114, 4); nl = ld(c, s + 0x118, 4); }
     if (np < LOW || np > c->memsz - sizeof nm) np = 0;      // ld() does not check: a half-built S_Sound must not read outside guest memory
     for (; k < nl && k < sizeof nm - 1 && np; k++) nm[k] = (char)ld(c, np + k, 1);
     nm[k] = 0;
-    int j = 0;
+    int j = 0, voice = is_voice(nm);
+    if (!voice && !soundlog()) return -1;
     while (j < nvt && strcmp(vt[j].name, nm)) j++;
-    if (j == nvt) { if (nvt == VN) return -1; snprintf(vt[nvt++].name, sizeof vt[0].name, "%s", nm); }
+    if (j == nvt) {
+        if (nvt == VN) return -1;
+        snprintf(vt[nvt].name, sizeof vt[0].name, "%s", nm);
+        vt[nvt].voice = (uint8_t)voice;
+        nvt++;
+    }
     return j;
 }
 // The cue a Play starts: the S_Sound whose channel +0x143 holds this buffer (S_CHANNEL {owner, buffer, 3D buffer}, +4).
@@ -182,6 +200,18 @@ static int trace_cue(const Obj *o) {
     return soundlog() && (strstr(n, "default_hit_01") || strstr(n, "Default_hit_01") ||
            strstr(n, "metal_hit_01") || strstr(n, "shell_ricochet_01"));
 }
+// Start/stop of a spoken line for the subtitles (web/subs.js, toggle 24 in host/cheats.c). fresh = the Play starts
+// at the buffer's first frame (a new voice, or SetCurrentPosition(0)); a Play after a Stop elsewhere is a resume after a pause.
+uint32_t rn_subs_on(void);
+static void subs_note(const Obj *o, int playing, int fresh) {
+    if (!o->nm || o->nm >= VN || !vt[o->nm].voice) return;
+    const char *k = vt[o->nm].name;
+#ifdef __EMSCRIPTEN__
+    MAIN_THREAD_ASYNC_EM_ASM({ if (Module.rnSub) Module.rnSub(UTF8ToString($0), $1, $2); }, k, playing, fresh);
+#else
+    if (soundlog()) rn_log("dsound: subs %s %s%s", playing ? "play" : "stop", k, fresh ? " fresh" : "");
+#endif
+}
 static void play_end(Obj *o, int kind);
 static void play_begin(Obj *o) {                              // mx held
     if (o->in_play) play_end(o, E_REPLAYED);
@@ -195,6 +225,7 @@ static void play_begin(Obj *o) {                              // mx held
 static void play_end(Obj *o, int kind) {                      // mx held
     if (!o->in_play) return;
     o->in_play = 0;
+    subs_note(o, 0, 0);
     static unsigned results;
     if (trace_cue(o) && results++ < 200) rn_log("dsound cue result: %s frames %u input %.6f output %.6f end %s", vt[o->nm].name,
                                o->pframes, o->pin, o->pout, end_name[kind]);
@@ -343,6 +374,24 @@ static Obj *any_obj(Ctx *c) {
     rn_halt(c, "dsound: %08x is not a live object", ARG(0));
     return NULL;
 }
+// host/moment.c: every sound goes on from where it was. The mixer stays locked while guest memory (the samples) is written.
+int dsound_moment(Ctx *c, int op) {
+    (void)c;
+    static Obj *sv; static Block svp[64]; static int n, np, vol; static float lis[10];
+    if (op == MOM_SAVE || op == MOM_LOCK) pthread_mutex_lock(&mx);
+    if (op == MOM_SAVE) {
+        if (!sv) sv = malloc(sizeof objs);
+        if (!sv) { pthread_mutex_unlock(&mx); return MOM_MEMORY; }
+        memcpy(sv, objs, sizeof objs); memcpy(svp, pool, sizeof pool); n = nobjs; np = npool; vol = master;
+        memcpy(lis, lis_pos, 12); memcpy(lis + 3, lis_front, 12); memcpy(lis + 6, lis_top, 12); lis[9] = lis_rolloff;
+    }
+    if (op == MOM_RESTORE && sv) {
+        memcpy(objs, sv, sizeof objs); memcpy(pool, svp, sizeof pool); nobjs = n; npool = np; master = vol;
+        memcpy(lis_pos, lis, 12); memcpy(lis_front, lis + 3, 12); memcpy(lis_top, lis + 6, 12); lis_rolloff = lis[9];
+    }
+    if (op == MOM_UNLOCK || op == MOM_RESTORE) pthread_mutex_unlock(&mx);
+    return 0;
+}
 static uint32_t AddRef_(Ctx *c) { Obj *o = any_obj(c); return o ? ++o->refs : 0; }
 // The last Release of a buffer stops it and frees its slot and data block (reused in pool[64] or freed via guest_free);
 // a 3D interface releases its buffer with itself.
@@ -395,10 +444,11 @@ static void emit(const float *f, uint32_t n) {
     int64_t old = (int64_t)w - RING, taken = __atomic_load_n(&ring_hdr[1], __ATOMIC_RELAXED), first = old > taken ? old : taken;
     if (first < 0) first = 0;
     if (old + (int64_t)n > first) __atomic_fetch_add(&ring_hdr[9], (uint32_t)(old + n - first), __ATOMIC_RELAXED);
+    const float lim = 1.0f / OUT_GAIN;
     for (uint32_t k = 0; k < n; k++, w++)
         for (int c = 0; c < 2; c++) {
             float v = f[2 * k + c];
-            if (v < -1 || v > 1) { clipped++; v = v < 0 ? -1 : 1; }
+            if (v < -lim || v > lim) { clipped++; v = v < 0 ? -lim : lim; }
             ring[2 * (w % RING) + c] = v;
         }
     if (clipped) __atomic_fetch_add(&ring_hdr[7], clipped, __ATOMIC_RELAXED);
@@ -478,6 +528,7 @@ static void gain3d(const Obj *o, float *a, float *pan) {
 static void mix(uint32_t n) {
     memset(out, 0, 8u * n);
     float m = gain(master);
+    const int log_on = soundlog();
     for (int k = 0; k < nobjs; k++) {
         Obj *o = &objs[k];
         if (o->iface != I_BUF || o->primary || !o->playing || !o->size) continue;
@@ -486,53 +537,163 @@ static void mix(uint32_t n) {
         float g = gain(o->volume) * m;
         float gl = g * (o->pan > 0 ? gain(-o->pan) : 1), gr = g * (o->pan < 0 ? gain(o->pan) : 1);
         float a3 = 1;
-        o->pgain = fmaxf(o->pgain, fmaxf(gl, gr));
+        if (log_on) o->pgain = fmaxf(o->pgain, fmaxf(gl, gr));
         if (o->has3d) {                                    // DS3D without HRTF: the game puts the source in listener space
             float p3;                                      // (0x1030ae20) and the listener at the origin, so this is cheap
             gain3d(o, &a3, &p3);
             gl *= a3 * (p3 > 0 ? 1 - p3 : 1); gr *= a3 * (p3 < 0 ? 1 + p3 : 1);
         }
-        o->p3max = fmaxf(o->p3max, a3);
+        if (log_on) o->p3max = fmaxf(o->p3max, a3);
         float pin = 0, pout = 0;
         uint32_t done = 0;
         int ended = 0;
-        for (uint32_t j = 0; j < n; j++) {
-            if (o->looping && o->unlocks >= 2 && o->avail < 2) {   // the game did not refill: wait for it, no stale lap, no skip
-                if (!o->held) {
-                    o->held = 1;
-                    rn_telem.starves++; rn_telem.starve_buf = (uint32_t)k;
-                    if (rn_telem.starves <= 20)
-                        rn_log("dsound stream %d: held, the game did not refill (%u frames, %u Hz, %u ch, %u Unlocks)", k, frames,
-                               o->freq ? o->freq : o->rate, o->channels, o->unlocks);
-                    if (rn_telem.starves <= 5) dispatch_threads_report();
-                }
-                o->pheld += n - j;
-                break;
-            }
+        int is_stream = o->looping && o->unlocks >= 2;
+        if (step == 1.0 && o->pos == (double)(uint32_t)o->pos) {
+            // Native 44.1 kHz, exact integer phase (t == 0): Hermite evaluates identically to sample(o, a, ch).
             uint32_t a = (uint32_t)o->pos;
-            float t = (float)(o->pos - a);
-            float h0 = hermite(o, frames, a, t, 0), h1 = (o->channels == 1) ? h0 : hermite(o, frames, a, t, 1);
-            float dither = 1.0f;                        // 1 except in the 128 frames on each side of a hold
-            if (o->fade_in > 0) dither = 1.0f - (float)--o->fade_in / 128.0f;
-            if (o->looping && o->unlocks >= 2) {         // and let the last frames before the hold die out
-                float tail = (float)o->avail / (128.0f * (float)step);
-                if (tail < 1.0f && tail < dither) dither = tail < 0 ? 0 : tail;
+            const uint8_t *base = g_ctx->mem + o->data;
+            const uint32_t align = o->align;
+            const int bits = o->bits, ch = o->channels;
+            for (uint32_t j = 0; j < n;) {
+                if (is_stream && o->avail < 2) {
+                    if (!o->held) {
+                        o->held = 1;
+                        rn_telem.starves++; rn_telem.starve_buf = (uint32_t)k;
+                        if (rn_telem.starves <= 20)
+                            rn_log("dsound stream %d: held, the game did not refill (%u frames, %u Hz, %u ch, %u Unlocks)", k, frames,
+                                   o->freq ? o->freq : o->rate, o->channels, o->unlocks);
+                        if (rn_telem.starves <= 5) dispatch_threads_report();
+                    }
+                    o->pheld += n - j;
+                    break;
+                }
+                if (o->fade_in > 0 || (is_stream && o->avail < 128.0)) {
+                    float h0 = sample(o, a, 0), h1 = (ch == 1) ? h0 : sample(o, a, 1);
+                    float dither = 1.0f;
+                    if (o->fade_in > 0) dither = 1.0f - (float)--o->fade_in / 128.0f;
+                    if (is_stream) {
+                        float tail = (float)o->avail / 128.0f;
+                        if (tail < 1.0f && tail < dither) dither = tail < 0 ? 0 : tail;
+                    }
+                    float l = gl * dither * h0, r = gr * dither * h1;
+                    out[2 * j] += l;
+                    out[2 * j + 1] += r;
+                    if (log_on) { pin = fmaxf(pin, fmaxf(fabsf(h0), fabsf(h1))); pout = fmaxf(pout, fmaxf(fabsf(l), fabsf(r))); }
+                    j++; done++; a++;
+                    o->pos += 1.0; o->avail -= 1.0; o->since_unlock += 1.0;
+                    if (a >= frames) {
+                        if (o->looping) { a = 0; o->pos = 0.0; }
+                        else { o->playing = 0; o->pos = 0.0; ended = 1; break; }
+                    }
+                    continue;
+                }
+                uint32_t run = n - j;
+                uint32_t to_end = frames - a;
+                if (run > to_end) run = to_end;
+                if (is_stream) {
+                    uint32_t to_tail = (uint32_t)(o->avail - 128.0) + 1u;
+                    if (run > to_tail) run = to_tail;
+                }
+                const uint8_t *p = base + (size_t)a * align;
+                float *dst = out + 2 * j;
+                if (!log_on) {
+                    if (bits == 16) {
+                        const float sl = gl * (1.0f / 32768.0f), sr = gr * (1.0f / 32768.0f);
+                        if (ch == 2) {
+                            for (uint32_t i = 0; i < run; i++, p += align) {
+                                int16_t s0, s1;
+                                memcpy(&s0, p, 2); memcpy(&s1, p + 2, 2);
+                                dst[2 * i] += (float)s0 * sl;
+                                dst[2 * i + 1] += (float)s1 * sr;
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < run; i++, p += align) {
+                                int16_t s0;
+                                memcpy(&s0, p, 2);
+                                float sf = (float)s0;
+                                dst[2 * i] += sf * sl;
+                                dst[2 * i + 1] += sf * sr;
+                            }
+                        }
+                    } else {
+                        const float sl = gl * (1.0f / 128.0f), sr = gr * (1.0f / 128.0f);
+                        if (ch == 2) {
+                            for (uint32_t i = 0; i < run; i++, p += align) {
+                                dst[2 * i] += (float)((int)p[0] - 128) * sl;
+                                dst[2 * i + 1] += (float)((int)p[1] - 128) * sr;
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < run; i++, p += align) {
+                                float sf = (float)((int)p[0] - 128);
+                                dst[2 * i] += sf * sl;
+                                dst[2 * i + 1] += sf * sr;
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < run; i++, p += align) {
+                        float h0, h1;
+                        if (bits == 16) {
+                            int16_t s0; memcpy(&s0, p, 2); h0 = s0 / 32768.0f;
+                            if (ch == 2) { int16_t s1; memcpy(&s1, p + 2, 2); h1 = s1 / 32768.0f; } else h1 = h0;
+                        } else {
+                            h0 = ((int)p[0] - 128) / 128.0f;
+                            h1 = (ch == 2) ? ((int)p[1] - 128) / 128.0f : h0;
+                        }
+                        float l = gl * h0, r = gr * h1;
+                        dst[2 * i] += l;
+                        dst[2 * i + 1] += r;
+                        pin = fmaxf(pin, fmaxf(fabsf(h0), fabsf(h1)));
+                        pout = fmaxf(pout, fmaxf(fabsf(l), fabsf(r)));
+                    }
+                }
+                j += run; done += run; a += run;
+                o->pos += (double)run; o->avail -= (double)run; o->since_unlock += (double)run;
+                if (a >= frames) {
+                    if (o->looping) { a = 0; o->pos = 0.0; }
+                    else { o->playing = 0; o->pos = 0.0; ended = 1; break; }
+                }
             }
-            float l = gl * dither * h0, r = gr * dither * h1;
-            out[2 * j] += l;
-            out[2 * j + 1] += r;
-            pin = fmaxf(pin, fmaxf(fabsf(h0), fabsf(h1))); pout = fmaxf(pout, fmaxf(fabsf(l), fabsf(r)));
-            done++;
-            o->pos += step;
-            o->avail -= step;
-            o->since_unlock += step;
-            if (o->pos >= frames) {
-                if (o->looping) o->pos -= frames * floor(o->pos / frames);
-                else { o->playing = 0; o->pos = 0; ended = 1; break; }   // Wine resets the cursor at the end: check
+        } else {
+            for (uint32_t j = 0; j < n; j++) {
+                if (is_stream && o->avail < 2) {   // the game did not refill: wait for it, no stale lap, no skip
+                    if (!o->held) {
+                        o->held = 1;
+                        rn_telem.starves++; rn_telem.starve_buf = (uint32_t)k;
+                        if (rn_telem.starves <= 20)
+                            rn_log("dsound stream %d: held, the game did not refill (%u frames, %u Hz, %u ch, %u Unlocks)", k, frames,
+                                   o->freq ? o->freq : o->rate, o->channels, o->unlocks);
+                        if (rn_telem.starves <= 5) dispatch_threads_report();
+                    }
+                    o->pheld += n - j;
+                    break;
+                }
+                uint32_t a = (uint32_t)o->pos;
+                float t = (float)(o->pos - a);
+                float h0 = hermite(o, frames, a, t, 0), h1 = (o->channels == 1) ? h0 : hermite(o, frames, a, t, 1);
+                float dither = 1.0f;                        // 1 except in the 128 frames on each side of a hold
+                if (o->fade_in > 0) dither = 1.0f - (float)--o->fade_in / 128.0f;
+                if (is_stream) {         // and let the last frames before the hold die out
+                    float tail = (float)o->avail / (128.0f * (float)step);
+                    if (tail < 1.0f && tail < dither) dither = tail < 0 ? 0 : tail;
+                }
+                float l = gl * dither * h0, r = gr * dither * h1;
+                out[2 * j] += l;
+                out[2 * j + 1] += r;
+                if (log_on) { pin = fmaxf(pin, fmaxf(fabsf(h0), fabsf(h1))); pout = fmaxf(pout, fmaxf(fabsf(l), fabsf(r))); }
+                done++;
+                o->pos += step;
+                o->avail -= step;
+                o->since_unlock += step;
+                if (o->pos >= frames) {
+                    if (o->looping) o->pos -= frames * floor(o->pos / frames);
+                    else { o->playing = 0; o->pos = 0; ended = 1; break; }   // Wine resets the cursor at the end: check
+                }
             }
         }
         o->mixed_pos += done * step;
-        o->pframes += done; o->pin = fmaxf(o->pin, pin); o->pout = fmaxf(o->pout, pout);
+        o->pframes += done;
+        if (log_on) { o->pin = fmaxf(o->pin, pin); o->pout = fmaxf(o->pout, pout); }
         if (ended) play_end(o, E_DATA_END);
         if (o->looping && o->unlocks >= 2) {                // a stream: the game refills it as it plays
             uint32_t pm = (uint32_t)(1000 * o->since_unlock / frames);
@@ -605,6 +766,8 @@ static void *mixer(void *arg) {
     mixed = clock_frames();
     for (;;) {
         uint64_t want = clock_frames() + LEAD;
+        // Cap catch-up lag at 250 ms after a level load or backgrounded tab so the mixer does not overwrite the ring.
+        if (want > mixed + RATE / 4) mixed = want - LEAD;
         while (mixed < want) {
             // Release mx between short quanta: SetFrequency's bullet-time ramp must not wait for a 4096-frame catch-up.
             uint32_t n = want - mixed > 256 ? 256 : (uint32_t)(want - mixed);
@@ -631,9 +794,23 @@ static void dsound_start(void) {
     open_wav();
 #endif
     pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 256 << 10);
     void rn_threads_live(int d, const char *who);     // host/threads.c (RN_THREADLOG)
     rn_threads_live(1, "mixer");
-    if (pthread_create(&t, NULL, mixer, NULL)) { rn_threads_live(-1, "mixer"); rn_log("dsound: pthread_create for the mixer failed"); }
+    if (pthread_create(&t, &a, mixer, NULL)) { rn_threads_live(-1, "mixer"); rn_log("dsound: pthread_create for the mixer failed"); }
+    pthread_attr_destroy(&a);
+}
+void dsound_go(void) { if (nobjs) dsound_start(); }
+int dsound_born(Ctx *c) {
+    (void)c;
+    pthread_mutex_lock(&mx);
+    SNAP(vtables); SNAP(nobjs); snap(objs, sizeof(Obj) * (size_t)nobjs); SNAP(master); SNAP(pool); SNAP(npool);
+    SNAP(lis_pos); SNAP(lis_front); SNAP(lis_top); SNAP(lis_rolloff);
+    if (rn_born_load) for (int k = 0; k < nobjs; k++) { objs[k].nm = 0; objs[k].in_play = 0; }      // names and counts of the other process
+    pthread_mutex_unlock(&mx);
+    return 0;
 }
 static uint32_t DirectSoundCreate_(Ctx *c) {
     uint32_t guid = ARG(0), out_p = ARG(1);
@@ -861,6 +1038,18 @@ static uint32_t IDirectSoundBuffer_GetStatus(Ctx *c) {
 }
 static uint32_t IDirectSoundBuffer_Initialize(Ctx *c) { SELF(I_BUF); return 0x88780082u; }   // DSERR_ALREADYINITIALIZED
 static uint32_t IDirectSoundBuffer_Restore(Ctx *c) { SELF(I_BUF); return DS_OK; }
+// Active Lock..Unlock state on the calling guest thread so host/files.c knows a ReadFile is streaming PCM samples
+// directly into a locked DirectSound buffer (S_Sound::refill -> S_WaveLoader::getData -> R_UnbufferedFileStream::read).
+static __thread Obj *ds_lock_buf;
+static __thread int ds_lock_late;
+int rn_dsound_stream_silence(uint8_t *sil_byte) {
+    if (!ds_lock_buf || ds_lock_buf->primary) return 0;
+    if (sil_byte) *sil_byte = ds_lock_buf->bits == 8 ? 0x80u : 0x00u;
+    return 1;
+}
+void rn_dsound_note_late_silence(void) {
+    if (ds_lock_buf) ds_lock_late = 1;
+}
 // Lock(dwOffset, dwBytes, ppvAudioPtr1, pdwAudioBytes1, ppvAudioPtr2, pdwAudioBytes2, dwFlags):
 // DSBLOCK_FROMWRITECURSOR 1, DSBLOCK_ENTIREBUFFER 2. A range past the end wraps into the second part.
 static uint32_t IDirectSoundBuffer_Lock(Ctx *c) {
@@ -879,12 +1068,15 @@ static uint32_t IDirectSoundBuffer_Lock(Ctx *c) {
     if (p2) st(c, p2, n > a ? o->data : 0, 4);
     if (n2) st(c, n2, n - a, 4);
     if (n > a && !p2) return DSERR_INVALIDPARAM;
+    ds_lock_buf = o; ds_lock_late = 0;
     return DS_OK;
 }
 static uint32_t IDirectSoundBuffer_Unlock(Ctx *c) {
     SELF(I_BUF);
     uint32_t frames = o->size / o->align, nf = (ARG(2) + ARG(4)) / o->align;
     uint32_t off = ARG(1) - o->data, hi = off + ARG(2) + ARG(4);   // ARG(1) is the pointer Lock handed out
+    int late = ds_lock_buf == o && ds_lock_late;
+    if (ds_lock_buf == o) { ds_lock_buf = NULL; ds_lock_late = 0; }
     pthread_mutex_lock(&mx);
     if (ARG(1) >= o->data && ARG(1) < o->data + o->size) {   // a pointer outside the buffer proves nothing
         if (off < o->wrote_lo || (!o->wrote_lo && !o->wrote_hi)) o->wrote_lo = off;
@@ -892,7 +1084,7 @@ static uint32_t IDirectSoundBuffer_Unlock(Ctx *c) {
     }
     o->since_unlock = 0; o->unlocks++; o->streamed += ARG(2) + ARG(4); o->written = 1;
     o->avail = nf >= frames ? frames : fmin(frames, fmax(o->avail, 0) + nf);
-    if (o->held) o->fade_in = 128;      // 3 ms: takes the click off the resume, loses no data
+    if (o->held || late) o->fade_in = 128;      // 3 ms: takes the click off resume after hold or late async silence
     o->held = 0;
     pthread_mutex_unlock(&mx);
     return DS_OK;
@@ -902,11 +1094,11 @@ static uint32_t IDirectSoundBuffer_Play(Ctx *c) {
     SELF(I_BUF);
     uint32_t flags = ARG(3);
     if (o->primary && !(flags & 1)) return DSERR_INVALIDPARAM;
-    int cue = (soundlog() && !o->primary) ? cue_of_buffer(c, ARG(0)) : 0;
+    int cue = ((soundlog() || rn_subs_on()) && !o->primary) ? cue_of_buffer(c, ARG(0)) : 0;
     pthread_mutex_lock(&mx);
     if (!o->primary) {
         acct.plays++;
-        if (!o->playing) { o->nm = (uint16_t)cue; o->mixed_pos = o->play_pos = o->pos; play_begin(o); o->play_us = now_us(); }     // Play on a playing buffer only updates its looping flag
+        if (!o->playing) { o->nm = (uint16_t)cue; o->mixed_pos = o->play_pos = o->pos; o->play_fresh = o->pos == 0; play_begin(o); o->play_us = now_us(); subs_note(o, 1, o->play_fresh); }     // Play on a playing buffer only updates its looping flag
     }
     o->playing = 1;
     o->looping = flags & 1;
@@ -979,8 +1171,33 @@ static uint32_t IDirectSound3DListener_SetVelocity(Ctx *c) { SELF(I_L3D); return
 static uint32_t vt_ticks, vt_full;
 static float gfl(Ctx *c, uint32_t a) { float f; memcpy(&f, G(a), 4); return f; }
 static uint8_t vwhy[VN];                // one line per name, the first time it is seen without a voice
+// A Play that ran before its voice was named (cue_of_buffer found nothing: every graphic novel voice in the web build,
+// 2026-12-11 RN_SOUNDLOG run, 13 Plays all "unknown") gets the name of the S_Sound whose channel holds the buffer.
+static void name_late(Ctx *c, int j, uint32_t ch) {
+    uint32_t buf = ld(c, ch + 4, 4);
+    pthread_mutex_lock(&mx);                // the mixer reads in_play/nm of these under mx (play_end)
+    for (int k = 0; k < nobjs; k++)
+        if (objs[k].iface == I_BUF && objs[k].guest == buf && objs[k].in_play && !objs[k].nm) {
+            objs[k].nm = (uint16_t)j;
+            subs_note(&objs[k], 1, objs[k].play_fresh);
+        }
+    pthread_mutex_unlock(&mx);
+}
 static void sound_virtual(Ctx *c) {
-    if (!soundlog()) return;
+    if (!soundlog()) {                      // subtitles only: name the voices, count nothing
+        if (!rn_subs_on()) return;
+        uint32_t b = ld(c, 0x10315974, 4), e = ld(c, 0x10315978, 4);
+        if (b < LOW || e < b || e - b > 4096 || e > c->memsz) return;
+        for (uint32_t p = b; p < e; p += 4) {
+            uint32_t s = ld(c, p, 4);
+            if (s < LOW || s > c->memsz - 0x194) continue;
+            uint32_t ch = ld(c, s + 0x143, 4);
+            if (ch < LOW || ch > c->memsz - 8) continue;
+            int j = vt_index(c, s);
+            if (j > 0) name_late(c, j, ch);
+        }
+        return;
+    }
     uint32_t b = ld(c, 0x10315974, 4), e = ld(c, 0x10315978, 4), voices = ld(c, 0x10315020, 4), used = 0;
     if (b < LOW || e < b || e - b > 4096 || e > c->memsz) return;
     vt_ticks++;
@@ -996,11 +1213,7 @@ static void sound_virtual(Ctx *c) {
         const char *nm = vt[j].name;
         if (ch) {
             vt[j].voiced++;
-            uint32_t buf = ld(c, ch + 4, 4);     // a Play that ran before the voice was named (cue_of_buffer found nothing) gets it now
-            pthread_mutex_lock(&mx);                // the mixer reads in_play/nm of these under mx (play_end)
-            for (int k = 0; k < nobjs; k++)
-                if (objs[k].iface == I_BUF && objs[k].guest == buf && objs[k].in_play && !objs[k].nm) objs[k].nm = (uint16_t)j;
-            pthread_mutex_unlock(&mx);
+            name_late(c, j, ch);
         } else {
             vt[j].virt++;
             if (!vwhy[j]) {                        // one line per name: audibility, 3D and distance

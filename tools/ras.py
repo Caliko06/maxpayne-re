@@ -141,12 +141,17 @@ CHAPTER_LIST = [lvl for _, items in LEVELS for lvl, _ in items]  # 26 chapters -
 
 # Custom menu IDs handled by host/cheats.c (outside retail ranges: items 2..6, enabled 5..10, toggles 1..8, pages 1..5).
 MENU_ANCHOR = "\t[Menu]\n\t{\n\t\t[Properties]\n\t\tName = GCID_CREDITS;"
+MENU_END_ANCHOR = "\t\tToolTip = GCID_QUIT_NO_TIP;\n\t\tID = 0;\n\t}\n"
 CHAPTERS_ANCHOR = "\t[Menu]\n\t{\n\t\t[Properties]\n\t\tName = GCID_LOAD;"     # Root: right after New Game
 # x_data menu.txt header: 11 Root lines with Chapters need a lower center to clear the logo and stay above the tooltip.
 MENU_OFFSET_OLD = "MenuTextOffsetY \t= 265;"
 MENU_OFFSET_NEW = "MenuTextOffsetY \t= 274;"
 ONINIT_ANCHOR = '\t[Message] String = "maxpayne_gamemode->gm_enablegamelevel( \\"\\", "normal" );";\n'
 ONINIT_EXTRA = "".join(ONINIT_ANCHOR.replace("normal", m) for m in ("nightmare", "hell", "timedmode"))
+# Options > Sound: the Subtitles toggle (id 24, host/cheats.c) goes right after the effects volume slider.
+SUBS_ANCHOR = "\t\t\tID = MENUID_SLIDER_SFXVOLUME;\n\t\t\tTicks =\t25;\n"
+# Options: Language item (id 124, host/cheats.c) goes right before Options' Back line (after Sound).
+LANG_ANCHOR = "\t\t\tID = 0;\n\t\t}\n\n\t\t[Back]\n\t\tName = GCID_BACK;"
 
 
 def _item(name, tab, item_id="MENUID_ITEM", tip="", msgs=()):
@@ -180,11 +185,11 @@ def menu_patch_chapters():
             idx += 1
         chap_body += _page(part, part, sub, 2, tip=f"{part} chapters")
     assert idx == 200 + len(CHAPTER_LIST)
-    return _page("Chapters", "Chapters", chap_body, 1, 23, "Play any chapter right away") + "\n"
+    return _page("Jump to Chapter", "Jump to Chapter", chap_body, 1, 23, "Start any chapter with the gear you would carry by then") + "\n"
 
 
 def menu_patch_pages():
-    """Native Co-op (id 20) and Cheats (id 6) pages inserted into x_data's menu.txt before Credits."""
+    """Root's Co-op page and Cheats entry, inserted before Credits."""
 
     # Open Games submenu (id 21): 6 live lobby slots renamed at runtime via P_Text::print + Refresh.
     lobbies_body = "".join(
@@ -195,34 +200,55 @@ def menu_patch_pages():
 
     # Hidden confirmation page (id 22) placed after Co-op's [Back]; host/cheats.c pops it out of Co-op's visible count
     # and opens it via 0x6317d0 when Host picks a chapter while P2 is not Ready.
-    confirm_body = (_item('"Wait"', 3, 120, "Stay in menu until your partner is ready") +
-                    _item('"Start Anyway"', 3, 121, "Load the selected chapter now and pull your partner in"))
+    confirm_body = (_item('"Keep Waiting"', 3, 120, "Stay in menu until your partner is ready") +
+                    _item('"Start Anyway"', 3, 121, "Load the chapter now and bring your partner in"))
     confirm_page = _page("", "Partner Not Ready", confirm_body, 2, 22)
 
+    # Who can find, stay in and cheat in the host's game: set once, so one level down (id 26) like the game's own Options.
+    options_body = (_toggle("Public Game", 20, 3, "Anyone can find your game under Open Games") +
+                    _toggle("Kick Idle Partner", 22, 3, "Remove a partner who does nothing for 90 seconds") +
+                    _toggle("Share Cheats", 23, 3, "Give both players the host's active cheats"))
+    options_page = _page("Host Options", "Host Options", options_body, 2, 26, "Who can join your game and what they share")
+
+    # Get in a game, then start it, then its rules. host/cheats.c renames 100 and 101 with the state and writes the count beside the headline.
     coop_body = (
         _item('"Quick Join"', 2, 100, "Join an open public game right now") +
-        _item('"Host Game"', 2, 101, "Open a public game for anyone to join") +
-        _toggle("Public Game", 20, 2, "List your game in the public lobby (on by default)") +
         lobbies_page +
         _item('"Join by Code"', 2, 102, "Enter a game code or paste an invite link") +
+        _item('"Host Game"', 2, 101, "Open a public game for anyone to join") +
+        _item('"Select Chapter"', 2, 103, "Pick a chapter to play together") +
         _toggle("Ready", 21, 2, "Signal the host you are ready to play") +
-        _toggle("Idle Kick (90s)", 22, 2, "Drop an idle partner after 90s to reopen the slot") +
-        _toggle("Share Cheats", 23, 2, "Give both players the host's active cheats") +
-        _item('"Select Chapter"', 2, 103, "Pick a chapter to play together")
+        options_page
     )
-    coop_page = _page("Open Co-op", "Co-op", coop_body, 1, 20, "2-player online co-op - Host or join from the menu",
+    coop_page = _page("Co-op", "Co-op", coop_body, 1, 20, "Play online with a friend - Host a game or join one",
                       tail=confirm_page)
+    return coop_page + "\n" + _item('"Cheats"', 1, 122, "Cheats and chapter select (F1)") + "\n"
 
+
+def menu_patch_subs():
+    """Sound page toggle: subtitles of every spoken line, in the visitor's language (web/subs.js)."""
+    return "\n" + _toggle("Subtitles", 24, 3, "Show what the characters say as text")
+
+
+def menu_patch_lang():
+    """Options page item: opens the language picker (id 124, host/cheats.c -> web/stop.js MPPickLang)."""
+    return "\n" + _item('"Language"', 2, 124, "Choose the language of menus and subtitles")
+
+
+def menu_patch_cheats():
+    """Root's two hidden tail pages. Their native Back lines both return to Root."""
     cheats_body = (
-        _toggle("God Mode", 10, 2, "Invincible - on until the page reloads") +
+        _toggle("God Mode", 10, 2, "You take no damage - on until the page reloads") +
         _toggle("All Weapons", 11, 2, "Every weapon and ammo - on until the page reloads") +
         _toggle("Infinite Ammo", 12, 2, "Unlimited ammo - on until the page reloads") +
         _toggle("Bullet Time", 13, 2, "Unlimited Bullet Time - on until the page reloads") +
-        _toggle("NoClip", 14, 2, "Walk through walls - on until the page reloads") +
+        _toggle("Walk Through Walls", 14, 2, "Walk through walls - on until the page reloads") +
         _item('"Select Chapter"', 2, 103, "Jump to any chapter")
     )
-    cheats_page = _page("Cheats", "Cheats", cheats_body, 1, 6, "Cheats and chapter select (F1)")
-    return coop_page + "\n" + cheats_page + "\n"
+    cheats_page = _page("", "Cheats", cheats_body, 1, 6)
+    warning_body = _item('"Continue to Cheats"', 2, 123, "With Share Cheats on, host cheats affect both players")
+    warning_page = _page("", "Cheats change gameplay", warning_body, 1, 25)
+    return "\n" + cheats_page + "\n" + warning_page
 
 
 def _c_str(s):
@@ -238,25 +264,50 @@ def _c_str(s):
     return "".join(out)
 
 
+def chapter_loadouts():
+    """Per chapter, the host/jump.c '@inv:' spec (own:weapon=n,...:infinite) from web/loadout.js (tools/loadout_table.py), "" if none."""
+    import json
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "loadout.js")).read()
+    table = json.loads(src[src.index("{"):src.rindex("}") + 1])
+    return [":".join((",".join(t["own"]), ",".join(f"{w}={n}" for w, n in t["ammo"].items()), ",".join(t["inf"])))
+            if (t := table.get(lvl)) else "" for lvl in CHAPTER_LIST]
+
+
 def menu_patch_inc():
     """C header fragment (build/gen/menu_patch.inc) included by host/files.c and host/cheats.c."""
     pages = menu_patch_pages().replace("\n", "\r\n")
     anchor = MENU_ANCHOR.replace("\n", "\r\n")
+    end_anchor = MENU_END_ANCHOR.replace("\n", "\r\n")
+    cheats = menu_patch_cheats().replace("\n", "\r\n")
     chapters = menu_patch_chapters().replace("\n", "\r\n")
     chapters_anchor = CHAPTERS_ANCHOR.replace("\n", "\r\n")
     oninit_anchor = ONINIT_ANCHOR.replace("\n", "\r\n")
     oninit_extra = ONINIT_EXTRA.replace("\n", "\r\n")
+    subs_anchor = SUBS_ANCHOR.replace("\n", "\r\n")
+    subs = menu_patch_subs().replace("\n", "\r\n")
+    lang_anchor = LANG_ANCHOR.replace("\n", "\r\n")
+    lang_anchor_head = "\t\t\tID = 0;\r\n\t\t}\r\n"
+    lang = menu_patch_lang().replace("\n", "\r\n")
     chaps = ", ".join(f'"{lvl}"' for lvl in CHAPTER_LIST)
+    loads = ", ".join(f'"{s}"' for s in chapter_loadouts())
     return (
         "// GENERATED by tools/ras.py menu_patch_inc() via tools/recomp/build.py: do not edit.\n"
         f"#define MENU_CHAPTER_COUNT {len(CHAPTER_LIST)}\n"
         f"static const char *const MENU_CHAPTERS[{len(CHAPTER_LIST)}] = {{{chaps}}};\n"
+        f"static const char *const MENU_CHAPTER_LOADOUT[{len(CHAPTER_LIST)}] = {{{loads}}};\n"
         f"static const char MENU_PATCH_ANCHOR[] = {_c_str(anchor)};\n"
         f"static const char MENU_PATCH_PAGES[] = {_c_str(pages)};\n"
+        f"static const char MENU_PATCH_END_ANCHOR[] = {_c_str(end_anchor)};\n"
+        f"static const char MENU_PATCH_CHEATS[] = {_c_str(cheats)};\n"
         f"static const char MENU_PATCH_ONINIT_ANCHOR[] = {_c_str(oninit_anchor)};\n"
         f"static const char MENU_PATCH_ONINIT_EXTRA[] = {_c_str(oninit_extra)};\n"
         f"static const char MENU_PATCH_CHAPTERS_ANCHOR[] = {_c_str(chapters_anchor)};\n"
         f"static const char MENU_PATCH_CHAPTERS_PAGE[] = {_c_str(chapters)};\n"
+        f"static const char MENU_PATCH_SUBS_ANCHOR[] = {_c_str(subs_anchor)};\n"
+        f"static const char MENU_PATCH_SUBS[] = {_c_str(subs)};\n"
+        f"static const char MENU_PATCH_LANG_ANCHOR[] = {_c_str(lang_anchor)};\n"
+        f"static const char MENU_PATCH_LANG_HEAD[] = {_c_str(lang_anchor_head)};\n"
+        f"static const char MENU_PATCH_LANG[] = {_c_str(lang)};\n"
         f"static const char MENU_PATCH_OFFSET_OLD[] = {_c_str(MENU_OFFSET_OLD)};\n"
         f"static const char MENU_PATCH_OFFSET_NEW[] = {_c_str(MENU_OFFSET_NEW)};\n"
     )
@@ -264,13 +315,18 @@ def menu_patch_inc():
 
 def cheats_menu(text):
     """x_data's menu.txt (\\data\\menu\\, CRLF): menu center lowered, difficulties unlocked, Chapters (id 23) before
-    Load Game, Co-op (id 20) and Cheats (id 6) before Credits. Same order and bytes as host/files.c init_virtual_menu."""
+    Load Game, Subtitles toggle on Options > Sound, Language item in Options, Co-op and the Cheats entry before Credits, hidden Cheats pages at the end of Root.
+    Same order and bytes as host/files.c init_virtual_menu."""
     t = text.replace("\r\n", "\n")
-    assert all(t.count(a) == 1 for a in (MENU_OFFSET_OLD, ONINIT_ANCHOR, CHAPTERS_ANCHOR, MENU_ANCHOR))
+    assert all(t.count(a) == 1 for a in (MENU_OFFSET_OLD, ONINIT_ANCHOR, CHAPTERS_ANCHOR, SUBS_ANCHOR, LANG_ANCHOR, MENU_ANCHOR, MENU_END_ANCHOR))
     t = t.replace(MENU_OFFSET_OLD, MENU_OFFSET_NEW)
     t = t.replace(ONINIT_ANCHOR, ONINIT_ANCHOR + ONINIT_EXTRA)
     t = t.replace(CHAPTERS_ANCHOR, menu_patch_chapters() + CHAPTERS_ANCHOR)
-    return t.replace(MENU_ANCHOR, menu_patch_pages() + MENU_ANCHOR).replace("\n", "\r\n").encode("latin-1")
+    t = t.replace(SUBS_ANCHOR, SUBS_ANCHOR + menu_patch_subs())
+    t = t.replace(LANG_ANCHOR, "\t\t\tID = 0;\n\t\t}\n" + menu_patch_lang() + "\n\t\t[Back]\n\t\tName = GCID_BACK;")
+    t = t.replace(MENU_ANCHOR, menu_patch_pages() + MENU_ANCHOR)
+    t = t.replace(MENU_END_ANCHOR, MENU_END_ANCHOR + menu_patch_cheats())
+    return t.replace("\n", "\r\n").encode("latin-1")
 
 
 def cheats_archive(game):

@@ -290,3 +290,9 @@ Object classes: slot 0 = read, 1 = write, 5 = scalar deleting dtor. Container cl
 - Load reads chunk 0x10 (level name) then 0x11; chunk 1 is only the header (version 0x30).
 - ModeSwitch slots #12..#15 = LoadGame, LoadGameFromFile, SaveGame, AutoSaveGame (files.md named only 0x417b30).
 - 0x4554b0 / 0x4554c0 are the BulletTimeAid setter/getter; 0x528dc0 is X_SharedDB::load.
+
+## Reads while playing (2026-12-27)
+- FACT (Zword callers + REA inspect_pe_imports): in rlmfc the only direct caller of KERNEL32 ReadFile is `R_UnbufferedFileStream::read` 0x100153f0 (site 0x10015486). sndmfc
+  imports it and opens such streams at 0x1030cbcc (in 0x1030cac0) and 0x1030e36d (in 0x1030e330): music and voices. 24 functions of sndmfc wait for a mutex or event, most S_Sound and S_Listener calls.
+- FACT (tools/lab/slow_read.mjs): x_music.ras piece 143 (byte 149,946,368) is asked for about 1 s after control, after the level pack ends. 4 s added to that one request froze the picture for 5.0 and 5.3 s.
+  web/screens.js `music` now fetches it during the load: 0.7 s with the same delay. INFERENCE: this is the 4-5 s freeze seen in 1 of 5 runs (that run's requests were not logged).

@@ -30,7 +30,26 @@
 <meta name="twitter:title" content="Play Max Payne (PC 2001) in your browser, free">
 <meta name="twitter:description" content="The original PC game in a browser tab, desktop or phone. No download, no emulator.">
 <meta name="twitter:image" content="https://maxpayne.cc/share.jpg">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://maxpayne.cc/#author","name":"Caliko06","alternateName":"@Caliko06","url":"https://github.com/Caliko06","sameAs":["https://github.com/Caliko06","https://pequalnp.com/a/Caliko06"]},{"@type":"WebSite","@id":"https://maxpayne.cc/#website","name":"MaxPayne.cc","url":"https://maxpayne.cc/","author":{"@id":"https://maxpayne.cc/#author"},"alternateName":["Max Payne in the browser","maxpayne.cc"],"inLanguage":"en"},{"@type":["VideoGame","WebApplication"],"@id":"https://maxpayne.cc/#game","name":"Max Payne in Your Browser","url":"https://maxpayne.cc/","image":"https://maxpayne.cc/share.jpg","genre":["Third-person shooter","Action"],"playMode":"SinglePlayer","gamePlatform":["Web browser","Desktop","Mobile"],"description":"Play the original Max Payne (PC 2001, v1.05) in a browser tab, on a computer or a phone: the whole story, bullet time, graphic-novel panels and saves. Not an emulator: the game's code is recompiled to WebAssembly. Free fan project, not affiliated with the rights holders.","applicationCategory":"GameApplication","operatingSystem":"Windows, macOS, Linux, Android, iOS","browserRequirements":"Requires WebAssembly, SharedArrayBuffer, and WebGPU or WebGL 2","author":{"@id":"https://maxpayne.cc/#author"},"publisher":{"@id":"https://maxpayne.cc/#author"},"isPartOf":{"@id":"https://maxpayne.cc/#website"},"inLanguage":"en","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD","availability":"https://schema.org/OnlineOnly","url":"https://maxpayne.cc/"},"isBasedOn":{"@type":"VideoGame","name":"Max Payne","datePublished":"2001","gamePlatform":"PC","sameAs":"https://en.wikipedia.org/wiki/Max_Payne_(video_game)","author":{"@type":"Organization","name":"Remedy Entertainment"}},"subjectOf":{"@type":"WebPage","@id":"https://maxpayne.cc/guide.html#page","url":"https://maxpayne.cc/guide.html","name":"How to play Max Payne (PC 2001) in your browser"}}]}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://angelmiranda.dev/#person","name":"Angel Miranda","alternateName":["Caliko06","@Caliko06"],"url":"https://angelmiranda.dev/","sameAs":["https://github.com/Caliko06","https://pequalnp.com/a/Caliko06"]},{"@type":"WebSite","@id":"https://maxpayne.cc/#website","name":"MaxPayne.cc","url":"https://maxpayne.cc/","author":{"@id":"https://angelmiranda.dev/#person"},"alternateName":["Max Payne in the browser","maxpayne.cc"],"inLanguage":"en"},{"@type":["VideoGame","WebApplication"],"@id":"https://maxpayne.cc/#game","name":"Max Payne in Your Browser","url":"https://maxpayne.cc/","image":"https://maxpayne.cc/share.jpg","genre":["Third-person shooter","Action"],"playMode":"SinglePlayer","gamePlatform":["Web browser","Desktop","Mobile"],"description":"Play the original Max Payne (PC 2001, v1.05) in a browser tab, on a computer or a phone: the whole story, bullet time, graphic-novel panels and saves. Not an emulator: the game's code is recompiled to WebAssembly. Free fan project, not affiliated with the rights holders.","applicationCategory":"GameApplication","operatingSystem":"Windows, macOS, Linux, Android, iOS","browserRequirements":"Requires WebAssembly, SharedArrayBuffer, and WebGPU or WebGL 2","author":{"@id":"https://angelmiranda.dev/#person"},"publisher":{"@id":"https://angelmiranda.dev/#person"},"isPartOf":{"@id":"https://maxpayne.cc/#website"},"inLanguage":"en","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD","availability":"https://schema.org/OnlineOnly","url":"https://maxpayne.cc/"},"isBasedOn":{"@type":"VideoGame","name":"Max Payne","datePublished":"2001","gamePlatform":"PC","sameAs":"https://en.wikipedia.org/wiki/Max_Payne_(video_game)","author":{"@type":"Organization","name":"Remedy Entertainment"}},"subjectOf":{"@type":"WebPage","@id":"https://maxpayne.cc/guide.html#page","url":"https://maxpayne.cc/guide.html","name":"How to play Max Payne (PC 2001) in your browser"}}]}</script>
+<script>
+// Safari keeps the memory of the game's last page when the tab loads it again: 750, 1000-1270, 1200-1600 MB in the first three loads of a level, until iOS kills
+// the tab (2026-12-27). Nothing the page can call gives it back, but a new process does: a tab that already ran the game goes through /hop.html,
+// answered without Cross-Origin-Opener-Policy by web/hop_sw.js, and comes back clean: 740, 744, 747, 762 MB. First script of the page (<plaintext>: nothing after it runs while the page leaves). ?hop=0 leaves it out.
+window.MPHop = (() => {
+  const ua = navigator.userAgent, webkit = /iPhone|iPad|iPod/.test(ua) || /Macintosh/.test(ua) && /Version\/[\d.]+.*Safari/.test(ua) && !/Chrome|Chromium/.test(ua);
+  const HOP = 'mp.hop', RAN = 'mp.hop.ran', none = { going: false, ran() {} };
+  if (!webkit || !navigator.serviceWorker || new URLSearchParams(location.search).get('hop') === '0') return none;
+  try {
+    const s = sessionStorage, back = s.getItem(HOP);
+    if (back) { s.removeItem(HOP); s.removeItem(RAN); }                        // just came from there: never twice in a row
+    else if (s.getItem(RAN)) { s.setItem(HOP, location.href); location.replace('/hop.html'); document.write('<style>html{background:#000}</style><plaintext hidden>'); return { going: true, ran() {} }; }
+    // Called when the game's memory is taken. The mark is set only once the worker can answer: without it the detour frees nothing.
+    return { going: false, ran() { navigator.serviceWorker.register('/hop_sw.js', { scope: '/hop.html' }).then(async r => { const w = r.active || r.installing || r.waiting;
+      if (w.state !== 'activated') await new Promise(ok => w.addEventListener('statechange', () => { if (w.state === 'activated') ok(); }));
+      s.setItem(RAN, '1'); }).catch(() => {}); } };
+  } catch { return none; }
+})();
+</script>
 <script>
 // The device picks the layout (OWNER 2026-11-19, AGENTS.md Goal): a touch screen whose short side is under 600 CSS px is a phone
 // (landscape only, the launcher's phone layout, touch controls), any other touch screen a tablet (touch controls), the rest a
@@ -41,18 +60,64 @@ window.MP_DEVICE = (() => {
   return matchMedia('(pointer: coarse)').matches ? (Math.min(screen.width, screen.height) < 600 ? 'phone' : 'tablet') : 'desktop';
 })();
 document.documentElement.dataset.device = MP_DEVICE;
-// Polish UI strings for visitors whose browser prefers Polish (?lang=pl|en overrides; logs and crash reasons stay English).
+// Select the assembly before a kept world or the launcher can ask for engine files.
+window.MP_SIMD = typeof WebAssembly === 'object' && WebAssembly.validate(new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]));
+window.MP_WASM_OUT = (window.RN_V ? `out/${window.RN_V}/` : 'out/') + (MP_SIMD ? '' : 'scalar/');
+// ?engine=lite runs the one-module engine even where shared memory exists (tests of the public package, which always isolates).
+const MP_LITE_OK = typeof WebAssembly !== 'undefined' &&
+  typeof WebAssembly.Suspending === 'function' && typeof OffscreenCanvas === 'function' &&
+  typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function';
+window.MP_LITE = MP_LITE_OK && (!crossOriginIsolated || new URLSearchParams(location.search).get('engine') === 'lite');
+// The visitor's language (?lang=xx overrides, then saved choice in localStorage, then browser list).
+window.MP_LANGS = ['en', 'pl', 'ru', 'de', 'pt', 'uk', 'tr', 'es', 'fr', 'it', 'cs', 'nl'];
 window.MP_LANG = (() => {
-  const q = (new URLSearchParams(location.search).get('lang') || '').toLowerCase();
-  if (q === 'en' || q === 'pl') return q;
-  const langs = navigator.languages?.length ? navigator.languages : [navigator.language || ''];
-  return langs.some(l => /^pl(-|$)/i.test(l || '')) ? 'pl' : 'en';
+  const own = window.MP_LANGS;
+  const q = (new URLSearchParams(location.search).get('lang') || '').toLowerCase().split(/[-_]/)[0];
+  if (own.includes(q)) return q;
+  try { const s = (localStorage.getItem('mp.lang') || '').toLowerCase(); if (own.includes(s)) return s; } catch {}
+  const langs = [...(navigator.languages?.length ? navigator.languages : [navigator.language || ''])].map(l => String(l || '').toLowerCase().split('-')[0]);
+  return langs.find(l => own.includes(l)) || 'en';
 })();
-if (MP_LANG !== 'en') document.documentElement.lang = MP_LANG;
-const T = (en, pl) => MP_LANG === 'pl' ? pl : en;
 </script>
-<link rel="stylesheet" href="launcher.css">
-<link rel="stylesheet" href="ffwd.css">
+<script>
+// A page script refused once (a 503, a lost connection) used to stop the game: 'startGamepad is not defined'. The parser waits while its script's
+// error is told, so the same script written here again, twice at most, still runs before the ones behind it. Later scripts have their own retry.
+addEventListener('error', e => {
+  const s = e.target, n = +(/[?&]r=(\d)/.exec(s?.src || '')?.[1] || 0);
+  if (s?.tagName !== 'SCRIPT' || !s.src || s.async || document.readyState !== 'loading' || n > 1) return;
+  const u = new URL(s.src); u.searchParams.set('r', n + 1);
+  console.warn('page script again:', u.pathname, n + 1);
+  document.write(`<script src="${u.href.replace(/"/g, '%22')}"><\/script>`);
+}, true);
+</script>
+<script src="born.js"></script>   <!-- first of all: a stored world wakes from here, beside the rest of the page -->
+<script>if (window.MPBorn && !MPBorn.down) MPBorn.down = e => console.warn('born:', e?.message || e);</script>
+<script>
+// The big downloads of the usual start go out with the page's first bytes, not after its 25 scripts (1 s later on a middling PC, 2.8 s on a slow one,
+// 2026-12-27). mpFetch (web/opfs.js) hands each answer over, once; one that failed is asked for again there. RN_LIST: what the package holds
+// (tools/build_public.py lists), so no list has to come first. Only the engine goes out here: twelve big answers at once took the line from the
+// scripts (3 Mbit/s: ready at 2.5 s, not 0.9). The rest goes out right behind the last script (MPEarly.rest). Phones ask early for the small ones only: their memory is reserved before anything big.
+window.MPEarly = {};
+if (window.RN_PUBLIC && window.RN_LIST && !MP_LITE && crossOriginIsolated && !MPBorn.on) {
+  const E = window.MPEarly, q = new URLSearchParams(location.search), get = (u, o) => { E[u] = fetch(u, o).catch(() => null); };
+  if (MP_DEVICE === 'desktop' && !q.has('launcher')) {
+    get(MP_WASM_OUT + 'maxpayne.wasm', { credentials: 'same-origin' });
+    let floor = ''; try { floor = JSON.parse(sessionStorage.getItem('mp.ratchet.v1'))?.floor; } catch { /* none */ }
+    const kind = (navigator.deviceMemory || 8) < 4 || floor || q.get('gpu') === 'soft' ? 'light' : 'hd', id = !q.has('profile') && RN_LIST.boot?.[kind]?.[0];
+    E.rest = () => { for (const [, , u] of RN_LIST.img || []) if (u) get(u, { cache: 'force-cache' }); if (id) get('/packs/' + id + '/0.br'); };
+  }
+  for (const u of ['/game-files.json', '/prefetch.json']) get(u);
+}
+// Each engine's own scripts, written further down (engine tags): asked for now, so a written tag costs no extra wait.
+document.write(MP_LITE ? '<link rel="preload" as="script" href="lite.js">' : '<link rel="preload" as="script" href="gpu_worker.js"><link rel="preload" as="script" href="out/maxpayne.js">');
+document.documentElement.lang = MP_LANG;
+// menu_<lang>.json: the game's own menu (host/menulang.c, co-op) and under "page" this page's words (T in web/stop.js). No file = English.
+const menuText = MP_LANG === 'en' ? null : (window.MP_MENU_P || fetch(`menu_${MP_LANG}.json`, { signal: AbortSignal.timeout?.(15000) }).then(r => r.ok ? r.json() : null)
+  .then(j => { if (j) { window.MP_PAGE = j.page; delete j.page; window.MP_MENU = j; } }).catch(() => {}));
+</script>
+<link rel="stylesheet" href="boot.css">
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none; background: var(--bg); color: var(--fg); font: 13px/1.45 ui-monospace, Menlo, monospace; }
   body.dbg { overflow: auto; }
@@ -61,7 +126,7 @@ const T = (en, pl) => MP_LANG === 'pl' ? pl : en;
   #status.stop { color: var(--stop); }
   /* The game fills the window and keeps its aspect (object-fit); the buffer has the screen's size (playSize). */
   #screen { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; image-rendering: auto; outline: none; }
-  /* #boot is styled in launcher.css (same palette as the launcher): black to black after Play. */
+  /* #boot is styled in boot.css (same palette as the launcher): black to black after Play. */
   /* The log is a panel: F2, or automatic at a STOP. Everything in it also goes to tools/serve.py (build/web.log). */
   #panel { display: none; position: fixed; inset: 0; background: var(--ink); z-index: 60; overflow: auto; }
   body.dbg #panel { display: block; }
@@ -69,63 +134,97 @@ const T = (en, pl) => MP_LANG === 'pl' ? pl : en;
   #log { padding: 12px 16px; white-space: pre-wrap; word-break: break-all; margin: 0; }
   .stop { color: var(--stop); font-weight: bold; }
   .dim { color: var(--dim); }
-  /* The way out of a stop (mpAct): 'Open in Chrome', 'Copy link', the WebGL 2 reload. Same ink-and-red caption language as #boot. */
-  .mpacts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-  .mpact { display: inline-flex; align-items: center; min-height: 44px; padding: 8px 16px; background: #10110f; color: #f3efe6;
-    border: 2px solid #08090a; border-left: 4px solid #c40000; box-shadow: 3px 3px 0 #000; cursor: pointer; text-decoration: none;
-    font: 800 14px / 1.2 "Courier New", Courier, ui-monospace, monospace; letter-spacing: .05em; text-transform: uppercase;
-    transition: transform 120ms ease-out, background-color 120ms linear; }
-  .mpact:hover { background: #2a2c29; }
-  .mpact:active { transform: scale(.97); }
-  .mpact:focus-visible { outline: 2px solid #f3efe6; outline-offset: 3px; }
-  @media (prefers-reduced-motion: reduce) { .mpact { transition: none; } .mpact:active { transform: none; } }
 </style>
 </head>
 <body>
-<canvas id="screen" width="1024" height="768"></canvas>
-<div id="rotate" aria-live="polite"><svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><rect x="8" y="18" width="48" height="28" rx="4" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="50" cy="32" r="2" fill="currentColor"/></svg>
-<b>Turn your phone sideways</b><span>Max Payne plays in landscape</span></div>
+<div id="borngate" hidden><span class="bornwhere"></span><button class="go" type="button"></button><i class="bornbar"></i><button class="menu" type="button"></button></div>
+<script>if (MPBorn.on) MPBorn.show();</script>   <!-- in the first paint, before the scripts below -->
 <div id="boot" role="status" aria-live="polite"><div class="bootframe">
 <div class="bootpanel"><img class="bootart" src="/gamefile/data/database/graphicnovelpages/part1/textures/p1l0a_002.jpg" alt=""><div class="bootword">Max Payne</div></div>
 <div class="bootwhere" hidden><b class="bootchap"></b><span class="boottitle"></span></div>
 <div class="bootcoop" hidden><b class="bc-head"></b><span class="bc-line"></span><span class="bc-line"></span></div>
 <button class="bootjoin" id="bootjoin" type="button" hidden></button>
 <div class="bootstat"><span id="bootmsg">loading the engine…</span><span id="bootpct"></span></div>
-<div class="bootbar"><i id="bootbar"></i></div>
-<div class="bootfoot"><span class="bootnote">The game opens in its own menu · F2 opens log</span><span class="bootlinks"><a class="bootnotice" href="/guide.html" target="_blank" rel="noopener">How to play</a><span class="bootsep" aria-hidden="true">·</span><a class="bootnotice" href="/notice.html" target="_blank" rel="noopener">Fan project, not affiliated</a></span></div>
+<div class="bootbar ind"><i id="bootbar"></i></div>
+<div class="bootfoot"><span class="bootnote">The game opens in its own menu · F2 opens log</span><span class="bootlinks"><a class="bootnotice" href="/guide.html" target="_blank" rel="noopener">How to play</a><span class="bootsep" aria-hidden="true">·</span><a class="bootnotice" href="/notice.html" target="_blank" rel="noopener">Fan project, not affiliated</a><span class="bootsep" aria-hidden="true">·</span><a class="bootnotice" href="https://angelmiranda.dev/" target="_blank" rel="author noopener">by Angel Miranda (Caliko06)</a></span></div>
 </div></div>
+<!-- Styles and scripts from here on: a browser paints what stands above without waiting for them. -->
+<link rel="stylesheet" href="launcher.css">
+<link rel="stylesheet" href="ffwd.css">
+<canvas id="screen" width="1024" height="768"></canvas>
+<script src="gpu.js"></script>
+<script>if (!MP_LITE) document.write('<script src="gpu_worker.js"><\/script>');</script>   <!-- engine tags: lite draws in its own worker (web/lite_worker.js) -->
+<script src="workers.js"></script>
+<script>if (MPBorn.on) { MPBorn.draw(document.getElementById('screen')); document.write('<script src="out/maxpayne.js"><\/script><script>MPBorn.start()<\/script>'); }</script>
+<div id="rotate" class="nt" aria-live="polite"><h1>Turn your phone sideways</h1><i></i></div>
 <div id="panel">
-<header><b>Max Payne</b><span class="dim">MaxPayne.exe and its DLLs in WebAssembly; F2 closes the log</span><span id="status">loading…</span></header>
+<header onclick="document.body.classList.remove('dbg')"><b>Max Payne</b><span class="dim">F2 or a tap here closes the log</span><span id="status">loading…</span></header>
 <pre id="log"></pre>
 </div>
+<script src="stop.js"></script>  <!-- the page's notices and its words -->
 <script src="crash.js"></script>
+<script>
+// First days of the fast drawing (mid, jtex, pipes: docs/debug.md). It was never played on Windows or on a real Android phone, so 25 of 100
+// devices that are not Apple's have it, always the same ones, and the rest draw as before. A visit's `gpu_path` says which ('fast', 'plain').
+// Of the others, 55 in 100 (PCs only) decide while playing ('auto'): deskWatch below turns the pictures between steps on where the CPU cannot hold 60,
+// on WebGL 2 too. The last 20 stay plain, to compare. Not a rule by cores: of PCs with up to 4, half are short of CPU and half are fine.
+// ?fast=1|0 picks by hand; an address with its own mid, jtex or pipes is left alone. FAST_SHARE = 100: everybody.
+{ const FAST_SHARE = 25, AUTO_SHARE = 55, u = new URL(location.href), q = u.searchParams, keys = ['mid', 'jtex', 'pipes'], was = q.has('plain');
+  if (was) for (const k of ['plain', ...keys]) q.delete(k);      // written here on an earlier load: decided again
+  let n = 0; try { n = parseInt(localStorage.getItem('mp.fast') ?? '', 10); if (!(n >= 0 && n < 100)) localStorage.setItem('mp.fast', n = Math.floor(Math.random() * 100)); } catch { n = Math.floor(Math.random() * 100); }
+  const apple = /Macintosh|iPhone|iPad|iPod/.test(navigator.userAgent), ask = q.get('fast');
+  if (!keys.some(k => q.has(k)) && (ask ? ask === '0' : !apple && n >= FAST_SHARE)) {
+    q.set('plain', '1'); for (const k of keys) q.set(k, '0');
+    if (!ask && n < FAST_SHARE + AUTO_SHARE && !/Android|Mobile/.test(navigator.userAgent)) q.set('mid', 'auto');
+  }
+  if (was || q.has('plain')) history.replaceState(history.state, '', u);
+  let slow = null; try { slow = localStorage.getItem('mp.slow'); } catch { /* no storage: measured again */ }
+  globalThis.MPSlow = !apple && (slow === '1' || (navigator.hardwareConcurrency || 8) <= 4);      // web/audio.js: more sound ahead
+  MPCrash.setMeta({ gpu_path: { 0: 'plain', auto: 'auto' }[q.get('mid')] || 'fast' }); }
+</script>
 <script src="launcher-controls.js"></script>
 <script src="loadout.js"></script>
 <script src="launcher-options.js"></script>
-<script src="launcher-audio.js"></script>
-<script src="launcher-tear.js"></script>
-<script src="launcher.js"></script>
+<script>if (new URLSearchParams(location.search).get('launcher') === '1') document.write('<link rel="stylesheet" href="launcher-ui.css"><script src="launcher-audio.js"><\/script><script src="launcher-tear.js"><\/script><script src="launcher.js"><\/script>');</script>   <!-- off by default: web/launcher.js open() -->
 <script src="input.js"></script>
 <script src="touch.js"></script>
+<script src="screens.js"></script>   <!-- the chapter page over a level load, "Try again" when Max dies -->
 <script src="gamepad.js"></script>
-<script src="gpu.js"></script>
+<script src="resume.js"></script>  <!-- ?resume=1: GPU lost for good -> autosave, reload, same place -->
+<script>if (new URLSearchParams(location.search).get('gpu') === 'soft') document.write('<script src="soft.js"><\/script>');</script>   <!-- the CPU renderer, only when asked for -->
 <script src="audio.js"></script>
-<script src="telemetry.js"></script>
+<script>
+// A short note over the game (a mark, a download, a save refused, the GPU restarted).
+const pageNote = (() => {
+  let note = null, timer = 0;
+  return (text, ms) => {
+    if (!note) {
+      note = document.createElement('div');
+      note.className = 'mp-notice'; note.style.top = '12px'; note.style.bottom = 'auto'; note.style.display = 'none'; note.setAttribute('role', 'status');
+      document.body.appendChild(note);
+    }
+    note.textContent = text; note.style.display = 'block';
+    clearTimeout(timer); timer = setTimeout(() => note.style.display = 'none', ms);
+  };
+})();
+// Development only: web/telemetry.js records nothing on a public host unless ?telemetry=1.
+{ const q = new URLSearchParams(location.search);
+  if (q.has('debug') || q.get('telemetry') === '1' || /^(127\.0\.0\.1|localhost)$/.test(location.hostname)) document.write('<script src="telemetry.js"><\/script>'); }
+</script>
 <script src="ffwd.js"></script>
 <script src="coop.js"></script>   <!-- online co-op: ?coop=<ROOM> joins a room; without it only the Co-op button on the main menu -->
+<script src="subs.js"></script>  <!-- subtitles of the spoken lines (Options > Sound), text from tools/subs -->
 <script src="hint.js"></script>  <!-- solo stuck hint: marker + caption after 45 s without the next milestone (needs coop.js MPHud) -->
 <script src="opfs.js"></script>
-<script src="out/maxpayne.js"></script>
+<script>window.MPEarly.rest?.();</script>
+<script>if (!MPBorn.on) document.write(MP_LITE ? '<script src="lite.js"><\/script>' : '<script src="out/maxpayne.js"><\/script>');</script>
 <script>
-if (MP_LANG === 'pl') {
-  const rot = document.getElementById('rotate');
-  if (rot) { rot.querySelector('b').textContent = 'Obróć telefon poziomo'; rot.querySelector('span').textContent = 'Max Payne działa w trybie poziomym'; }
-  const bm = document.getElementById('bootmsg'); if (bm) bm.textContent = 'ładowanie silnika…';
-  const bn = document.querySelector('#boot .bootnote'); if (bn) bn.textContent = 'Gra otworzy się w swoim menu · F2 otwiera log';
-  const bl = document.querySelectorAll('#boot .bootnotice');
-  if (bl[0]) bl[0].textContent = 'Jak grać';
-  if (bl[1]) bl[1].textContent = 'Projekt fanowski, niepowiązany';
-}
+menuText?.then(() => {
+  const say = (at, k) => { const e = document.querySelector(at); if (e && e.className !== 'stop') e.textContent = T(k); };
+  say('#rotate h1', 'turn'); if (performance.now() - t0 < 1500) say('#bootmsg', 'loading the engine…');
+  say('#boot .bootnote', 'The game opens in its own menu · F2 opens log');
+  say('[href="/guide.html"]', 'How to play'); say('[href="/notice.html"]', 'Fan project, not affiliated');
+});
 const log = document.getElementById('log'), status = document.getElementById('status');
 const t0 = performance.now(), secs = () => ((performance.now() - t0) / 1000).toFixed(2);
 let pending = [], allLog = [];       // allLog: the whole session, for the F10 download (telemetry.js)
@@ -141,24 +240,44 @@ addEventListener('keydown', e => { if (e.code === 'F2') { document.body.classLis
 // window.ethereum) and cross-origin scripts, which the browser reports as a bare "Script error." with no file (all of this
 // page's scripts are same-origin). They go to the log as 'ignored' lines. lastErr: the file and line of our last error, for
 // the crash report (iOS Safari gives no stack).
-const lastErr = { filename: '', lineno: 0, opaque: false };
+const lastErr = { filename: '', lineno: 0 };
 const EXT = /(chrome|moz|safari(-web)?|ms-browser)-extension:|webkit-masked-url:/;
 const foreign = (msg, file, stack) => EXT.test(file) || EXT.test(stack) || /\bethereum\b|\bweb3\b|solana|metamask|phantom/i.test(msg + ' ' + stack)
   || (/^(Uncaught )?Script error\.?$/.test(msg) && !file);
 const BENIGN_ERR = /^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)\.?$/i;
+// Engine/page version skew (old cached page vs newer uploaded engine, pthread or lite): refetch the page past cache and reload,
+// once per tab (sessionStorage mp.skew, cleared by a good engine start): never a reload loop, never a bogus STOP report.
+const STALE_RE = /this page is older than the engine|stale_page|requires a callable|Import #\d+|must be an object|is not an Object|maxpayne\.(?:wasm|js): HTTP 404/i;
+window.MPReloadIfStale = (msg, err) => {
+  if (navigator.webdriver) return false;
+  if (!(err?.name === 'LinkError' || STALE_RE.test(String(msg || '')))) return false;
+  if (typeof appFsm === 'object' && appFsm.phase === PHASE.RELOADING) return true;
+  if (typeof appFsm === 'object' && appFsm.phase === PHASE.PLAYING) return false;      // the game runs: a reload would throw it away
+  let first = false;
+  try { first = !sessionStorage.getItem('mp.skew'); if (first) sessionStorage.setItem('mp.skew', '1'); } catch {}
+  if (!first) return false;
+  if (typeof setPhase === 'function' && typeof PHASE === 'object') setPhase(PHASE.RELOADING);
+  const bm = document.getElementById('bootmsg');
+  if (bm) { bm.textContent = typeof T === 'function' ? T('updating to the latest version…') : 'updating to the latest version…'; bm.className = ''; }
+  fetch(location.href, { cache: 'reload' }).catch(() => {}).finally(() => location.reload());
+  return true;
+};
 addEventListener('error', e => {
-  const msg = String(e.message || e.error?.message || ''), file = e.filename || '', stack = String(e.error?.stack || '');
+  if (typeof appFsm === 'object' && appFsm.phase === PHASE.RELOADING) return;
+  const { message: msg, filename: file, lineno, stack } = MPCrash.describeError(e);
   if (BENIGN_ERR.test(msg)) { line(`ignored JS error (benign): ${msg}`, 'dim'); return; }
-  if (foreign(msg, file, stack)) { if (!file) lastErr.opaque = true; line(`ignored JS error (not this page): ${msg} at ${file || '?'}:${e.lineno || 0}`, 'dim'); return; }
-  Object.assign(lastErr, { filename: file, lineno: e.lineno || 0 });
-  line('JS error: ' + msg + ' at ' + file + ':' + e.lineno, 'stop');
+  if (window.MPReloadIfStale(msg, e.error)) return;
+  if (foreign(msg, file, stack)) { line(`ignored JS error (not this page): ${msg} at ${file || '?'}:${lineno}`, 'dim'); return; }
+  Object.assign(lastErr, { filename: file, lineno });
+  line('JS error: ' + msg + ' at ' + file + ':' + lineno, 'stop');
   const ph = typeof appFsm !== 'undefined' ? appFsm.phase : 'boot';
   MPCrash.crash('JS error: ' + msg, { phase: ph, ...lastErr });
   if (!MPCrash.done) MPCrash.funnel('stop', 'JS error: ' + msg);
 });
 addEventListener('unhandledrejection', e => {
-  const r = e.reason, msg = String(r?.message ?? r), stack = String(r?.stack || '');
-  if (foreign(msg, '', stack)) { line('ignored JS rejection (not this page): ' + msg, 'dim'); return; }
+  const { message: msg, filename, lineno, stack } = MPCrash.describeError(e.reason);
+  if (foreign(msg, filename, stack)) { line('ignored JS rejection (not this page): ' + msg, 'dim'); return; }
+  Object.assign(lastErr, { filename, lineno });
   line('JS rejection: ' + (stack || msg), 'stop');
   const ph = typeof appFsm !== 'undefined' ? appFsm.phase : 'boot';
   MPCrash.crash('JS rejection: ' + msg, { phase: ph, ...lastErr });
@@ -177,7 +296,7 @@ const PHASE = Object.freeze({
 });
 const appFsm = {
   phase: PHASE.BOOT,
-  handed: (() => { try { const v = sessionStorage.getItem('mp.pick'); sessionStorage.removeItem('mp.pick'); return v ? JSON.parse(v) : null; } catch { return null; } })(),
+  handed: window.MPResume.entry?.pick || (() => { try { const v = sessionStorage.getItem('mp.pick'); sessionStorage.removeItem('mp.pick'); return v ? JSON.parse(v) : null; } catch { return null; } })(),
   pollTimer: 0,
   liveTimer: 0,
   steadySince: 0,
@@ -205,28 +324,35 @@ async function mpNetRetry(fn) {
     await new Promise(ok => setTimeout(ok, [400, 1200, 2500][i]));
   }
 }
-// Buttons inside a stop's HTML (refuse, launcher.fail, the log panel): data-mp-act names what a click does.
-const mpAct = (label, act, href) => href ? `<a class="mpact" href="${href.replace(/["<>]/g, encodeURIComponent)}" data-mp-act="${act}">${label}</a>`
-  : `<button class="mpact" type="button" data-mp-act="${act}">${label}</button>`;
-document.addEventListener('click', e => {
-  const b = e.target.closest?.('[data-mp-act]');
-  if (!b) return;
-  const act = b.dataset.mpAct;
-  if (act === 'copy') {
-    e.preventDefault();
-    const done = ok => { b.textContent = ok ? T('Link copied', 'Link skopiowany') : T('Copy failed: ', 'Nie udało się skopiować: ') + location.href; };
-    const legacy = () => { const t = Object.assign(document.createElement('textarea'), { value: location.href }); document.body.append(t); t.select();
-      let ok = false; try { ok = document.execCommand('copy'); } catch {} t.remove(); return ok; };
-    (navigator.clipboard?.writeText(location.href) || Promise.reject()).then(() => done(true), () => done(legacy()));
-  } else if (act === 'webgl2') {
-    e.preventDefault();
-    try { sessionStorage.setItem('mp.forceWebGL2', '1'); } catch {}
-    location.reload();
-  }
-});
+// This page's address, marked with the button that took the visitor out (web/crash.js `from`).
+const mpFrom = from => { const u = new URL(location.href); u.searchParams.set('from', from); return u; };
+const copyLink = b => { MPCrash.tap('copy'); MPStop.copy(mpFrom('copy').href, b); };
 
+// Start again on the CPU renderer; false when this page already runs it, or on lite (it draws in its own worker).
+function toSoft() {
+  if (window.MPSoft || MP_LITE) return false;
+  const u = new URL(location.href); u.searchParams.set('gpu', 'soft'); u.searchParams.set('softauto', '1');
+  line('[boot] no graphics card: starting on the CPU renderer', 'dim');
+  setPhase(PHASE.RELOADING); location.replace(u); return true;
+}
+function toLite(why) {
+  const u = new URL(location.href);
+  if (!MP_LITE_OK || u.searchParams.has('engine')) return false;
+  u.searchParams.set('engine', 'lite');
+  line(`[boot] memory: ${why}, starting the lite engine`, 'dim');
+  setPhase(PHASE.RELOADING); location.replace(u); return true;
+}
+// The player's page of a stop (web/stop.js), with what this page knows; F2 or its button opens the log.
+function stopPage(stop, was) {
+  let held = false; try { held = Date.now() - JSON.parse(sessionStorage.getItem('mp.resume')).at < 600000; } catch { /* no resume (web/resume.js) */ }
+  const next = PROFILES[window.MP_PROFILE]?.next;
+  MPStop.show(stop, { playing: was === PHASE.PLAYING, next: fits(next) ? next : '', gl2: !navigator.gpu_js && !window.MPSoft, held,
+    ephemeral: window.MPFiles?.mode === 'ephemeral', recovering: () => appFsm.phase === PHASE.RELOADING,
+    report: () => `${navigator.userAgent}\n${window.MP_PROFILE || ''} ${window.RN_V || ''}\n${allLog.slice(-60).join('\n')}` });
+}
 let lastMsgBox = '', lastMsgBoxAt = 0;
 function line(s, cls) {
+  if (typeof s === 'string' && s.startsWith('files: ')) MPScreens.saw(s);
   if (isLoopback) pending.push(`${secs()} ${s}`);
   allLog.push(`${secs()} ${s}`);
   console.log(s);
@@ -235,7 +361,8 @@ function line(s, cls) {
   d.className = cls || (/^STOP/.test(s) ? 'stop' : '');
   d.textContent = s;
   log.appendChild(d);
-  if (!/^ignored /.test(s) && /^STOP|abort|RuntimeError/.test(s)) {
+  // '[boot] ' and 'files: ' lines are our own retries: they quote the error they recover from ('... aborted'), never a stop.
+  if (!/^(ignored |\[boot\] |files: )/.test(s) && /^STOP|abort|RuntimeError/.test(s)) {
     const was = appFsm.phase;
     if (was === PHASE.RELOADING) return;
     // A clean exit (the game's own Quit) is not a crash: back to the launcher, as closing a game returns to its front end.
@@ -254,16 +381,20 @@ function line(s, cls) {
       MPCrash.funnel('stop', stopMsg); MPCrash.crash(stopMsg, { phase: was, ...lastErr });
     }
     setPhase(PHASE.FAILED);
+    // ?grow=1: the browser can refuse memory after the start, where reserveMemory() can no longer step down: the smaller size is kept
+    // for this tab, and a game not on screen yet starts again with it by itself.
+    const r0 = ratchetRead(), early = r0?.armed && !r0.play;   // armed until arrive(): nothing playable yet
+    if ((GROW || grown?.grow) && growRefused(s) && growStepDown() && early) { setPhase(PHASE.RELOADING); setTimeout(() => location.reload(), 300); return; }
     status.textContent = 'stopped at ' + secs() + ' s'; status.className = 'stop';
-    document.body.classList.add('dbg'); if (isLoopback) setTimeout(flush, 0);
+    stopPage(recentMsgBox ? `${s} | ${recentMsgBox}` : s, was); if (isLoopback) setTimeout(flush, 0);
     // WebGPU lost its device (web/gpu.js set mp.forceWebGL2): before the first frame the page reloads on WebGL 2 by itself (the
-    // flag never comes back on WebGL 2, so once); in a game the player chooses, the log panel holds the button.
+    // flag never comes back on WebGL 2, so once); in a game the player chooses on the stop page.
     let forceGl = false; try { forceGl = sessionStorage.getItem('mp.forceWebGL2') === '1'; } catch {}
     if (/^STOP webgpu: device lost/.test(s) && forceGl && !navigator.gpu_js) {
       if (was !== PHASE.PLAYING && !navigator.webdriver) { setPhase(PHASE.RELOADING); setTimeout(() => location.reload(), 300); return; }
-      const head = document.querySelector('#panel header');
-      if (head && !head.querySelector('[data-mp-act="webgl2"]')) head.insertAdjacentHTML('beforeend', mpAct(T('Reload in compatibility mode (WebGL 2)', 'Przeładuj w trybie zgodności (WebGL 2)'), 'webgl2'));
     }
+    // WebGL 2 was the last graphics path: lost before the first frame, the game starts on the CPU renderer.
+    if (/^STOP webgpu: device lost/.test(s) && navigator.gpu_js && was !== PHASE.PLAYING && !navigator.webdriver && navigator.hardwareConcurrency >= 2) toSoft();
   }
 }
 
@@ -272,14 +403,17 @@ function line(s, cls) {
 
 // Render size: the screen in landscape, in real pixels, capped. Phones render at 75% like nfsu2-web (rea/map/web-devices.md).
 function playSize(pick, video) {   // video: the resolved MPLaunch.video() of the edition that boots (hidpi)
-  const dpr = video?.hidpi === false ? 1 : devicePixelRatio || 1, coarse = MP_DEVICE !== 'desktop';
+  const coarse = MP_DEVICE !== 'desktop';
+  const glAndroid = coarse && !navigator.gpu && /Android/i.test(navigator.userAgent || '');
+  const dpr = video?.hidpi === false ? 1 : devicePixelRatio || 1;
   const long = Math.max(screen.width, screen.height) * dpr, short = Math.min(screen.width, screen.height) * dpr;
   const aspect = Math.min(2.4, Math.max(4 / 3, short ? long / short : 16 / 9));
   let w, h;
   if (coarse) {
-    // Preserve the phone's true landscape aspect ratio (clamped 4:3..2.4:1) within the light-version memory/GPU budget (<=640p on HiDPI, <=540p otherwise);
-    // gpu.js upscales cleanly to native DPR with RCAS.
-    const capH = dpr >= 2 ? 640 : 540;
+    // Preserve the phone's true landscape aspect ratio (clamped 4:3..2.4:1) within the light-version memory/GPU budget
+    // (<=480p on WebGL2-only Android GPUs like Mali-G52/Adreno 610, <=640p on HiDPI WebGPU, <=540p otherwise);
+    // gpu.js upscales cleanly to the screen.
+    const capH = glAndroid ? 480 : dpr >= 2 ? (fitSharp() ? 900 : 640) : 540;
     h = Math.max(480, Math.min(capH, Math.round(short * 0.75))) & ~1;
     w = Math.max(640, Math.round(h * aspect / 2) * 2);
   } else {
@@ -307,39 +441,63 @@ const PROFILES = {
   low: { mb: 640, next: 'compact', env: { RN_GUEST_MB: '448', RN_NOHD: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '1024', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_QUALITY: '1', RN_NPRE: '2' } },
   // Legacy 640 MB rung kept for ?profile=phone and tablet fallback; phones now default to compact (Lite 512 MB).
   phone: { mb: 640, next: 'compact', env: { RN_GUEST_MB: '448', RN_NOHD: '1', RN_MAXTEX: '1024', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_QUALITY: '1', RN_NPRE: '2' } },
-  compact: { mb: 512, next: 'ultralite', env: { RN_GUEST_MB: '352', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '32', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '1', RN_NPRE: '1' } },
+  compact: { mb: 512, next: 'ultralite', env: { RN_GUEST_MB: '352', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '16', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '1', RN_NOASYNC: '1', RN_NPRE: '1' } },
   ultralite: { mb: 384, next: '', env: { RN_GUEST_MB: '288', RN_NOHD: '1', RN_NOMOVIES: '1', RN_TEXDETAIL: '0', RN_MAXTEX: '512', RN_FILECACHE_MB: '8', RN_LOWMEM: '1', RN_COMPACT: '1', RN_QUALITY: '0', RN_NOASYNC: '1', RN_NPRE: '1' } },
 };
 const PROFILE_ALIAS = { lite: 'compact' };
 const resolveProfile = n => PROFILES[n] ? n : PROFILE_ALIAS[n] || '';
-// tools/recomp/build.py compiles with -sINITIAL_MEMORY=256MB so every profile from 384 MB to 1920 MB shares one wasm binary.
-const WASM_MIN_MB = 256;
+// tools/recomp/build.py compiles with -sINITIAL_MEMORY=64MB so every profile from 384 MB to 1920 MB shares one wasm binary.
+const WASM_MIN_MB = 64;
+// ?grow=0|1: the memory starts at the wasm's minimum and grows with what the game uses; the profile's size is only the maximum
+// (host/win32.c rn_grow). On by default when !MPBorn.on for low-RAM (<=4 GB), lite, and Firefox (reserveMemory also falls back to grow on OOM).
+const _growQ = new URLSearchParams(location.search).get('grow');
+const GROW = !MPBorn.on && (_growQ === '1' || (_growQ !== '0' && (MP_LITE || MP_DEVICE === 'phone' || (navigator.deviceMemory || 8) <= 4 || /Firefox|iPhone|iPad|iPod/.test(navigator.userAgent))));
+// A game thread grew the memory: the old buffer still aliases the same bytes but ends where they ended. Emscripten refreshes its
+// views only at its own next call on this thread, and telemetry, hints and co-op follow guest pointers into the new part.
+function growViews(M, memory) {
+  for (const [k, T] of [['HEAPU8', Uint8Array], ['HEAP32', Int32Array], ['HEAPU32', Uint32Array], ['HEAPF64', Float64Array]]) {
+    let v = M[k];
+    Object.defineProperty(M, k, { configurable: true, get() { const b = memory.buffer; if (v.buffer !== b) v = new T(b); return v; }, set(x) { v = x; } });
+  }
+}
 const fits = n => n && PROFILES[n].mb >= WASM_MIN_MB;
 // 2-strike Crash-Ratchet for iOS Safari Jetsam / Android LMK (where navigator.deviceMemory is 0 and 640/512 MB reserves ok
 // but dies mid-compile or mid-load without pagehide). sessionStorage mp.ratchet.v1 = { cur, armed, at, strikes, floor }, written
-// only here: armed from the memory reservation (ratchetArm, again at engine start) until arrive() or pagehide
+// only here: armed before asking WebKit for shared memory (and again at engine start) until arrive() or pagehide
 // disarms it. ratchetDecide() runs once per page load: an armed start of this tab under 90 s old never arrived and was not left,
 // so it is one strike (older or disarmed: strikes back to 0; a new rung starts at 0); two strikes put the floor one rung below
-// the rung that died, never above the floor already set. arrive() keeps the floor for the tab and clears the strikes.
+// the rung that died, never above the floor already set. On a phone or tablet the watch goes on after arrive() (`play`, `at` renewed every
+// 5 s while the page is visible): iPhones reloaded every 10-40 s with no report (2026-12-23), killed past the menu where nothing counted.
+// A minute of play clears the strikes; on a desktop arrive() does.
 // wantProfile() only reads the floor, and only Auto (no ?profile=, no launcher Edition) honors it.
 const RATCHET_KEY = 'mp.ratchet.v1';
 function ratchetRead() { try { return JSON.parse(sessionStorage.getItem(RATCHET_KEY) || 'null'); } catch { return null; } }
 function ratchetWrite(v) { try { v ? sessionStorage.setItem(RATCHET_KEY, JSON.stringify(v)) : sessionStorage.removeItem(RATCHET_KEY); } catch {} }
+let ratchetSteppedDown = false;      // this start is on a lower rung because the last two died: the player is told
+let ratchetTryLite = false;
 function ratchetDecide() {
   const r = ratchetRead();
   if (!r) return '';
-  let strikes = r.armed && Date.now() - (r.at || 0) <= 90000 ? (r.strikes || 0) + 1 : 0, floor = PROFILES[r.floor] ? r.floor : '';
+  const died = r.armed && Date.now() - (r.at || 0) <= 90000;
+  if (died) MPCrash.tap(`killed ${r.play ? 'playing' : 'starting'} ${r.cur}`);
+  let strikes = died ? (r.strikes || 0) + 1 : 0, floor = PROFILES[r.floor] ? r.floor : '';
   const next = PROFILES[r.cur]?.next;
+  ratchetTryLite = strikes >= 2 && r.cur === 'ultralite';
   if (strikes >= 2 && next && (!floor || PROFILES[next].mb < PROFILES[floor].mb)) {
-    floor = next;
+    floor = next; ratchetSteppedDown = true;
     line(`[boot] crash-ratchet: ${strikes} unfinished starts on ${r.cur}, stepping down to ${floor}`, 'dim');
     strikes = 0;
   }
   ratchetWrite({ cur: r.cur, armed: false, at: r.at, strikes, floor });
   return floor;
 }
-function ratchetArm(name) { const r = ratchetRead(); ratchetWrite({ ...r, cur: name, armed: true, at: Date.now(), strikes: r?.cur === name ? r.strikes || 0 : 0 }); }
+function ratchetArm(name, r = ratchetRead()) { ratchetWrite({ ...r, cur: name, armed: true, play: false, at: Date.now(), strikes: r?.cur === name ? r.strikes || 0 : 0 }); }
 addEventListener('pagehide', () => { const r = ratchetRead(); if (r?.armed) ratchetWrite({ ...r, armed: false }); });
+function ratchetPlay() {
+  const beat = on => { const r = ratchetRead(); if (r?.cur && (r.armed || on)) ratchetWrite({ ...r, armed: !document.hidden && appFsm.phase !== PHASE.FAILED, play: true, at: Date.now() }); };
+  beat(true); setInterval(beat, 5000);
+  document.addEventListener('visibilitychange', () => beat(true));        // a hidden tab the system closes is no failure
+}
 function wantProfile(pick, floor) {
   const q = resolveProfile(new URLSearchParams(location.search).get('profile'));
   if (q) return q;
@@ -347,26 +505,58 @@ function wantProfile(pick, floor) {
   if (chosen) return chosen;
   const ram = navigator.deviceMemory || 0, ua = navigator.userAgent || '';   // Chrome only; Safari: 0
   let base;
-  if (MP_DEVICE === 'phone') base = ram && ram <= 2 && /Android/.test(ua) ? 'ultralite' : 'compact';
+  if (MP_DEVICE === 'phone') base = ram && ram <= 4 && /Android/.test(ua) ? 'ultralite' : 'compact';
   else if (MP_DEVICE === 'tablet') base = ram && ram <= 3 ? 'compact' : (ram >= 6 || /iPad|Macintosh/.test(ua) ? 'medium' : 'phone');
   else base = (ram || 8) < 4 ? 'low' : 'full';
+  if (window.MPSoft && PROFILES[base].mb > PROFILES.low.mb) base = 'low';   // ?gpu=soft draws the original textures: the HD pack has no pixels to land on
   return floor && PROFILES[floor].mb < PROFILES[base].mb ? floor : base;
 }
 // Reserves the shared memory from `start` down. memTry: the sizes this browser refused (MB), for the crash and funnel beacons.
 const memTry = [];
+let grown = null;                       // { name, memory, pick } of this start (memory: null on lite, whose memory lives in its worker)
+function growRefused(s) {
+  if (/out of memory/.test(s)) return true;
+  try { grown?.memory?.grow(16); return false; } catch { return true; }
+}
+// The next size down for this tab, where wantProfile() reads it. False when nothing changes: the last size, or a size asked for by name.
+function growStepDown() {
+  const next = PROFILES[grown?.name]?.next;
+  if (!fits(next) || wantProfile(grown.pick, next) !== next) return false;
+  line(`[boot] memory: growth refused on ${grown.name}, next start uses ${next}`, 'dim');
+  ratchetWrite({ ...ratchetRead(), cur: grown.name, armed: false, strikes: 0, floor: next });
+  return true;
+}
 function reserveMemory(start) {
+  if (MPBorn.on) return { name: MPBorn.head.profile, memory: MPBorn.memory };
+  const previous = ratchetRead();
   let name = fits(start) ? start : 'compact', last = null;
   if (name !== start) line(`[boot] memory: ${start} (${PROFILES[start].mb} MB) is under the wasm's ${WASM_MIN_MB} MB, using ${name}`, 'dim');
   for (; name; name = fits(PROFILES[name].next) ? PROFILES[name].next : '') {
     const pages = PROFILES[name].mb * 16;   // 64 KiB per page
-    try { return { name, memory: new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }) }; }
+    ratchetArm(name, previous);            // a process killed inside the constructor throws nothing
+    try { return { name, memory: new WebAssembly.Memory({ initial: GROW ? WASM_MIN_MB * 16 : pages, maximum: pages, shared: true }), grow: GROW ? PROFILES[name].mb : 0 }; }
     catch (e) { last = e; memTry.push(PROFILES[name].mb); line(`[boot] memory: ${PROFILES[name].mb} MB refused (${e?.message || e}), one size down`, 'dim'); }
   }
+  // Fixed-size or 384 MB growable allocation refused at every rung: try smaller growable tiers (64 MB -> 384/320 MB) before switching to lite or failing.
+  for (const maxMb of (GROW ? [320] : [PROFILES.ultralite.mb, 320])) {
+    ratchetArm('ultralite', previous);
+    try {
+      const memory = new WebAssembly.Memory({ initial: WASM_MIN_MB * 16, maximum: maxMb * 16, shared: true });
+      line(`[boot] memory: ultralite growable (${WASM_MIN_MB}..${maxMb} MB)`, 'dim');
+      return { name: 'ultralite', memory, grow: maxMb };
+    } catch (e) { last = e; memTry.push(maxMb); line(`[boot] memory: grow ${WASM_MIN_MB}..${maxMb} MB refused (${e?.message || e})`, 'dim'); }
+  }
+  const r = ratchetRead();
+  if (r?.armed) ratchetWrite({ ...r, armed: false });     // a caught refusal followed the ladder
   MPCrash.setMeta({ profile: start, memtry: memTry.join(',') });
+  // No room for shared memory at any size: the lite engine's memory is ordinary and lives in its worker (5 of 8 such reports of 2026-12-23/24 have JSPI).
+  if (toLite('no shared memory at any size')) return new Promise(() => {});
   throw last || new Error('no memory size fits');
 }
 // What this run is, for opfs.js (MP_PROFILE: which files are listed) and the beacons.
 function useProfile(p, pick = null) {
+  MPHop.ran();
+  grown = { name: p.name, memory: p.memory || null, pick, grow: p.grow || 0 };
   window.MP_PROFILE = p.name;
   const q = new URLSearchParams(location.search), env = PROFILES[p.name].env;
   window.MP_NOMUSIC = !!(env.RN_NOMUSIC || pick?.nomusic || q.get('nomusic') === '1');
@@ -392,10 +582,138 @@ function curtainUp(level, msg) {
 }
 function curtainDown(why = 'curtain') { curtain.level = ''; clearInterval(curtain.timer); curtain.timer = 0; dropBoot(); arrive(why); }
 // The player can act: the funnel's 'run' and fe_ms (first menu or level on screen), once per page; clears crash-ratchet strikes.
-const arrive = why => { const f = ratchetRead()?.floor; ratchetWrite(f ? { floor: f, strikes: 0, armed: false } : null); MPCrash.mark('fe'); MPCrash.funnel('run', why); };
-function curtainWatch(M, ff) {
+// How the game runs on this device, for the 'perf' beacon (web/crash.js): 60 s of visible play in a level, then one beacon.
+// Per presented frame: ft = time between presents; cpu = ft minus the time the game thread waited for the screen, the page
+// and its lock (host.h Telem doubles 0 gpu_wait, 1 gil_main, 7 vsync: running totals), i.e. what the device spent on the game.
+// Phones and tablets start at 30 fps, once a rule for all of them. In the field (562 visits, 2026-12-25..27) 93% of iPhones and iPads had a game CPU
+// p95 under 14 ms and 3% of Androids did, so the device decides: 10 s of play with CPU p95 under 11 ms and it goes to 60; a window at 60
+// with over 8% late frames and it goes back, for good after the second time. What held is kept: the next visit starts there, with more pixels.
+// Not where web/gpu.js already draws pictures between the game's (Apple WebGPU), nor when the player picked 30.
+const FIT_KEY = 'mp-fit';
+const fitRead = () => { try { return JSON.parse(localStorage.getItem(FIT_KEY)) || {}; } catch { return {}; } };
+const fitWrite = v => { try { localStorage.setItem(FIT_KEY, JSON.stringify(v)); } catch { /* no storage: measured again next time */ } };
+// The better picture (more pixels, the 2001 textures at full size) for a device that held 60. A start that died takes it away for good.
+function fitSharp() {
+  const st = fitRead();
+  if (st.sharp && ratchetRead()?.strikes) { fitWrite({ ...st, sharp: 0, soft: 1 }); return false; }
+  return !!st.sharp;
+}
+function fitWatch(video) {
+  const q = new URLSearchParams(location.search).get('fit');
+  if (MP_DEVICE === 'desktop' || video?.only30 || video?.fps === 60 || q === '0') return null;
+  const drawsMid = navigator.gpu && !navigator.gpu_js && /iPhone|iPad|Macintosh/.test(navigator.userAgent);     // web/gpu.js midMode
+  let st = fitRead(), n = 0, late = 0, held = 0; const sharpNow = !!st.sharp; const cpu = [];
+  const set = fps => { if (globalThis.RN_PACE) globalThis.RN_PACE.fit = fps; };
+  return (dt, busy) => {
+    if (drawsMid || st.fails >= 2) return;
+    if (st.fps === 60 && globalThis.RN_PACE?.fit !== 60) { set(60); n = -30; late = 0; }      // held on an earlier visit; 30 frames to settle
+    if (++n <= 0) return;
+    if (st.fps !== 60) {
+      cpu.push(busy); if (cpu.length < 300) return;
+      const p95 = cpu.sort((a, b) => a - b)[285]; cpu.length = 0;
+      if (p95 < 11) { st = { ...st, fps: 60 }; set(60); n = -30; late = held = 0; line(`fit: game CPU p95 ${p95.toFixed(1)} ms, going to 60 fps`, 'dim'); }
+      return;
+    }
+    if (dt > 25) late++;
+    if (n < 300) return;
+    // A visit that started with the extra pixels gives those up first, not the 60.
+    if (late > 24) { st = sharpNow && !st.soft ? { fps: 30, soft: 1, fails: st.fails } : { fps: 30, soft: st.soft, fails: (st.fails || 0) + 1 }; set(30); fitWrite(st); line(`fit: ${late} of 300 frames late, back to 30 fps`, 'dim'); }
+    else if (++held === 2) { st = { ...st, sharp: st.soft ? 0 : 1 }; fitWrite(st); line(`fit: 60 fps held (${late} of 300 late)`, 'dim'); }
+    n = late = 0;
+  };
+}
+// How many steps a second a PC or Mac computes, decided while playing (web/gpu.js: RN_PACE.fit -1 = 30 steps and pictures between them, -3 = 60 steps
+// and pictures between them, -2 = the game's own pictures).
+// ?mid=auto starts with the game's own. 5 s of play with over 8% late frames because of the CPU: 30 steps. If the steps then take over 40 ms and most
+// of that is waiting, it is the GPU that is short, which this makes worse: off again, for good ('gpu'). Steps over 40 ms spent computing are a very slow
+// CPU, the PC this helps most: it stays on. (Until 2026-12-27 those went off too, kept as '0': decided again.)
+// From 30 steps to 60: 5 s of steps on time whose game CPU p95 is under 11 ms. A key is answered sooner (tools/mid/steps.mjs). Back at 30 as soon as
+// 5 of the last 60 steps are late; each return doubles the wait before the next try, and the fifth is for good. ?fit=0: never 60.
+function deskWatch(video) {
+  const q = new URLSearchParams(location.search), auto = q.get('mid') === 'auto';
+  if (MP_DEVICE !== 'desktop' || q.get('mid') === '0' || video?.fps === 30 || !auto && (navigator.gpu_js || !navigator.gpu)) return null;
+  const mem = v => { try { return v ? localStorage.setItem('mp.slow', v) : localStorage.getItem('mp.slow'); } catch { return null; } };
+  const med = a => a.sort((x, y) => x - y)[a.length >> 1], step = [], cpu = []; let on = !auto, n = 0, ms = 0;      // a window: 300 frames, or 5 s where those would take longer (at 20 a second: 15 s)
+  let full = false, good = 0, wait = 1, falls = q.get('fit') === '0' ? 5 : 0;      // full: 60 steps. good: windows at 30 with room for them
+  const go = (fit, why) => { n = -60; ms = 0; step.length = cpu.length = 0; globalThis.RN_PACE.fit = fit; line(`fit: ${why}`, 'dim'); };
+  const set = (v, why) => { on = v; go(v ? -1 : -2, why); MPCrash.setMeta({ gpu_path: v ? 'auto-on' : 'auto-off' }); };
+  return (dt, busy) => {
+    if (!globalThis.RN_PACE || !on && mem.done) return;
+    if (!on && !n && mem() === '1') { set(true, 'pictures between steps, as on the last visit'); return; }
+    if (++n <= 0) return;
+    step.push(dt); cpu.push(busy); ms += dt; const N = step.length;
+    if (full) {
+      if (N > 60) { step.shift(); cpu.shift(); }
+      const late = step.filter(x => x > 25).length;
+      if (late >= 5) { full = false; good = 0; wait *= 2; falls++; go(-1, `${late} of the last ${step.length} steps late: 30 steps a second`); }
+      return;
+    }
+    if (N < 300 && (N < 60 || ms < 5000)) return;
+    const s = med(step), late = step.filter(x => x > 25).length, c = med(cpu), c95 = cpu[N * .95 | 0], slow = step.filter(x => x > 45).length; n = 1; ms = 0; step.length = cpu.length = 0;
+    if (!on && mem() === 'gpu') mem.done = true;
+    else if (!on && late > .08 * N && (c > .7 * s || s < 20 && c95 > 16.7)) { set(true, `${late} of ${N} frames late, game CPU ${c.toFixed(1)} of ${s.toFixed(1)} ms: pictures between steps on`); mem('1'); }
+    else if (auto && on && s > 40 && c < .5 * s) { set(false, `steps take ${s.toFixed(1)} ms, ${c.toFixed(1)} of them game CPU: pictures between steps off`); mem('gpu'); mem.done = true; }
+    else if (on && falls < 5 && c95 < 11 && slow < .03 * N) { if (++good >= wait) { full = true; go(-3, `game CPU p95 ${c95.toFixed(1)} ms: 60 steps a second`); } }
+    else good = 0;
+  };
+}
+function perfSample(M, video) {
+  const desk = deskWatch(video);
+  const fit = fitWatch(video);
+  const PLAY_MS = +new URLSearchParams(location.search).get('perfms') || 60000, LATE_MS = 10 * PLAY_MS, ft = [], cpu = [];   // ?perfms= tests only; perf2 starts after 10 windows of visible play
+  let lastT = 0, lastW = 0, playMs = 0, draws = 0, total = 0, stage = 0, a0 = null, p0 = [0, 0];   // stage 0: window 1, 1: waiting for minute 10, 2: window 2, 3: done
+  let target = window.MP_DEVICE !== 'desktop' ? (video?.fps === 60 ? 60 : 30) : (video?.fps ?? 60);   // 0 = frame cap 'Display' (no cap): sent as 0, hitches counted against 60
+  const pace = () => [globalThis.RN_PACE?.late || 0, globalThis.RN_PACE?.shown || 0];
+  const waited = () => { const D = M._rn_telem_addr() >>> 3, f = M.HEAPF64; return f[D] + f[D + 1] + f[D + 7]; };
+  const playing = () => {   // host/gamestate.c: word 3 mode 3 = game, word 4 bits 0-1 = level and player up
+    const b = M._rn_gamestate_addr() >>> 2; return b && M.HEAPU32[b + 3] === 3 && (M.HEAPU32[b + 4] & 3) === 3;
+  };
+  // Audio ring header (host/dsound.c ring_hdr, web/audio.js): [4] frames of silence, [5] resyncs. Threaded engine only: read in place
+  // (lite never calls perfSample: its heap is the worker's).
+  const audio = () => {
+    try {
+      if (M._rn_audio_ring) { const h = new Uint32Array(M.HEAPU8.buffer, M._rn_audio_ring() >>> 0, 12); return [Atomics.load(h, 4) >>> 0, Atomics.load(h, 5) >>> 0, Atomics.load(h, 1) >>> 0]; }   // [1] frames taken: only the worklet moves it
+    } catch { /* no audio ring on this engine */ }
+    return null;
+  };
+  const q = (a, p) => { const s = Float64Array.from(a).sort(); return Math.round(s[Math.min(s.length - 1, s.length * p | 0)] * 10) / 10; };
+  const std = a => { const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.round(Math.sqrt(a.reduce((x, y) => x + (y - m) * (y - m), 0) / a.length) * 10) / 10; };
+  const send = ev => {
+    const hitch = ft.filter(x => x > 2.5 * 1000 / (target || 60)).length, a1 = audio(), ran = !!(a0 && a1 && a1[2] !== a0[2]);
+    const p1 = pace(), late = `late ${p1[0] - p0[0]}/${p1[1] - p0[1]}`;     // pictures the eye saw late; ft is when the game's packets came
+    MPCrash.perf({ reason: late, frames: ft.length, target, ft50: q(ft, .5), ft95: q(ft, .95), ft99: q(ft, .99), ft_std: std(ft), cpu50: q(cpu, .5),
+      cpu95: q(cpu, .95), cpu99: q(cpu, .99), hitch: Math.round(hitch * 60000 / playMs), draws: Math.round(draws / ft.length),
+      cores: navigator.hardwareConcurrency || 0,
+      audio_silence: ran ? (a1[0] - a0[0]) >>> 0 : null, audio_resyncs: ran ? (a1[1] - a0[1]) >>> 0 : null }, ev);   // null (not 0) when no worklet ran: no ring, audio blocked or off
+    line(`${ev}: ${ft.length} frames, frame p50 ${q(ft, .5)} p95 ${q(ft, .95)} std ${std(ft)} ms, game CPU p50 ${q(cpu, .5)} p95 ${q(cpu, .95)} ms, ${hitch} hitches, ${late}`, 'dim');
+    ft.length = cpu.length = 0; playMs = draws = 0; a0 = null;
+  };
+  return (pk, t) => {
+    if (stage > 2 || !pk.present) return;
+    const w = waited(), dt = t - lastT, dw = w - lastW;
+    lastT = t; lastW = w;
+    if (document.hidden || !playing() || dt <= 0 || dt > 1000) return;   // menus, comics, loads and a hidden tab are not play
+    total += dt;
+    desk?.(dt, Math.max(0, dt - dw));
+    if (fit) { fit(dt, Math.max(0, dt - dw)); target = globalThis.RN_PACE?.fit || 30; }
+    if (total >= 60000 && ratchetRead()?.strikes) ratchetWrite({ ...ratchetRead(), strikes: 0 });
+    if (stage === 1) { if (total < LATE_MS) return; stage = 2; }          // wait for minute 10 of visible play, then a fresh 60 s window
+    if (!ft.length) { a0 = audio(); p0 = pace(); }
+    ft.push(dt); cpu.push(Math.max(0, dt - dw)); draws += pk.draws || 0; playMs += dt;
+    if (playMs < PLAY_MS) return;
+    send(stage === 0 ? 'perf' : 'perf2');
+    stage++;
+  };
+}
+let arrived = false;
+const arrive = why => {
+  if (MP_DEVICE !== 'desktop') { if (!arrived) ratchetPlay(); }
+  else { const f = ratchetRead()?.floor; ratchetWrite(f ? { floor: f, strikes: 0, armed: false } : null); }
+  arrived = true; MPCrash.mark('fe'); MPCrash.funnel('run', MPBorn.on ? `${why} born, gate ${MPBorn.gateAt}` : why); };
+function curtainWatch(M, pick) {
   if (!curtain.level || curtain.timer) return;
-  const level = curtain.level, t0 = performance.now(), msg = document.getElementById('bootmsg');
+  const level = curtain.level, t0 = performance.now(), msg = document.getElementById('bootmsg'), ff = pick?.ff;
+  const showsComic = !/@skipcomic/.test(pick?.env?.RN_JUMP || '');   // web/resume.js: a level lost while loading comes back with its opening comic
   const str = at => { let s = ''; for (let k = 0; k < 32 && M.HEAPU8[at + k]; k++) s += String.fromCharCode(M.HEAPU8[at + k]); return s; };
   let sawLoad = false;
   curtain.timer = setInterval(() => {
@@ -412,10 +730,11 @@ function curtainWatch(M, ff) {
     const u = M.HEAPU32, mode = u[b + 3], f = u[b + 4], lv = str((b + 32) * 4), nx = str((b + 40) * 4);
     const steady = mode === 3 && (f & 3) === 3 && ((f >> 8) & 15) === 1;
     if (mode === 1 || !(f & 1)) sawLoad = true;          // the menu or a level down (a load) after the pick: what shows next is the chosen level
-    if (sawLoad && steady && lv === level && (!nx || nx === level)) curtainDown();
+    const comic = showsComic && mode === 2 && (f & 1) && ((f >> 8) & 15) === 1;
+    if (sawLoad && (steady || comic) && lv === level && (!nx || nx === level)) curtainDown();
   }, 200);
 }
-const levelOf = p => /gm_init\((\w+)\)/.exec(p?.env?.RN_JUMP || '')?.[1] || p?.ff?.level || '';
+const levelOf = p => /gm_init\((\w+)\)/.exec(p?.env?.RN_JUMP || '')?.[1] || p?.ff?.level || p?.resume || '';
 const levelTitle = id => (window.MPLaunch?.LEVELS || []).find(l => l.id === id)?.label || id;
 
 // The loading screen (#boot): the chapter it is about to enter, a percentage that only counts what can be measured, the co-op partner.
@@ -440,13 +759,14 @@ const bootUI = (() => {
     dl.shown = Math.max(dl.shown, total ? Math.min(1, have / total) : 0);     // monotonic: the list of images can arrive after the engine's first bytes
     barBox.classList.remove('ind'); bar.style.setProperty('--p', dl.shown.toFixed(3));
     pct.textContent = Math.floor(dl.shown * 100) + '%';
-    if (msg.className !== 'stop') msg.textContent = !dl.wasmDone ? `${T('downloading the engine', 'pobieranie silnika')}${dl.raw > 0 ? ` · ${MB(dl.got)} / ${MB(dl.raw)} MB` : ''}` : `${T('downloading the game images', 'pobieranie plików gry')} · ${dl.imgN} / ${dl.imgCount}`;
+    if (msg.className !== 'stop') msg.textContent = !dl.wasmDone ? `${T('downloading the engine')}${dl.raw > 0 ? ` · ${MB(dl.got)} / ${MB(dl.raw)} MB` : ''}` : `${T('downloading the game images')} · ${dl.imgN} / ${dl.imgCount}`;
   }
   let chap = null;
   const chapters = fetch('launcher/chapters.json').then(r => r.json()).then(c => { chap = c; return c; }).catch(() => null);
   const labelOf = (id, row) => {
     const t = window.__mpCoop?.chapterLabel?.[id];
-    return (t ? t.replace('Ch. ', 'Chapter ') : row ? `${row.part} · ${row.chapter}` : id).toUpperCase();
+    const loc = t && window.MP_MENU ? t.replace(/Part|Ch\.|Prologue|Tutorial/g, w => window.MP_MENU[w] || w) : t?.replace('Ch. ', 'Chapter ');
+    return (loc || (row ? `${row.part} · ${row.chapter}` : id)).toUpperCase();
   };
   let levelId = '', levelFrom = '';
   const api = {
@@ -477,20 +797,29 @@ const bootUI = (() => {
       if (!c || c.role !== 'client' || root.style.display === 'none') return;
       const [head, l1, l2] = coop.children, j = c.join || {}, kb = n => Math.max(1, Math.round(n / 1024));
       if (c.peerLevel) api.level(c.peerLevel, 'coop');
-      head.textContent = c.peerLevel ? `PARTNER IS IN ${labelOf(c.peerLevel)}` : `CONNECTING TO GAME ${c.room}`;
+      head.textContent = c.peerLevel ? T('PARTNER IS IN {ch}', { ch: labelOf(c.peerLevel) }) : T('CONNECTING TO GAME {room}', { room: c.room });
       const got = Math.min(j.len, j.got * 8000);
-      l1.textContent = !c.peerLevel ? '' : j.state === 'requested' ? 'ASKING THEM FOR THEIR WORLD'
-        : j.state === 'receiving' ? `RECEIVING THEIR WORLD · ${kb(got)} / ${kb(j.len)} KB · ${Math.floor(100 * got / j.len)}%`
-        : j.state === 'busy' ? 'PARTNER IS BUSY · WAITING FOR THEIR WORLD'
-        : j.state === 'ready' ? 'THEIR WORLD IS HERE'
-        : j.state === 'failed' ? 'COULD NOT GET THEIR WORLD · LOADING THEIR CHAPTER' : '';
-      l2.textContent = c.peerLevel && j.state !== 'failed' ? 'YOU WILL APPEAR NEXT TO THEM' : '';
+      l1.textContent = !c.peerLevel ? '' : j.state === 'requested' ? T('ASKING THEM FOR THEIR WORLD')
+        : j.state === 'receiving' ? T('RECEIVING THEIR WORLD · {got} / {total} KB · {pct}%', { got: kb(got), total: kb(j.len), pct: Math.floor(100 * got / j.len) })
+        : j.state === 'busy' ? T('PARTNER IS BUSY · WAITING FOR THEIR WORLD')
+        : j.state === 'ready' ? T('THEIR WORLD IS HERE')
+        : j.state === 'failed' ? T('COULD NOT GET THEIR WORLD · LOADING THEIR CHAPTER') : '';
+      l2.textContent = c.peerLevel && j.state !== 'failed' ? T('YOU WILL APPEAR NEXT TO THEM') : '';
       l1.hidden = !l1.textContent; l2.hidden = !l2.textContent; coop.hidden = false; root.classList.add('has-coop');
     },
   };
   setInterval(api.coop, 250);
   return api;
 })();
+// A woken world (web/born.js) stands still behind this until the player's click, which also gives sound and mouse.
+async function bornGate(canvas) {
+  const el = document.getElementById('borngate'), go = el.querySelector('.go');
+  el.querySelector('.bornwhere').textContent = levelTitle(MPBorn.head.level) || '';
+  if (!go.hasAttribute('aria-busy')) go.textContent = MPBorn.seed ? T('PLAY') : T('CONTINUE'); el.querySelector('.menu').textContent = T('MENU');
+  await MPBorn.taken;                                  // maybe long ago: the gate was there before the world (web/born.js show)
+  el.hidden = true; canvas.focus(); canvas.click?.();
+  MPBorn.release();
+}
 
 // The join gate (OWNER 2026-12-07): a joiner never sees the launcher, the prologue or a second load. #boot stays up as a curtain over the engine's
 // one boot into the host's world and shows one action in the caption-box language (web/launcher.css .bootjoin). The browser needs one gesture for
@@ -499,14 +828,17 @@ const bootUI = (() => {
 // boot and straight into play. coop.js holdJoin: the engine's arrival next to the partner and the host's idle kick wait for this to finish.
 function joinGate(level) {
   const btn = document.getElementById('bootjoin'), phone = MP_DEVICE !== 'desktop';
-  const chap = (window.__mpCoop?.chapterLabel?.[level] || level).replace('Ch. ', 'Chapter ').toUpperCase();
+  const chap = (() => {
+    const t = window.__mpCoop?.chapterLabel?.[level];
+    return (t && window.MP_MENU ? t.replace(/Part|Ch\.|Prologue|Tutorial/g, w => window.MP_MENU[w] || w) : (t || level).replace('Ch. ', 'Chapter ')).toUpperCase();
+  })();
   let done, resolve; const clicked = new Promise(r => { resolve = r; });
   const g = { clicked, level, entered: false, got: false,
     label(t, busy) { btn.textContent = t; btn.toggleAttribute('aria-busy', !!busy); },
     hide() { g.entered = true; btn.hidden = true; removeEventListener('keydown', onKey, true); document.getElementById('boot').removeEventListener('click', onClick); } };
   const take = () => {
     if (g.got || g.entered) return;
-    g.got = true; g.label(phone ? T('STARTING…', 'URUCHAMIANIE…') : T('JOINING…', 'DOŁĄCZANIE…'), true);
+    g.got = true; g.label(phone ? T('STARTING…') : T('JOINING…'), true);
     if (phone && document.documentElement.requestFullscreen && !document.fullscreenElement)       // what touch.js does on a touch: fullscreen, then landscape
       document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
     resolve();
@@ -516,16 +848,16 @@ function joinGate(level) {
     if (e.metaKey || e.ctrlKey || e.altKey || /^(Shift|Control|Alt|Meta|CapsLock|NumLock|ScrollLock|Fn|FnLock|Dead|Unidentified|ContextMenu|OS|AudioVolume|Media)/.test(e.key || '') || /^F\d+$/.test(e.key || '')) return;
     e.preventDefault(); e.stopPropagation(); take();      // the game behind the curtain never sees it
   };
-  g.label(phone ? T('TAP TO JOIN', 'DOTKNIJ, ABY DOŁĄCZYĆ') : `${T('JOIN', 'DOŁĄCZ')} · ${chap}`);
+  g.label(phone ? T('TAP TO JOIN') : `${T('JOIN')} · ${chap}`);
   btn.hidden = false;
   document.getElementById('boot').addEventListener('click', onClick);
   addEventListener('keydown', onKey, true);
   if (!phone) btn.focus({ preventScroll: true });
-  window.__mpCoop.holdJoin(true);
+  window.__mpCoop?.holdJoin(true);
   // Joined from inside the page (web/coop.js liveJoin reloaded it): the JOIN was already clicked there, so a desktop enters by itself.
-  // A phone still takes its tap: the reload left fullscreen and the boot follows one gesture.
+  // A phone still takes its tap: the reload left fullscreen and the boot follows one gesture. Not after a GPU loss (MPResume.back): it was playing.
   let auto = ''; try { auto = sessionStorage.getItem('mp.autojoin') || ''; sessionStorage.removeItem('mp.autojoin'); } catch {}
-  if (auto && !phone && auto === new URLSearchParams(location.search).get('coop')) take();
+  if (auto && (!phone || MPResume.back) && auto === new URLSearchParams(location.search).get('coop')) take();
   return g;
 }
 // From the engine's start to the player in the world. Ready = the host's world up, steady, the player in control and the partner's
@@ -550,14 +882,14 @@ async function joinEnter(M, input, gate, tap, audio, canvas) {
   }
   line('[boot] join: world ready ' + secs() + ' s, ' + (gate.got ? 'entering' : 'waiting for the click'), 'dim');
   if (!gate.got) {
-    msg.textContent = T('the world is ready', 'świat jest gotowy');
+    msg.textContent = T('the world is ready');
     document.querySelector('#boot .bootbar')?.classList.remove('ind'); document.getElementById('bootbar')?.style.setProperty('--p', '1');   // a full bar, not the moving one: nothing is loading any more
     await tap(0xc5); paused = true;                                  // the backdrop's pause (~ the game's own pause camera, no HUD)
     await gate.clicked;
   }
   gate.hide();
-  msg.textContent = T('joining…', 'dołączanie…');
-  window.__mpCoop.holdJoin(false);
+  msg.textContent = T('joining…');
+  window.__mpCoop?.holdJoin(false);
   if (paused) {
     await tap(0xc5);
     for (let i = 0; i < 20 && read()?.mode !== 3; i++) await sleep(100);
@@ -570,22 +902,56 @@ async function joinEnter(M, input, gate, tap, audio, canvas) {
   canvas.focus();
 }
 
+// Why there is no WebGPU adapter and no WebGL 2 context, from what a page can know -> [token, message]. The token goes to the
+// beacons' `gpu` field (tools/crash/worker.js keeps 16 chars): none-<cause>-<w|n>, w = the browser has navigator.gpu.
+// 'webglcontextcreationerror' carries Chrome's own words, the one sign of a GPU process it gave up on.
+async function whyNoGpu(hadWebGpu) {
+  let said = '';
+  const ctx = (type, strict) => {
+    try {
+      const c = document.createElement('canvas');
+      c.addEventListener('webglcontextcreationerror', e => { said += ' ' + (e.statusMessage || ''); });
+      return c.getContext(type, strict ? { failIfMajorPerformanceCaveat: true } : undefined);
+    } catch { return null; }
+  };
+  const gl2 = ctx('webgl2'), gl = gl2 || ctx('webgl');
+  let renderer = '', software = false, bits32 = false;
+  if (gl) {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    renderer = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || '');
+    software = /Basic Render|SwiftShader|WARP|llvmpipe/i.test(renderer) || !ctx(gl2 ? 'webgl2' : 'webgl', true);
+  }
+  try {
+    const ua = await Promise.race([navigator.userAgentData?.getHighEntropyValues(['bitness', 'wow64']), new Promise(ok => setTimeout(ok, 1000))]);
+    bits32 = ua?.platform === 'Windows' && (ua.wow64 === true || ua.bitness === '32');
+  } catch { /* not Chromium, or refused */ }
+  await new Promise(ok => setTimeout(ok, 0));   // the creation error event, where it is queued
+  // Settings > System is where desktop Chrome and Edge keep the switch; other browsers and phones get no menu path.
+  const chromium = MP_DEVICE === 'desktop' && /Chrome\//.test(navigator.userAgent);
+  const cause = gl2 && !software ? 'load' : /frequent crash|context loss|GPU process/i.test(said) ? 'crash' : bits32 ? '32bit'
+    : software ? 'soft' : gl ? 'gl1' : chromium ? 'off' : 'other';
+  const msg = { load: 'rLoad', crash: 'rCrash', '32bit': 'r32', soft: chromium ? 'rOff' : 'rNone', gl1: 'rOld', off: 'rOff', other: 'rNone' }[cause];
+  return [`none-${cause}-${hadWebGpu ? 'w' : 'n'}`, msg];
+}
+
 // The launcher (web/launcher.js) is on screen from here; null under automation or ?env=/?go/?nolauncher (boot as before).
 // A pick handed over a reload (a boot-time option changed while the level ran behind the launcher, below) boots straight away.
 // An invite link (?coop=) opens it only once the page knows it is not a joiner (coop.js MPCoopJoin): a joiner never sees it.
-const invite = new URLSearchParams(location.search).has('coop');
+const invite = !MP_LITE && new URLSearchParams(location.search).has('coop');
 let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || null;
 (async () => {
-  const refuse = (html, why) => {
-    setPhase(PHASE.FAILED); launcher?.fail(html); document.getElementById('bootmsg').innerHTML = html; document.getElementById('bootmsg').className = 'stop';
+  const refuse = async (key, why, acts) => {
+    setPhase(PHASE.FAILED);
     line(why + ' in ' + navigator.userAgent, 'stop'); MPCrash.funnel('stop', why); MPCrash.crash('refused: ' + why, { phase: 'boot' });
+    await Promise.race([menuText, new Promise(ok => setTimeout(ok, 1500))]);
+    launcher?.fail(T(key).split('|')[0]); MPStop.refuse(T(key), acts);
   };
   // Threads need cross-origin isolation (COOP + COEP). Say why before stopping (RE-NFSU web/boot.js:177): framed = inside a foreign
   // iframe (the whole frame chain must be isolated); the page's own headers tell a proxy that stripped them from a WebView that
   // never isolates. A stripped header gets one rescue per tab: web/coi-serviceworker.js adds them back, then one reload once it
   // is active (sessionStorage.mpCoi: never a reload loop; the load that reloads reports nothing).
   let coiWhy = '';
-  if (!crossOriginIsolated) {
+  if (!crossOriginIsolated && !MP_LITE) {
     const framed = window.top !== window;
     let coop = null, coep = null;
     try { const r = await fetch(location.href, { method: 'HEAD', cache: 'no-store' }); coop = r.headers.get('cross-origin-opener-policy'); coep = r.headers.get('cross-origin-embedder-policy'); } catch { /* offline */ }
@@ -604,50 +970,74 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
   }
   MPCrash.funnel('open');
   // Threads and WebGPU exist only on https:// or localhost: a phone on http://192.168... gets neither.
-  if (!isSecureContext) return refuse(T('This address is not secure.<br>Open the game over https:// (tailscale serve) or from localhost.', 'Ten adres nie jest bezpieczny.<br>Otwórz grę przez https:// lub z localhost.'), 'not a secure context');
-  if (!crossOriginIsolated) {
+  if (!isSecureContext) return refuse('rHttp', 'not a secure context');
+  // Turned off by a policy or by the browser's strict security mode (13 visitors' reports of 'WebAssembly is not defined'). Without SIMD the scalar engine plays.
+  if (typeof WebAssembly !== 'object') return refuse('rSimd', 'no WebAssembly');
+  if (!crossOriginIsolated && !MP_LITE) {
     const framed = window.top !== window;
     // An app's built-in browser (Instagram, Facebook, TikTok on Android) gets the headers and never isolates: 2,066 of the stops of
     // 2026-12-08 (coop=same-origin coep=require-corp, Android Chrome UA). An intent: link hands the same URL to Chrome, or to the
     // default browser when Chrome is missing (S.browser_fallback_url).
     const android = /Android/i.test(navigator.userAgent);
-    const intent = `intent://${location.host}${location.pathname}${location.search}#Intent;scheme=${location.protocol.replace(':', '')};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(location.href)};end`;
-    const out = `<span class="mpacts">${android ? mpAct(T('Open in Chrome', 'Otwórz w Chrome'), 'intent', intent) : ''}${mpAct(T('Copy link', 'Kopiuj link'), 'copy')}</span>`;
-    return refuse(framed ? T('The game cannot run inside another page.<br>Open it in its own tab: ', 'Gra nie może działać wewnątrz innej strony.<br>Otwórz ją w nowej karcie: ') + '<a href="' + location.href + '" target="_blank" rel="noopener">' + location.host + '</a>'
-      : isLoopback ? 'COOP/COEP missing: open the page from tools/serve.py'
-      : android ? T('This app\'s built-in browser cannot run the game.<br>Open it in Chrome:', 'Wbudowana przeglądarka tej aplikacji nie obsługuje gry.<br>Otwórz w Chrome (lub skopiuj link i wklej w Chrome):') + out
-      : T('This browser view cannot run the game (no cross-origin isolation).<br>Open it directly in Chrome or Safari, not inside another app or through a proxy or VPN that rewrites pages.', 'Ta przeglądarka nie obsługuje gry (brak izolacji cross-origin).<br>Otwórz link bezpośrednio w Chrome lub Safari, poza innymi aplikacjami i bez proxy/VPN modyfikującego strony.') + out,
-      'not cross-origin isolated (' + coiWhy + ')');
+    const there = mpFrom('intent');
+    const intent = `intent://${there.host}${there.pathname}${there.search}#Intent;scheme=${location.protocol.replace(':', '')};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(there.href)};end`;
+    return refuse(framed ? 'rFrame' : android ? 'rApp' : 'rView',
+      'not cross-origin isolated (' + coiWhy + ')',
+      [...framed ? [['tab', location.href]] : android ? [['chrome', intent]] : [], ['link', copyLink]]);
   }
   // ?level=<id>&step=<n> enters a chapter or milestone with no menu: the same choice as the launcher's strip, for tests too.
   // &video=rendimiento|equilibrado|calidad applies that launcher preset (web/launcher-options.js PRESETS).
   const direct = new URLSearchParams(location.search), wantLevel = direct.get('level');
-  const directPick = wantLevel ? MPLaunch.apply({ mode: 'chapter', level: wantLevel, step: +(direct.get('step') ?? -1), opts: MPLaunch.PRESETS[direct.get('video')] }) : appFsm.handed;
+  const resumed = MPResume.entry;                                    // web/resume.js: wins over ?level=
+  const directPick = appFsm.handed || (MPBorn.on ? { env: {} } : null) || (wantLevel ? MPLaunch.apply({ mode: 'chapter', level: wantLevel, step: +(direct.get('step') ?? -1), opts: MPLaunch.PRESETS[direct.get('video')] }) : null);
   bootUI.level(levelOf(directPick));
   // The desktop launcher boots a backdrop level with the saved options (below): its memory profile is known now.
   let saved = {}; try { saved = JSON.parse(localStorage.getItem('mp.launcher.v2'))?.opts || {}; } catch { /* defaults */ }
   // An invite link reserves for a joiner before the relay answers (the downloads start now, not after WELCOME): a desktop that turns
   // out not to be one opens the launcher with the same backdrop profile; a phone corrects with the wanted-profile step below.
   const maybeJoiner = invite && !appFsm.handed && !directPick;
-  const backdropPick = !directPick && (launcher && MP_DEVICE === 'desktop' || maybeJoiner) ? MPLaunch.apply({ mode: 'backdrop', opts: saved }) : null;
+  const backdropPick = !MP_LITE && !directPick && (launcher && MP_DEVICE === 'desktop' || maybeJoiner) ? MPLaunch.apply({ mode: 'backdrop', opts: saved }) : null;
   // The shared memory first, before the GPU probe and any download (RE-NFSU 25b9216): later, a 32-bit or Android address space is
   // fragmented by the GPU driver and the fetches and refuses sizes it grants at page start.
   const floor = ratchetDecide();
-  let profile = useProfile(reserveMemory(wantProfile(directPick || backdropPick, floor)), directPick || backdropPick);
+  if (ratchetSteppedDown && !new URLSearchParams(location.search).get('profile')) menuText?.then(() => pageNote(T('killed'), 9000)) ?? pageNote(T('killed'), 9000);
+  // WebKit can hold shared heaps from earlier pages until collection. After the smallest
+  // rung failed twice in this tab, try the engine with ordinary memory for solo play.
+  if (ratchetTryLite && MPCrash.webkit && !MP_LITE && !invite && !resumed && !MPBorn.on &&
+      !resolveProfile(direct.get('profile')) && !directPick?.profile && !backdropPick?.profile &&
+      toLite('two interrupted ultralite visits')) {
+    MPCrash.tap('webkit recover lite after ultralite');
+    return;
+  }
+  const lite = MP_LITE ? createLite(s => line(s, s.startsWith('STOP') ? 'stop' : 'dim'), memTry) : null;
+  const reserveLite = start => {
+    const ladder = [];
+    for (let name = start; fits(name); name = PROFILES[name].next) ladder.push({ name, mb: PROFILES[name].mb, initial: GROW ? WASM_MIN_MB : 0, minMb: WASM_MIN_MB });
+    ratchetArm(start);     // the reservation happens on the worker
+    return lite.reserve(ladder);
+  };
+  const initialProfile = wantProfile(directPick || backdropPick, floor);
+  const nav = performance.getEntriesByType('navigation')[0]?.type || 'unknown';
+  MPCrash.boot('reserve', `${nav} ${initialProfile} born=${+MPBorn.on} resume=${+!!MPResume.entry} sharp=${+!!fitRead().sharp}`);
+  let profile = useProfile(lite ? await reserveLite(initialProfile) : await reserveMemory(initialProfile), directPick || backdropPick);
   ratchetArm(profile.name);
-  line(`[boot] memory: ${profile.name}, ${PROFILES[profile.name].mb} MB${memTry.length ? ', refused ' + memTry.join(', ') + ' MB' : ''}`, 'dim');
+  line(`[boot] memory: ${profile.name}, ${PROFILES[profile.name].mb} MB${profile.grow ? ` (growable ${WASM_MIN_MB}..${profile.grow} MB)` : ''}${memTry.length ? ', refused ' + memTry.join(', ') + ' MB' : ''}`, 'dim');
+  MPCrash.boot('assets', profile.memory ? `heap=${profile.memory.buffer.byteLength / 1048576}` : 'worker-heap');
   // Everything heavy starts here at once: the GPU probe, the engine, the images, the game listing and the boot pieces. The relay's
   // answer (an invite link) is awaited only after they are all in flight.
-  const adapterP = gpuAdapter(document.getElementById('screen')).catch(() => null);
+  const hadWebGpu = !!navigator.gpu;                                 // before gpuAdapter: its WebGL 2 shim installs one
+  const adapterP = lite ? null : MPBorn.on ? Promise.resolve({ born: true }) : window.MPSoft ? Promise.resolve({ soft: true }) : gpuAdapter(document.getElementById('screen')).catch(() => null);
   // The engine's wasm starts downloading now, in parallel with the game images below; MaxPayne() takes it through
   // instantiateWasm (progress from a clone, the original response to the streaming compiler so Chrome can keep its compiled code).
   // mpFetch (web/opfs.js): 3 tries on a network error or a 5xx.
-  const wasmFetch = mpFetch('out/maxpayne.wasm', { credentials: 'same-origin' });
+  const wasmBytes = MP_SIMD ? (lite ? window.RN_RAW_LITE : window.RN_RAW) : window.RN_RAW_SCALAR?.[lite ? 1 : 0];
+  const wasmFetch = MPBorn.on ? Promise.resolve({ ok: true }) :
+    mpFetch(MP_WASM_OUT + (lite ? 'lite/' : '') + 'maxpayne.wasm', { credentials: 'same-origin' });
   wasmFetch.catch(() => {});
   // Progress for the launcher and #bootmsg: one reader on a clone, which also keeps the download flowing while the player chooses.
   wasmFetch.then(async r => {
     if (!r.ok || !r.body) return;
-    const raw = +r.headers.get('X-Raw-Length') || window.RN_RAW || 0, rd = r.clone().body.getReader();
+    const raw = +r.headers.get('X-Raw-Length') || wasmBytes || 0, rd = r.clone().body.getReader();
     for (let got = 0;;) { const { done, value } = await rd.read(); if (done) break; got += value.length;
       const frac = raw ? Math.min(1, got / raw) : 0;
       const txt = `downloading the engine… ${(got / 1048576).toFixed(0)}${raw ? ' / ' + (raw / 1048576).toFixed(0) : ''} MB`;
@@ -658,10 +1048,16 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
   // The compile starts with the download, not after the relay, the boot pack and the snapshot that MaxPayne() awaits: 98.8% of the
   // wasm is code, seconds of CPU. Registered after the progress reader, so its clone() is taken before this consumes the body.
   // instantiateWasm links this Module with the imports and hands it on to the pthread workers (Emscripten wasmModule).
-  const wasmCompile = wasmFetch.then(r => {
+  const wasmCompile = MPBorn.on ? MPBorn.wasm : wasmFetch.then(r => {
     if (!r.ok) throw new Error('maxpayne.wasm: HTTP ' + r.status);
     return WebAssembly.compileStreaming ? WebAssembly.compileStreaming(r) : r.arrayBuffer().then(b => WebAssembly.compile(b));
-  }).then(m => (line(`[boot] wasm compiled at ${performance.now().toFixed(0)} ms`, 'dim'), m));
+  }).then(async m => {
+    const r = await wasmFetch, pe = performance.getEntriesByName(r.url).pop();
+    MPCrash.setMeta({ warm: !!pe && pe.transferSize < Math.max(1, pe.encodedBodySize) / 50 });
+    MPCrash.boot('compiled');
+    line(`[boot] wasm compiled at ${performance.now().toFixed(0)} ms`, 'dim');
+    return m;
+  });
   wasmCompile.catch(() => {});
   // The game-z pieces the engine reads before its first frame (game-z.json "boot"): into the HTTP cache now, alongside the engine's
   // download, so its synchronous reads (host/files.c web_read) find them there. Nothing on a host without game-z.json; nothing when
@@ -672,20 +1068,56 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     const z = await (await fetch('/game-z.json')).json();
     await Promise.all((z.boot || []).filter(([f]) => !(nomusic && /x_music\.ras$/.test(f))).map(([, n]) => fetch('/game-z/' + n + '.gz').then(x => x.arrayBuffer())));
   })().catch(() => { /* the engine fetches them itself */ });
-  const imgData = (async () => {
-    const r = await mpFetch('/img-files.json');
-    if (!r.ok) throw new Error('img-files.json: HTTP ' + r.status);
-    const imgs = await r.json(); let n = 0; bootUI.dl('imgs', imgs.reduce((a, [, z]) => a + (z || 0), 0), imgs.length);
-    return Promise.all(imgs.map(async ([f, size, url]) => {
-      let x;
-      const d = await mpNetRetry(async () => {
-        x = await mpFetch(url || '/img/' + f);           // public package: the Brotli copy (tools/build_public.py)
-        if (!x.ok) throw new Error(f + ': HTTP ' + x.status);
-        return [f, new Uint8Array(await x.arrayBuffer())];
-      }); launcher?.progress('img', ++n / imgs.length, `images ${n} / ${imgs.length}`); bootUI.dl('img', size || x.headers.get('content-length') | 0 || d[1].length); return d;
-    }));
+  const imgData = MPBorn.on ? Promise.resolve([]) : (async () => {      // a stored world has the images in it
+    const listed = window.RN_LIST?.img, r = listed ? null : await mpFetch('/img-files.json', { cache: 'no-cache' });
+    if (r && !r.ok) throw new Error('img-files.json: HTTP ' + r.status);
+    const imgs = listed || await r.json(); let n = 0; bootUI.dl('imgs', imgs.reduce((a, [, z]) => a + (z || 0), 0), imgs.length);
+    // On HTTP 403/404 (e.g. stale cached img-files.json with .dll names or transient WAF burst after ?gpu=soft&softauto=1),
+    // revalidate /img-files.json once and retry with cache: 'no-store' before failing.
+    let freshP = null;
+    const freshUrl = async name => {
+      freshP ||= mpFetch('/img-files.json', { cache: 'reload' }).then(res => res.ok ? res.json() : null).catch(() => null);
+      const list = await freshP;
+      return list?.find(([k]) => k === name)?.[2] || '';
+    };
+    // Fetch game images with bounded concurrency (3 at a time) so a reload (?gpu=soft&softauto=1) does not trigger WAF 403 bursts.
+    const out = new Array(imgs.length);
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < imgs.length) {
+        const idx = nextIdx++;
+        const [f, size, url] = imgs[idx];
+        let x, reqUrl = url || '/img/' + f;
+        const d = await mpNetRetry(async () => {
+          x = await mpFetch(reqUrl, /\/[0-9a-f]{16}\.br$/.test(reqUrl) ? { cache: 'force-cache' } : undefined);      // public package: the Brotli copy, named by its bytes (tools/build_public.py): a copy at hand is never asked about again
+          if (x.status === 403 || x.status === 404 || x.status === 304) {
+            const alt = await freshUrl(f);
+            if (alt && alt !== reqUrl) reqUrl = alt;
+            for (const waitMs of [400, 1200, 2500]) {
+              line(`[boot] img ${f} (${reqUrl}): HTTP ${x.status}, retrying`, 'dim');
+              await new Promise(ok => setTimeout(ok, waitMs));
+              x = await mpFetch(reqUrl, { cache: 'no-store' });
+              if (x.ok) break;
+            }
+          }
+          if (!x.ok) throw new Error(f + ': HTTP ' + x.status);
+          return [f, new Uint8Array(await x.arrayBuffer())];
+        });
+        launcher?.progress('img', ++n / imgs.length, `images ${n} / ${imgs.length}`);
+        bootUI.dl('img', size || x.headers.get('content-length') | 0 || d[1].length);
+        out[idx] = d;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, imgs.length) }, worker));
+    return out;
   })();
   imgData.then(() => MPCrash.mark('img'), () => {});
+  // What the first picture needs and has no substitute: web/opfs.js starts the boot's other downloads after it, on a free line.
+  // The engine's second half is one of them: a function of the way to the menu is in it (slot 5439 of 676667b554), and the game's thread stood still for
+  // it 0.4 to 2.7 s on players' PCs and 5.9 of 13 s at 10 Mbit/s, as it came last, behind 7 MB nobody was waiting for (2026-12-27).
+  let secondHalf; const secondHalfP = new Promise(ok => { secondHalf = ok; });
+  if (MPBorn.on || lite) secondHalf();
+  window.MPFirst = Promise.allSettled([wasmCompile, imgData, secondHalfP]);
   // Game files: the copy in OPFS (web/opfs.js) when there is one, else tools/serve.py's game folder, else the folder picker.
   // ?files=opfs asks for the picker even with serve.py; ?files=server skips OPFS. The public build, and ?files=opfs, never need
   // OPFS: without it (Safari private mode, strict privacy, some WebViews, or no answer in 4 s) the game tree comes from
@@ -703,7 +1135,7 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     if (filesUrl && MPFiles.mode === 'ephemeral' && !notedEphemeral) {
       notedEphemeral = true;
       line('[boot] game files: no browser storage here, saves last until the tab closes', 'dim');
-      pageNote(T('Private storage: saves will not persist after reload', 'Tryb prywatny: zapisy nie przetrwają odświeżenia'), 7000);
+      pageNote(T('Private storage: saves will not persist after reload'), 7000);
     }
     MPCrash.setMeta({ opfs: filesUrl ? MPFiles.mode : 'server' });
   };
@@ -718,9 +1150,20 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
   const gate = joiner ? joinGate(joinLevel) : null;
   if (joiner) bootUI.level(joinLevel, 'coop');
   const adapter = await adapterP;
-  if (!adapter) return refuse(T('This browser needs WebGPU or WebGL 2 with hardware acceleration enabled.', 'Ta przeglądarka wymaga WebGPU lub WebGL 2 z włączonym przyspieszeniem sprzętowym.'),
-      'no graphics adapter');
-  MPCrash.setMeta({ gpu: navigator.gpu_js ? 'webgl2' : 'webgpu' });
+  if (resumed) { if (lite || adapter) MPResume.taken(); else if (await MPResume.noAdapter()) return; }
+  if (!lite && !adapter) {
+    const [gpu, msg] = await whyNoGpu(hadWebGpu);
+    MPCrash.setMeta({ gpu });
+    // The CPU renderer (web/soft.js) plays where there is no graphics card at all, from 2 cores on: slow there, but it plays.
+    if (navigator.hardwareConcurrency >= 2 && toSoft()) return;
+    return refuse(msg, 'no graphics adapter');
+  }
+  if (window.MPSoft && direct.has('softauto')) {       // the address goes back, so a reload looks for the graphics card again
+    const u = new URL(location.href); u.searchParams.delete('gpu'); u.searchParams.delete('softauto'); history.replaceState(history.state, '', u);
+    menuText?.then(() => pageNote(T('soft'), 9000)) ?? pageNote(T('soft'), 9000);
+  }
+  const gpuFam = window.MPSoft || navigator.gpu_js ? '' : String(adapter?.info?.architecture || adapter?.info?.vendor || '').slice(0, 9);
+  if (!lite) MPCrash.setMeta({ gpu: (window.MPSoft ? 'soft' : navigator.gpu_js ? 'webgl2' : 'webgpu') + (gpuFam && ' ' + gpuFam) });
   if (filesP) {
     filesUrl = await filesP;
     needPicker = !filesUrl && (want === 'opfs' || !(await fetch('/game-files.json').catch(() => null))?.ok);
@@ -730,14 +1173,14 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
   // the game's own pause camera (data/globalconfig.txt PauseCameraPathName "pause") shows Max live, no HUD.
   // '!' lets the comic-skip request finish under the intro camera. Desktop only: phones stay idle until Play.
   const BACKDROP = ['maxpayne_gamemode->gm_init(part1_level1);', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'];
-  const live = !directPick && launcher && !needPicker && MP_DEVICE === 'desktop';
+  const live = !lite && !directPick && launcher && !needPicker && MP_DEVICE === 'desktop';
   let pick, ctl0 = null, joinSave = null, joinLv = '';
   if (live || joiner) {
     // A phone's joiner waits for its tap first (fullscreen, landscape, sound and the heavy boot all follow one gesture): the same rule as the launcher's Play.
-    if (joiner && MP_DEVICE !== 'desktop') { await gate.clicked; window.__mpCoop.holdJoin(false); }
+    if (joiner && MP_DEVICE !== 'desktop') { await gate.clicked; window.__mpCoop?.holdJoin(false); }
     pick = backdropPick;
     // An invite link (?coop=): the backdrop boots into the host's chapter, so the follow adopts it instead of a second load (coop.js MPCoopBoot).
-    const hostBoot = new URLSearchParams(location.search).has('coop') ? await window.MPCoopBoot : '';
+    const hostBoot = invite ? await window.MPCoopBoot : '';
     const hostLv = hostBoot?.level || joinLevel;
     // The host's live savegame (coop.js K_SNAP) loads as slot 13, listed in the boot manifest below (never written to OPFS): its position, world and weapons, no opening scene.
     joinSave = hostLv && filesUrl ? hostBoot.save : null; joinLv = hostLv;
@@ -746,12 +1189,13 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     pick.env.RN_JUMP = BACKDROP.join('|');
     if (live) ctl0 = await MPControls.load().catch(e => { console.warn('MPControls.load:', e); line('controls: ' + (e?.message || e), 'dim'); return null; });
   } else pick = directPick || (launcher ? await launcher.chosen : null);      // the Play click; the downloads above keep running meanwhile
-  if (joiner) curtainUp(joinLevel, 'starting the engine…');         // the boot page stays up until the player has entered (joinEnter below)
+  if (resumed) { joinSave = await MPResume.bytes().catch(e => { line('[boot] resume: ' + e.message, 'dim'); return null; }); joinLv = resumed.level; }
+  if (joiner) curtainUp(joinLevel, T('starting the engine…'));         // the boot page stays up until the player has entered (joinEnter below)
   else if (!live && levelOf(pick)) curtainUp(levelOf(pick));        // the boot page stays up through the menu and the load (curtain above)
   // The pick may ask for less memory than the page holds (a launcher profile, a non-live desktop): a smaller rung, so a smaller
   // memory and its file list. More than the page holds stays refused (the browser already said no), and the player is told: the
   // smaller edition boots with its own caps (bootEnv below, MPLaunch.video).
-  const wanted = wantProfile(pick, floor);
+  const wanted = MPBorn.on ? profile.name : wantProfile(pick, floor);
   if (wanted !== profile.name && PROFILES[wanted].mb > PROFILES[profile.name].mb && !memTry.includes(PROFILES[wanted].mb)) {
     // Never asked for (a phone reserves its default before the launcher): the reload reserves it at page start, where a
     // fragmented address space cannot refuse it yet; refused there, it lands in memTry and the note below tells the player.
@@ -759,10 +1203,10 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
   }
   if (wanted !== profile.name && PROFILES[wanted].mb > PROFILES[profile.name].mb) {
     line(`[boot] ${wanted} needs ${PROFILES[wanted].mb} MB, this browser gave ${PROFILES[profile.name].mb} MB: playing ${profile.name}`, 'dim');
-    pageNote(T('Not enough memory for that edition here: playing a lighter one', 'Za mało pamięci dla tej wersji: uruchamiam lżejszą'), 7000);
+    pageNote(T('Not enough memory for that edition here: playing a lighter one'), 7000);
   }
   if (wanted !== profile.name && PROFILES[wanted].mb <= PROFILES[profile.name].mb) {
-    if (PROFILES[wanted].mb < PROFILES[profile.name].mb) { profile = null; profile = useProfile(reserveMemory(wanted), pick); } else profile = useProfile({ name: wanted, memory: profile.memory }, pick);
+    if (PROFILES[wanted].mb < PROFILES[profile.name].mb) { profile = grown = null; profile = useProfile(lite ? await reserveLite(wanted) : await reserveMemory(wanted), pick); } else profile = useProfile({ name: wanted, memory: profile.memory }, pick);
     if (filesUrl && MPFiles.listedFor !== profile.name) { filesUrl = await listFiles(); noteStorage(); }
   } else if (pick && !!pick.nomusic !== window.MP_NOMUSIC && !PROFILES[profile.name].env.RN_NOMUSIC && direct.get('nomusic') !== '1') {
     useProfile(profile, pick);
@@ -778,18 +1222,20 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
       m.save = (m.save || []).filter(e => e[0].toLowerCase() !== rel.toLowerCase());
       m.save.push([rel, joinSave.length, URL.createObjectURL(new Blob([joinSave]))]);
       filesUrl = URL.createObjectURL(new Blob([JSON.stringify(m)], { type: 'application/json' }));
-      line('[boot] invite: booting the host\'s savegame', 'dim');
+      line(resumed ? '[boot] resume: booting the savegame of the loss' : '[boot] invite: booting the host\'s savegame', 'dim');
     } catch (e) {
       line('[boot] invite: no savegame (' + (e?.message || e) + '), loading the chapter', 'dim');
       pick.env.RN_JUMP = ['maxpayne_gamemode->gm_init(' + joinLv + ');', 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'].join('|');
-      window.MPCoopBootTaken(joinLv, false);
+      if (!resumed) window.MPCoopBootTaken(joinLv, false);
     }
   }
   if (filesUrl) line('[boot] game files from ' + (MPFiles.mode === 'ephemeral' ? 'the server (no browser storage)' : 'OPFS'), 'dim');
   // The original reads its MFC input profile during startup (0x4cb3d0), before any game menu.
   if (!live && !joiner) await MPControls.write(pick?.controls).catch(e => { console.warn('MPControls.write:', e); line('controls: ' + (e?.message || e), 'dim'); });
-  document.getElementById('bootmsg').textContent = T('downloading the game images…', 'pobieranie plików gry…');
+  document.getElementById('bootmsg').textContent = T('downloading the game images…');
   const data = await imgData;
+  const saves = MPFiles.lastManifest?.save || [];
+  MPCrash.boot('engine', `saves=${saves.filter(([, n]) => n >= 0).length} saveMiB=${Math.ceil(saves.reduce((sum, [, n]) => sum + Math.max(0, n), 0) / 1048576)}`);
   status.textContent = 'running'; status.className = 'run';
   const canvas = document.getElementById('screen');
   const bootmsg = document.getElementById('bootmsg');
@@ -803,6 +1249,8 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     const cap = PROFILES[profile.name].env[k];
     if (cap !== undefined && env[k] !== undefined) env[k] = String(Math.min(+cap, +env[k]));
   }
+  // compact halves every texture. Full size costs 23-38 MB of GPU memory and 3-5 MB of guest heap (part1_level1, part1_level6, part2_level3).
+  if (profile.name === 'compact' && fitSharp() && pick?.env?.RN_TEXDETAIL === undefined) Object.assign(env, { RN_TEXDETAIL: '2', RN_MAXTEX: '1024' });
   if (direct.get('nomovies') === '1') env.RN_NOMOVIES = '1';     // web/opfs.js leaves movies/ out of the listing
   if (window.MP_NOMUSIC || direct.get('nomusic') === '1') env.RN_NOMUSIC = '1';
   if (MP_DEVICE !== 'desktop') {
@@ -815,60 +1263,80 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     const k = kv.indexOf('=');
     env[k < 0 ? kv : kv.slice(0, k)] = k < 0 ? '1' : kv.slice(k + 1);
   }
+  const allowJtex = direct.get('jtex') === '1' || (direct.get('jtex') !== '0' && profile.name !== 'ultralite' && !(MP_DEVICE === 'phone' && (navigator.deviceMemory || 8) <= 4));
+  if (allowJtex && !lite && !window.MPSoft && direct.get('gl') !== 'webgl2' && !gpuAdapter.gen9Fallback && (await navigator.gpu?.requestAdapter().catch(() => null))?.features.has('texture-compression-bc')) env.RN_JTEX = '1';   // host/jtex.c
+  // WebGL 2 on a PC: the browser decodes the level's JPEGs (web/gpu.js glPicture). ?jpg=0: the game's own decoder.
+  if (MP_DEVICE === 'desktop' && navigator.gpu_js && !lite && !window.MPSoft && direct.get('jpg') !== '0' && !(await adapterP)?.soft) env.RN_JTEX = '1';
+  if (GROW || profile.grow) {
+    env.RN_GROW = String(profile.grow || PROFILES[profile.name].mb);
+    env.RN_FILEKEEP_MB ||= env.RN_FILECACHE_MB || '32';      // of 160: copies of files the browser has on disk
+  }
+  await menuText;
+  if (window.MP_MENU) env.RN_MENU = Object.entries(window.MP_MENU).map(e => e.join('\t')).join('\n');   // host/menulang.c
+  const video = MPBorn.on ? window.MP_VIDEO : MPLaunch.video(profile.name, pick?.video);
+  let telem = null;
+  const print = s => { line(s); const c = /^cheats: (god on|god off|all weapons|noclip on|noclip off)/.exec(s); if (c) pageNote({ 'god on': T('God mode on'), 'god off': T('God mode off'), 'all weapons': T('All weapons'), 'noclip on': T('Noclip on'), 'noclip off': T('Noclip off') }[c[1]], 2000); };
+  const saveFailed = what => { line('save ' + what, 'stop'); telem?.event('savefail', { what }); if (/registry\.tsv|501/.test(String(what))) return; pageNote(/\[quota\]/.test(what) ? T('Storage full: this save was not written. Free some space and save again') : T('Could not save'), 8000); };
+  const audioOff = e => { line('audio off: ' + (e?.name || '') + ' ' + (e?.message || e), 'dim'); pageNote(T('No sound in this browser'), 5000); };
+  let input = null;
+  const PAUSE = 0xc5;                                  // DIK_PAUSE (web/input.js)
+  const tap = async d => { input.key(d, true); await new Promise(r => setTimeout(r, 120)); input.key(d, false); };
+  if (lite) {
+    line('[boot] lite: JSPI worker (no cross-origin isolation)', 'dim');
+    window.MP_VIDEO = video;
+    bootmsg.textContent = T('starting the renderer…');
+    const { M, audio } = await lite.boot({
+      canvas, wasm: await wasmCompile, filesUrl, images: data, video, print, saveFailed,
+      env: { RN_SCREEN: playSize(pick, video), ...env, RN_NOASYNC: '1' },
+      firstFrame: () => {
+        MPCrash.mark('ff');
+        if (curtain.level) MPCrash.boot('first-frame', 'worker-heap');
+        dropBoot();
+        if (!curtain.level) arrive('first-frame');
+      },
+    });
+    input = startInput(M, canvas, s => line(s), M.rnInput);
+    curtainWatch(M, pick);
+    startTouch(input, canvas);
+    startScreens(input);
+    startMenuPad(input);
+    startGamepad(input);
+    startAudio(null, s => line(s, 'dim'), audio).catch(audioOff);
+    MPFF.start(M, canvas, input).then(() => pick?.ff ? MPFF.run(pick.ff.level, pick.ff.step, true) : null).finally(() => { if (pick?.ff) curtainDown('ffwd'); });   // co-op sends its chapter loads through MPFF
+    try { sessionStorage.removeItem('mp.skew'); } catch {}
+    setPhase(PHASE.PLAYING);
+    MPResume.pick = pick;
+    MPResume.arrived(tap, PAUSE);
+    return;
+  }
   // Workers loaded before main() (tools/recomp/build.py -sPTHREAD_POOL_SIZE=Module.rnPool), parsed as the host parses env: the
   // proxied main thread, the mixer, the game's one guest thread, the async check helper (host/fast.c: none once RN_NOASYNC or
   // RN_FASTCHECK is set) and the level prefetch workers (host/files.c: RN_NPRE clamped 1..NPRE 4, else up to 4). RN_THREADLOG
   // peaks, 2026-12-05: compact 4 + main over 25 levels with save and load, full 7 + main.
   const npre = env.RN_NPRE ? parseInt(env.RN_NPRE, 10) || 0 : env.RN_COMPACT === '1' ? 1 : 4;   // RN_LOWMEM + small cache also 1 there: never fewer
-  const rnPool = 3 + ('RN_NOASYNC' in env || 'RN_FASTCHECK' in env ? 0 : 1) + Math.min(4, Math.max(1, npre));
-  // A thread that finds the pool empty still starts: Emscripten makes one more worker, silently in a release build. That
-  // worker is the evidence the formula above is short (tools/webgate.mjs gateStop).
-  let pthreads = 0;
-  const NativeWorker = window.Worker;
-  window.Worker = class extends NativeWorker {
-    constructor(url, opts) {
-      super(url, opts);
-      if (opts?.name === 'em-pthread' && ++pthreads > rnPool) line(`threads: pool exceeded, worker ${pthreads} past rnPool ${rnPool}`, 'stop');
-      if (opts?.name === 'em-pthread') {
-        // Sync XHR inside a pthread worker that never returns to its event loop leaks Blink's SharedBuffer + ArrayBuffer
-        // (~65 MB/reload in Chromium). Run pack/range fetches on the main thread (which yields every frame so Oilpan sweeps),
-        // copy directly into wasmMemory, detach the ArrayBuffer, and wake the worker with Atomics.notify.
-        this.addEventListener('message', async e => {
-          const d = e.data;
-          if (!d || !d.mpFetch) return;
-          e.stopImmediatePropagation();
-          let status = 0, len = -1;
-          try {
-            const r = await fetch(d.u, d.range ? { headers: { Range: d.range } } : undefined);
-            status = r.status;
-            if (status === 200 || status === 206) {
-              const b = await r.arrayBuffer();
-              const off = status === 206 ? 0 : (d.off || 0);
-              const avail = b.byteLength - off;
-              if (avail >= 0) {
-                if (d.exact && (status !== 200 || b.byteLength > d.cap)) len = -2;
-                else if (d.range && status === 200 && avail < d.cap) len = -2;
-                else {
-                  const take = d.cap ? Math.min(avail, d.cap) : avail;
-                  new Uint8Array(profile.memory.buffer, d.dst, take).set(new Uint8Array(b, off, take));
-                  len = take;
-                }
-              }
-              try { if (b.transfer) b.transfer(0); } catch {}
-            }
-          } catch {}
-          Atomics.store(d.sig, 1, len);
-          Atomics.store(d.sig, 2, status);
-          Atomics.store(d.sig, 0, 1);
-          Atomics.notify(d.sig, 0);
-        });
-      }
+  const rnPool = ('RN_JTEX' in env ? 2 : 0) + 3 + ('RN_NOASYNC' in env || 'RN_FASTCHECK' in env ? 0 : 1) + Math.min(4, Math.max(1, npre));
+  if (!MPBorn.on) MPWorkers(profile.memory, rnPool, line);
+  MPBorn.mark('page ready');
+  MPBorn.env = { RN_SCREEN: playSize(pick, video), ...env }; MPBorn.pool = rnPool; MPBorn.opfs = !!filesUrl;      // what a stored world starts with
+  if (!MPBorn.on && typeof MaxPayne !== 'function') {
+    // Transient network error dropped <script src="out/maxpayne.js"> during HTML parse: reload the script with backoff before giving up.
+    const base = (window.RN_V ? `out/${window.RN_V}/` : 'out/') + 'maxpayne.js';
+    for (let attempt = 0; attempt < 3 && typeof MaxPayne !== 'function'; attempt++) {
+      if (attempt) await new Promise(ok => setTimeout(ok, [400, 1200, 2500][attempt - 1]));
+      line(`[boot] engine script missing, loading ${base} (try ${attempt + 1})`, 'dim');
+      await new Promise(ok => {
+        const s = document.createElement('script');
+        s.src = base + (attempt ? `?r=${attempt}` : '');
+        s.onload = s.onerror = () => ok();
+        document.head.appendChild(s);
+      });
     }
-  };
-  // The renderer's output for the edition that boots (desktop: undefined keeps the untouched renderer); playSize reads it too.
-  const video = MPLaunch.video(profile.name, pick?.video);
-  let telem = null;
-  const M = window.RN_M = await MaxPayne({
+    if (typeof MaxPayne !== 'function') {
+      if (window.MPReloadIfStale('maxpayne.js: HTTP 404')) return;
+      throw new Error('MaxPayne engine script failed to load');
+    }
+  }
+  const M = window.RN_M = MPBorn.on ? await MPBorn.ready({ print, printErr: s => line(s, 'dim'), saveFailed, filesUrl }) : await MaxPayne({
     arguments: ['/game'],
     rnPool,
     wasmMemory: profile.memory,
@@ -876,46 +1344,58 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
       (async () => {
         const r = await wasmFetch;
         if (!r.ok) throw new Error('maxpayne.wasm: HTTP ' + r.status);
-        const raw = +r.headers.get('X-Raw-Length') || window.RN_RAW || 0, t = performance.now();
+        const raw = +r.headers.get('X-Raw-Length') || wasmBytes || 0, t = performance.now();
         let res;
+        const splitCfg = {
+          primaryUrl: r.url,
+          maxSabBytes: (GROW || profile.grow || profile.name === 'ultralite' || profile.name === 'compact' || profile.name === 'phone' || profile.name === 'low') ? 0 : (48 << 20),
+          preload: 'after-primary',   // the first picture needs it (MPFirst above)
+          netRetry: mpNetRetry,
+          onEvent: (ev, d) => {
+            if (ev === 'compiled' || ev === 'error' || ev === 'primary-ready' && !d.split) secondHalf();
+            if (ev === 'compiled') line(`[boot] split ${d.modId} compiled in ${d.ms} ms`, 'dim');
+            else if (ev === 'placeholder-hit') line(`[boot] split cold call ${d.slot} held the ${d.thread} thread ${d.ms} ms`, 'dim');
+            else if (ev === 'error') line(`[boot] split ${d.modId} failed, the game asks again when it needs it: ${d.error}`, 'dim');
+          },
+        };
+        const instMod = async mod => globalThis.__rnSplitMainInstantiate
+          ? globalThis.__rnSplitMainInstantiate(mod, imports, splitCfg)
+          : { module: mod, instance: await WebAssembly.instantiate(mod, imports) };
         try {
           const module = await wasmCompile;
-          res = { module, instance: await WebAssembly.instantiate(module, imports) };
+          res = await instMod(module);
         } catch (e) {
           if (!mpNetErr(e) || e?.name === 'LinkError') throw e;
           // 'WebAssembly compilation aborted: Network error' / 'Load failed' (89 stops in 15 h, 2026-12-08): the body broke, the
           // module did not. The same URL, so the same ?v= as maxpayne.js (tools/build_public.py), whole, with backoff.
           line(`[boot] wasm download broke (${e?.message || e}), fetching it again`, 'dim');
-          res = await WebAssembly.instantiate(await mpNetRetry(async () => {
+          const buf = await mpNetRetry(async () => {
             const x = await fetch(r.url, { credentials: 'same-origin' });
             if (!x.ok) throw new Error('maxpayne.wasm: HTTP ' + x.status);
             return x.arrayBuffer();
-          }), imports);
+          });
+          res = await instMod(await WebAssembly.compile(buf));
         }
-        try { sessionStorage.removeItem('mp.skew'); } catch {}
         const pe = performance.getEntriesByName(r.url).pop();
         MPCrash.mark('wasm'); MPCrash.setMeta({ warm: !!pe && pe.transferSize < Math.max(1, pe.encodedBodySize) / 50 });   // cache hit, or a 304 (about 300 bytes)
         line(`[boot] wasm ${(raw / 1048576).toFixed(0)} MB, over the wire ${pe ? (pe.transferSize ? (pe.transferSize / 1048576).toFixed(1) + ' MB' : 'cache') : '?'}, ready in ${(performance.now() - t).toFixed(0)} ms, at ${performance.now().toFixed(0)} ms`, 'dim');
-        bootmsg.textContent = T('starting the engine…', 'uruchamianie silnika…');
+        bootmsg.textContent = T('starting the engine…');
         ok(res.instance, res.module);
+        try { sessionStorage.removeItem('mp.skew'); } catch {}         // after ok(): if the engine throws there, one retry stays one
       })().catch(e => {
         const m = 'STOP wasm load: ' + (e?.message || e);
+        if (window.MPReloadIfStale(m, e)) return;
         launcher?.fail(m);
         bootmsg.textContent = m;
         bootmsg.className = 'stop';
         line(m);
-        // 'Import #38 "a" "M": function import requires a callable': maxpayne.js and maxpayne.wasm of two builds. Both carry the
-        // page's ?v=, so the page itself was a cached old one whose wasm the CDN answered with the new bytes. Refetch the page past
-        // the cache and reload, once per tab (sessionStorage mp.skew, cleared by a good instantiate): never a loop.
-        let again = false; try { again = !sessionStorage.getItem('mp.skew') && (e?.name === 'LinkError' || /requires a callable|Import #\d+/.test(m)); if (again) sessionStorage.setItem('mp.skew', '1'); } catch {}
-        if (again && !navigator.webdriver) { bootmsg.textContent = T('updating to the latest version…', 'aktualizacja do najnowszej wersji…'); setPhase(PHASE.RELOADING); fetch(location.href, { cache: 'reload' }).catch(() => {}).finally(() => location.reload()); }
       });
       return {};
     },
     rnSave: filesUrl ? MPFiles.save : undefined,          // host/files.c save_send: saves to OPFS instead of serve.py (ephemeral: kept in the tab)
     // Every failed write of a save, either path: a save the player believes is written and is not costs the game's progress.
-    rnSaveFailed: what => { line('save ' + what, 'stop'); pageNote(T('Could not save', 'Nie udało się zapisać'), 8000); telem?.event('savefail', { what }); },
-    print: s => { line(s); const c = /^cheats: (god on|god off|all weapons|noclip on|noclip off)/.exec(s); if (c) pageNote({ 'god on': 'God mode on', 'god off': 'God mode off', 'all weapons': 'All weapons', 'noclip on': 'Noclip on', 'noclip off': 'Noclip off' }[c[1]], 2000); }, printErr: s => line(s, 'dim'),
+    rnSaveFailed: saveFailed,
+    print, printErr: s => line(s, 'dim'),
     onAbort: what => line('STOP wasm abort: ' + what),
     preRun: [m => {
       if (filesUrl) m.ENV.RN_FILES = filesUrl;
@@ -925,16 +1405,34 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
       for (const [n, d] of data) m.FS.writeFile('/build/img/' + n, d);
     }],
   });
-  document.getElementById('bootmsg').textContent = T('starting the renderer…', 'uruchamianie grafiki…');
-  telem = startTelemetry(M, t0, s => line(s, 'dim'), allLog);     // before startInput: its keys never reach the game
+  if (GROW || profile.grow) growViews(M, profile.memory);
+  document.getElementById('bootmsg').textContent = T('starting the renderer…');
+  telem = typeof startTelemetry !== 'function' ? null : startTelemetry(M, t0, s => line(s, 'dim'), allLog);     // before startInput: its keys never reach the game
   window.MP_VIDEO = video;
   // The first presented frame: ff_ms; with no curtain and no backdrop it is also the first menu the player sees.
-  const firstFrame = () => { MPCrash.mark('ff'); dropBoot(); if (!live && !curtain.level) arrive('first-frame'); };
+  const firstFrame = () => {
+    MPCrash.mark('ff');
+    if (live || curtain.level) MPCrash.boot('first-frame', `heap=${Math.round(M.HEAPU8.byteLength / 1048576)}`);
+    Promise.all(MPFiles.held.values()).then(() => M.rnSplitControl?.preload()).catch(() => {});
+    dropBoot();
+    if (!live && !curtain.level) arrive('first-frame');
+  };
   // A renderer that never started leaves the game waiting on its first Present: a stop, not a frozen page.
-  startGpu(M, canvas, s => line(s, 'dim'), firstFrame, telem?.packet).catch(e => { dropBoot(); line('STOP gpu.js: ' + (e?.message || e)); });
-  const input = startInput(M, canvas, s => line(s));
-  const PAUSE = 0xc5;                                  // DIK_PAUSE (web/input.js)
-  const tap = async d => { input.key(d, true); await new Promise(r => setTimeout(r, 120)); input.key(d, false); };
+  const perf = perfSample(M, video);
+  if ((direct.get('mid') !== '0' || direct.has('midlog')) && typeof SharedArrayBuffer !== 'undefined') window.MP_LOOK = new Int32Array(new SharedArrayBuffer(16));   // counts x, y; [2] = 1 switches it off (tools/mid/live.mjs)
+  // ?bootprof=1: the renderer's running totals for tools/firstframe.mjs (the game thread's are rn_bootprof_addr, host/host.h BP_*).
+  const bp = direct.get('bootprof') === '1' ? window.MP_BP = { runMs: 0, texMs: 0, pipeMs: 0, texKb: 0, pipes: 0, shaders: 0 } : null;
+  (window.MPSoft ? MPSoft.start : MPBorn.on ? (m, c, ...a) => MPBorn.attach(m, ...a) : startGpuWorker)(M, canvas, s => line(s, 'dim'), firstFrame, (pk, t, runMs) => { telem?.packet(pk, t, runMs); perf(pk, t);
+    if (bp) { bp.runMs += runMs; for (const k of ['texMs', 'pipeMs', 'texKb', 'pipes', 'shaders']) bp[k] += pk[k]; } }).then(g => {
+      if (MPBorn.on && navigator.gpu_js) MPCrash.setMeta({ gpu: 'webgl2' });
+      window.MPDrain = g?.drainFor; if (direct.get('gpulose') === '1') window.MPGpuLose = () => g?.lose?.();
+    }).catch(e => {
+      const msg = String(e?.message || e);
+      if (MPBorn.on) { setPhase(PHASE.RELOADING); line('[boot] born renderer failed (' + msg + '), reloading', 'dim'); MPBorn.leave('failed: ' + msg); return; }
+      if (/no adapter/i.test(msg) && appFsm.phase !== PHASE.PLAYING && !navigator.webdriver && navigator.hardwareConcurrency >= 2 && toSoft()) return;
+      dropBoot(); line('STOP gpu.js: ' + msg);
+    });
+  input = startInput(M, canvas, s => line(s));
   if (live) {
     setPhase(PHASE.BACKDROP_LOADING);
     // host/gamestate.c:97 (web/ffwd.js steady()): word 3 mode 3 = game, word 4 bit 0 = GSF_LEVEL, bit 1 = GSF_PLAYER, bits 8-11 = 1 fade done. Pause after 2 s of it.
@@ -980,27 +1478,37 @@ let launcher = appFsm.handed || invite ? null : window.MPLauncher?.open() || nul
     if (appFsm.wasPaused) await tap(PAUSE);
     await MPFF.start(M, canvas, input);                 // after the launcher: its window capture of F never fires under the menu
     if (lines.length) {
-      curtainWatch(M, pick.ff);                          // lifts on its own while the batch's cheat lines wait for control
+      curtainWatch(M, pick);                          // lifts on its own while the batch's cheat lines wait for control
       await MPFF.send(lines, lines.includes('!@skipcomic') ? 180000 : undefined);   // load + comic + opening camera (part1_level1 ~45 s)
     } else await tap(1);                                 // New Game: Esc opens the game's own menu, which asks for the difficulty
   }
   setPhase(PHASE.PLAYING);
+  MPResume.pick = pick;
+  MPResume.arrived(tap, PAUSE);
+  MPBorn.memory ||= profile.memory;
+  if (!MPBorn.down) MPBorn.down = e => line('born: ' + (e?.message || e), 'dim');
+  MPBorn.words = level => ({ where: levelTitle(level) || '', go: T('CONTINUE'), menu: T('MENU'), wait: T('STARTING…') });      // for the next visit's gate, which comes before these scripts
+  MPBorn.auto(s => line(s, 'dim'));
   let audioUp = null;
   if (joiner) joinEnter(M, input, gate, tap, () => audioUp, canvas);   // runs on its own: the gate, the pause behind it, the curtain's lift
-  else curtainWatch(M, pick?.ff);
+  else curtainWatch(M, pick);
   (live ? Promise.resolve() : MPFF.start(M, canvas, input)).then(() => pick?.ff ? MPFF.run(pick.ff.level, pick.ff.step, true) : null).finally(() => { if (pick?.ff) curtainDown('ffwd'); });   // window capture: F never reaches the game; a milestone picked in the launcher      // (Play was the user gesture: audio below starts running)
   startTouch(input, canvas);
+  startScreens(input);
   startMenuPad(input);
   startGamepad(input);
   // No sound is never a stop (autoplay rules, a refused worklet): the game plays on, the log says why (web/audio.js).
-  if (globalThis.startAudio) startAudio(M, s => line(s, 'dim')).then(a => { audioUp = a; return a?.ctx.resume().catch(() => {}); }).catch(e => { line('audio off: ' + (e?.name || '') + ' ' + (e?.message || e), 'dim'); pageNote(T('No sound in this browser', 'Brak dźwięku w tej przeglądarce'), 5000); });
+  // Opening the sound device holds this thread for about 95 ms: a woken world shows its first picture first.
+  await MPBorn.drawn;
+  if (MPBorn.held) await bornGate(canvas);
+  if (MPBorn.on && MPFF.read()?.mode === 1) tap(1);           // left in the pause menu: into the game
+  if (globalThis.startAudio) startAudio(M, s => line(s, 'dim')).then(a => { audioUp = a; return a?.ctx.resume().catch(() => {}); }).catch(audioOff);
   canvas.focus();
 })().catch(e => {
+  if (window.MPReloadIfStale(String(e?.message || e), e)) return;
   setPhase(PHASE.FAILED);
   // Most often new WebAssembly.Memory refused the size (32-bit Chrome on a phone under 8 GB, nfsu2-web memory.ts).
-  launcher?.fail('The game could not start: ' + String(e.message || e));
-  const b = document.getElementById('bootmsg');
-  if (b) { b.className = 'stop'; b.textContent = T('The game could not start on this device: ', 'Nie udało się uruchomić gry na tym urządzeniu: ') + String(e.message || e) + T('. Close other tabs and reload.', '. Zamknij inne karty i odśwież stronę.'); }
+  launcher?.fail(String(e.message || e));
   const detail = e?.stack ? (e.message && !String(e.stack).includes(e.message) ? `${e.message} ${e.stack}` : e.stack) : String(e);
   line('STOP boot: ' + detail);
 });

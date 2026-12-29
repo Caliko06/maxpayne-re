@@ -67,7 +67,7 @@
     { id: 'proporcion', group: 'options', section: 'Display', video: true, label: 'Aspect', hint: '4:3 keeps the original frame with side bars. A set resolution wins over this.', type: 'select',
       values: [{ v: 'auto', label: 'Widescreen' }, { v: '4:3', label: '4:3 original' }], def: 'auto' },
     { id: 'fps', group: 'options', section: 'Display', video: true, label: 'Frame cap', hint: 'Display follows your monitor refresh rate.', type: 'select',
-      values: [{ v: '0', label: 'Display' }, ...values([30, 60, 120])], def: '0' },
+      values: [{ v: '0', label: 'Display' }, ...values([30, 60, 120])], def: '60' },
     { id: 'hidpi', group: 'options', section: 'Display', video: true, label: 'Retina', hint: 'Auto resolution uses the real pixel density of the screen.', type: 'select',
       values: [{ v: '1', label: 'On' }, { v: '0', label: 'Off' }], def: '1' },
     { id: 'gamma', group: 'options', section: 'Display', video: true, label: 'Gamma', hint: 'Brightness, 0.8 to 1.2. 1 is the original.', type: 'select', compact: true,
@@ -79,7 +79,7 @@
     { id: 'texturas', group: 'options', section: 'Textures', video: true, label: 'Detail', hint: 'Less detail loads faster and uses less memory.', type: 'select',
       values: [auto, { v: '2', label: 'High' }, { v: '1', label: 'Medium' }, { v: '0', label: 'Low' }], def: '' },
     { id: 'aniso', group: 'options', section: 'Textures', video: true, label: 'Anisotropic filtering', hint: 'Sharper surfaces seen at an angle.', type: 'select',
-      values: values([1, 2, 4, 8, 16]), def: '1' },
+      values: values([1, 2, 4, 8, 16]), def: '16' },
     // RN_MAXTEX: host/d3d8.c:216 caps the game's own texture sizes.
     { id: 'maxtex', group: 'options', section: 'Textures', video: true, label: 'Max texture size', hint: 'Caps the texture size the game keeps in memory.', type: 'select',
       values: values([1024, 2048, 4096]), def: '4096' },
@@ -218,7 +218,7 @@
     const VID = { up: ['escalado', v => v], sharp: ['nitidez', v => +v / 20], aniso: ['aniso', v => nonDesktop ? Math.min(8, +v) : +v],
       fps: ['fps', v => +v], gamma: ['gamma', v => +v], hidpi: ['hidpi', v => v === '1'] };
     const vid = keep => Object.fromEntries(Object.entries(VID).filter(([, [id]]) => keep(id)).map(([k, [id, f]]) => [k, f(o[id])]));
-    const video = nonDesktop ? vid(id => Object.hasOwn(opts, id)) : OPTIONS.some(x => x.video && Object.hasOwn(opts, x.id)) ? vid(() => true) : undefined;
+    const video = nonDesktop ? vid(id => Object.hasOwn(opts, id)) : OPTIONS.some(x => x.video && Object.hasOwn(opts, x.id)) ? vid(() => true) : undefined;   // the defs are the untouched renderer's values (tools/video_options_test.mjs)
     if (!nonDesktop && o.maxtex !== '4096') env.RN_MAXTEX = o.maxtex;
     else if (isMedMobile && Object.hasOwn(opts, 'maxtex')) env.RN_MAXTEX = o.maxtex;
     if (o.autoaim === '0' || o.autoaim === '1') env.RN_AUTOAIM = o.autoaim;
@@ -252,6 +252,7 @@
     const ultra = edition === 'ultralite';
     const v = { up: ultra ? 'bilinear' : 'rcas', sharp: ultra ? 0 : 0.35, aniso: ultra ? 1 : 8, fps: 30, gamma: 1, hidpi: !ultra, ...picked };
     v.fps = edition === 'medium' && v.fps === 60 ? 60 : 30;
+    if (picked?.fps === 30) v.only30 = true;     // 30 by the player's own pick: no pictures between the game's steps (web/gpu.js midMode)
     if (ultra) v.aniso = 1;                      // a preset or a bigger edition's pick never lifts Ultra Lite's anisotropy
     return v;
   }

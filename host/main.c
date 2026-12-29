@@ -6,14 +6,19 @@
 #else
 #define _GNU_SOURCE                             // REG_RIP for RN_PROF
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "host.h"
 #include "gpu.h"
 #include "images.h"
+#include "moment.h"
 #include <pthread.h>
 #include <unistd.h>
 
 Ctx *g_ctx;
 void dispatch_report(void);
+void d3d8_diamond_report(void);
 void rn_heap_report(Ctx *c);
 void rn_stop_context(Ctx *c);
 void win32_set_root(const char *game_dir);
@@ -112,6 +117,7 @@ static void *watchdog(void *arg) {
         if (every && t % every == 0) { rn_log("sample at %u s, esp %08x:", t, g_ctx->r[ESP]); rn_backtrace(g_ctx); rn_heap_report(g_ctx); }
     }
     dispatch_report();
+    d3d8_diamond_report();
     prof_write();
     rn_log("RN_SECS: stopped after %u s (no stop reached)", secs);
     _exit(0);
@@ -145,11 +151,15 @@ static int map_image(Ctx *c, const RnImage *m) {
 }
 
 #ifdef __EMSCRIPTEN__
+#define RN_GUEST_BASE 0x02000000u   // fixed compile-time guest base (--base 0x02000000 in tools/recomp/x2w_build.py)
+extern unsigned char __heap_base;
 uint32_t rn_guest_mem = 0x50000000u;
+#endif
+#ifndef __EMSCRIPTEN__
+#define main rn_main   // host/window.c owns main(): SDL needs the main thread
 #endif
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: maxpayne <game dir>   (run from the repository root)\n"); return 2; }
-    win32_set_root(argv[1]);
     if (argc > 3 && !strcmp(argv[2], "--shot")) gpu_set_shot(argv[3]);
 #ifndef __EMSCRIPTEN__
     const char *lim = getenv("RN_SECS");
@@ -174,13 +184,52 @@ int main(int argc, char **argv) {
     }
 #ifdef __EMSCRIPTEN__
     rn_guest_mem = c->memsz;
-    // Fresh wasm pages are zero; calloc would clear the whole guest block and make it resident (tab 4.7 GB at the menu, 2.1 GB
-    // without the clear: out/web_light_report.md). Only the pages the game touches become resident.
-    c->mem = malloc(c->memsz);
+    // Fixed compile-time guest base RN_GUEST_BASE (32 MiB) across all profiles (desktop, RN_LOWMEM, RN_GROW, lite, RN_BORN).
+    // Verify static data + stack (__heap_base) and current break fit below RN_GUEST_BASE before carving the guest window.
+    uint32_t hb = (uint32_t)(uintptr_t)&__heap_base;
+    if (hb > RN_GUEST_BASE) {
+        fprintf(stderr, "FATAL: __heap_base (0x%08x) > RN_GUEST_BASE (0x%08x)\n", hb, RN_GUEST_BASE);
+        abort();
+    }
+    uint32_t top = (uint32_t)(uintptr_t)sbrk(0);
+    if (top > RN_GUEST_BASE) {
+        fprintf(stderr, "FATAL: sbrk(0) (0x%08x) > RN_GUEST_BASE (0x%08x)\n", top, RN_GUEST_BASE);
+        abort();
+    }
+    // RN_GROW=<MB of wasm memory the page allows> (host/win32.c rn_grow): reserve only the PE images at RN_GUEST_BASE;
+    // every heap segment and VirtualAlloc region is a malloc block above them. Guest addresses run to the end of wasm memory.
+    const char *grow = getenv("RN_GROW");
+    if (grow && atoi(grow) > 0) {
+        uint32_t end = 0;
+        for (uint32_t k = 0; k < rn_image_count; k++)
+            if (rn_images[k].base + rn_images[k].size > end) end = rn_images[k].base + rn_images[k].size;
+        end = (end + 0xffffu) & ~0xffffu;
+        uint32_t grow_lim = (uint32_t)atoi(grow) << 20;
+        if (grow_lim <= RN_GUEST_BASE + end) {
+            fprintf(stderr, "cannot fit guest images in %d MB at base 0x%08x\n", atoi(grow), RN_GUEST_BASE);
+            return 2;
+        }
+        // Fresh wasm pages above top are zeroed; sbrk reserves [RN_GUEST_BASE, RN_GUEST_BASE + end) without faulting pages.
+        c->mem = sbrk((intptr_t)(RN_GUEST_BASE - top + end)) == (void *)-1 ? NULL : (uint8_t *)(uintptr_t)RN_GUEST_BASE;
+        if (!c->mem) { fprintf(stderr, "cannot allocate guest memory\n"); return 2; }
+        c->memsz = rn_guest_mem = grow_lim - RN_GUEST_BASE;
+        rn_grow = 1;
+    } else {
+        // Fresh wasm pages are zero; calloc would clear the whole guest block and make it resident.
+        // Taken before win32_set_root() so usual boot and RN_BORN wake land at the exact same fixed address (RN_GUEST_BASE).
+        c->mem = sbrk((intptr_t)(RN_GUEST_BASE - top + c->memsz)) == (void *)-1 ? NULL : (uint8_t *)(uintptr_t)RN_GUEST_BASE;
+    }
 #else
     c->mem = calloc(1, c->memsz);
 #endif
     if (!c->mem) { fprintf(stderr, "cannot allocate guest memory\n"); return 2; }
+    win32_set_root(argv[1]);
+    if (getenv("RN_BORN")) {            // the page has put a stored world in this block: go on from its frame (host/moment.c)
+        if (!born_boot(c)) return 3;
+        born_run(c);
+        rn_stop(c);
+        return 0;
+    }
     for (uint32_t k = 0; k < rn_image_count; k++)
         if (!map_image(c, &rn_images[k])) return 2;
     // PATCH table (tools/recomp/patches.py): the lifted code already has these bytes; the images must match.
@@ -192,6 +241,34 @@ int main(int argc, char **argv) {
             c->mem[rn_patch_addr[k] + n] = (uint8_t)v;
         }
         rn_log("PATCH %08x active (tools/recomp/patches.py)", rn_patch_addr[k]);
+    }
+    // Runtime data knobs (zero re-lifting): dt clamp (MaxPayne.exe 0x7cb8b4 = 0.1f) and
+    // P_LODObject::m_fRangeMultiplier (e2mfc.dll 0x10163168 = 1.0f).
+    {
+        const char *lm = getenv("RN_LOWMEM"), *cp = getenv("RN_COMPACT");
+        int is_low = (lm && *lm && strcmp(lm, "0") != 0) || (cp && *cp && strcmp(cp, "0") != 0);
+        const char *dt_env = getenv("RN_DT_CLAMP");
+        if ((dt_env && *dt_env && strcmp(dt_env, "0") != 0) || (is_low && (!dt_env || strcmp(dt_env, "0") != 0))) {
+            uint32_t orig = rd32(c->mem + 0x7cb8b4u);
+            if (orig == 0x3dcccccdU) {
+                float v = (dt_env && *dt_env) ? strtof(dt_env, NULL) : 0.05f;
+                if (v > 0.005f && v <= 0.2f) {
+                    memcpy(c->mem + 0x7cb8b4u, &v, 4);
+                    rn_log("PATCH runtime 0x007cb8b4 dt_clamp 0.1f -> %.4gf", (double)v);
+                }
+            }
+        }
+        const char *lod_env = getenv("RN_LOD_MULT");
+        if ((lod_env && *lod_env) || is_low) {
+            uint32_t orig = rd32(c->mem + 0x10163168u);
+            if (orig == 0x3f800000U) {
+                float v = (lod_env && *lod_env) ? strtof(lod_env, NULL) : 0.5f;
+                if (v > 0.05f && v <= 2.0f) {
+                    memcpy(c->mem + 0x10163168u, &v, 4);
+                    rn_log("PATCH runtime 0x10163168 P_LODObject::m_fRangeMultiplier 1.0f -> %.4gf", (double)v);
+                }
+            }
+        }
     }
     // Imports: a slot gets the export of another guest image, or the fake address of its host function.
     for (uint32_t k = 0; k < rn_slot_count; k++) {
@@ -208,7 +285,10 @@ int main(int argc, char **argv) {
     // The loader initialises DLLs in dependency order (images.py); plugins wait for their LoadLibraryA.
     for (uint32_t k = 0; k < rn_init_count; k++) {
         int i = (int)rn_init_order[k];
-        if (rn_images[i].dll && !image_load(c, i)) { rn_halt(c, "image_load failed for %s", rn_images[i].name); rn_stop(c); return 0; }
+        if (rn_images[i].dll && !image_load(c, i)) {
+            char why[160]; snprintf(why, sizeof why, "%s", c->why ? c->why : "no reason");     // rn_halt overwrites c->why: keep the original cause
+            rn_halt(c, "image_load failed for %s: %s", rn_images[i].name, why); rn_stop(c); return 0;
+        }
     }
     uint32_t entry = rn_images[0].entry;
     c->r[ESP] -= 4;
@@ -225,6 +305,7 @@ void rn_stop(Ctx *c) {
     rn_stop_context(c);     // flushing the registry opens another file
     reg_flush();
     dispatch_report();
+    d3d8_diamond_report();
 #ifndef __EMSCRIPTEN__
     prof_write();
 #endif

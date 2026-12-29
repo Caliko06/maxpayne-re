@@ -27,7 +27,7 @@
     for (let tries = 0; tries < 8; tries++) {
       const s0 = Atomics.load(u, b + 1);
       if (s0 & 1) continue;
-      const o = { mode: u[b + 3], flags: u[b + 4], enemies: u[b + 29], control: u[b + 351], health: f[b + 21], pos: [f[b + 6], f[b + 7], f[b + 8]], en: [] };
+      const o = { mode: u[b + 3], flags: u[b + 4], enemies: u[b + 29], control: u[b + 351], difficulty: u[b + 368], health: f[b + 21], pos: [f[b + 6], f[b + 7], f[b + 8]], en: [] };
       const u8 = M.HEAPU8; o.level = str(u8, (b + 32) * 4, 32); o.next = str(u8, (b + 40) * 4, 32);
       for (let k = 0; k < Math.min(o.enemies, 48); k++) { const e = b + 48 + 6 * k; o.en.push({ flags: u[e + 4], name: str(u8, u[b + 352] + 64 * k, 64) }); }
       if (Atomics.load(u, b + 1) === s0) return o;
@@ -138,7 +138,11 @@
     if (st.then && !await send(st.then, st.thenMs || 180000)) return;
     if (ff.state === 'running') setSpeed(TURBO);
     await sleep(300);
-    if (st.control !== false) await until(x => x.level !== level || inControl(x) || x.mode === 1, st.controlMs || 150000);   // a step may run a cutscene
+    // An exit is over when the level is gone, not when Max can move: the ride (lift, fade) may leave the input on for seconds before the
+    // level sends gm_init. Without this the caller made Max mortal in part3_level2b's ovens; he died under the fade and the death reload
+    // took the game back from part3_level3 (chain gate, 2026-12-24). The last level has no next one: its ending plays on.
+    const leaving = st.exit && level !== ORDER[ORDER.length - 1];
+    if (st.control !== false) await until(x => x.level !== level || x.mode === 1 || !leaving && inControl(x), leaving ? 45000 : st.controlMs || 150000);   // a step may run a cutscene
   }
 
   // Play `level` up to step index `upto` (inclusive). Returns when done or when the level is gone.
@@ -184,7 +188,10 @@
       }
       if (step >= 0) { setSpeed(TURBO); await runLevel(level, step); }
       // Arrived: what the milestone starts (the ending's cameras) plays at its own speed.
-      setSpeed(1); badge.dataset.on = ''; if (!ff.cancel) hud(TITLES[level] || level, 'arrived', 2600);
+      // Only show a brief caption when skipping to a mid-level milestone (step >= 0), never a confusing 'arrived' card on normal chapter start.
+      setSpeed(1); badge.dataset.on = '';
+      if (!ff.cancel && step >= 0) hud(TITLES[level] || level, '', 1800);
+      else delete card.dataset.on;
       if (!ff.cancel) await until(inControl, 60000);
       if (!ff.cancel) await send(godCheat() ? ['player->c_setinvulnerable(false);'] : MORTAL, 20000);
     } finally {
@@ -206,7 +213,12 @@
         const route = ROUTES[level] || {};
         const noRoute = !(route.ff?.length || route.steps?.length);
         await runLevel(level, Infinity);
-        if (ff.cancel || level === lastLevel || !nx) break;
+        if (ff.cancel || !nx) break;
+        if (level === lastLevel) {                                   // the protection crosses the level change (C+0x454, +0x456): take it off where Max can move again
+          setSpeed(1);
+          await until(x => x.mode === 1 || inControl(x), 240000);
+          break;
+        }
         hud(TITLES[nx] || nx, 'next chapter');
         if (!ff.cancel && (noRoute && !route.send || !await until(x => x.level !== level || x.next && x.next !== level, 45000))
             && read()?.level === level)

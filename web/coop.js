@@ -3,8 +3,10 @@
 // Join by code/link, P2 Ready + Host chapter jump with loadout, 90s configurable Idle Kick, and persistent
 // individual/shared cheats — all driven from Max Payne's own native Co-op & Cheats menu pages without reload.
 // In-play UI uses Max Payne's own cool-noir palette (#868f8f comic caption, #0b0c0c ink, #8a1a10 crimson,
-// #dfe3dc cool bone): compact #coop-pill status/invite bar top-right, zero green telemetry dots.
+// #dfe3dc cool bone): captions, partner silhouette, waypoint, and over the menu the open-games card (#coop-lobby; the OWNER wants it,
+// 2026-12-24). The menu itself is the game's (tools/ras.py menu_patch_pages, host/cheats.c).
 (() => {
+  // Lite (web/lite.js): no CoopBox or MenuBridge in its mirror, so no room and no menu bridge; the HUD (MPHud) still serves web/hint.js.
   const q = new URLSearchParams(location.search);
   const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const CHAPTER_LIST = [
@@ -27,7 +29,7 @@
     part3_level3: 'Part III · Ch. 3', part3_level4: 'Part III · Ch. 4', part3_level5: 'Part III · Ch. 5',
     part3_level5b: 'Part III · Ch. 6', part3_level6: 'Part III · Ch. 7', part3_level7: 'Part III · Ch. 8',
   };
-  const CHEAT_NAMES = ['GOD MODE', 'ALL WEAPONS', 'INFINITE AMMO', 'BULLET TIME', 'NOCLIP'];
+  const CHEAT_NAMES = () => [P('GOD MODE'), P('ALL WEAPONS'), P('INFINITE AMMO'), P('BULLET TIME'), P('NOCLIP')];
 
   // CoopBox v3 layout (host/coop.c, verified by tools/check_coop.mjs).
   const MAGIC = 0x504F4F43, VERSION = 3;
@@ -44,16 +46,16 @@
   // MenuBridge v3 layout (host/cheats.c, verified by tools/check_coop.mjs): 8-entry SPSC cmd ring + live native tooltips.
   const MB_MAGIC = 0x554E454D, MB_VER = 3, MB_MAX_LOBBIES = 6, MB_CMD_RING = 8;
   const MB = {
-    magic: 0, ver: 4, uiGen: 8, cmdHead: 12, cmdTail: 16,
+    magic: 0, ver: 4, uiGen: 8, cmdHead: 12, cmdTail: 16, subs: 20,
     role: 24, peerConn: 28, peerReady: 32, localReady: 36, isPublic: 40, afkKick: 44, shareCheats: 48,
     cheatsMask: 52, effectiveCheats: 56, lobbyCount: 60,
     cmdType: 64, cmdArg: 96, lobbyEnabled: 128, statusText: 152, actionText: 216, lobbyText: 248,
-    statusTip: 632, actionTip: 728, chapterTip: 824, lobbyTip: 920, size: 1496,
+    statusTip: 632, actionTip: 728, chapterTip: 824, lobbyTip: 920, online: 1496, size: 1500,
   };
   const MCMD = {
     INVITE: 1, TOGGLE_ROOM: 2, JOIN_CODE: 3, JOIN_LOBBY: 4, REFRESH_LOBBIES: 5,
     JUMP_CHAPTER: 6, CONFIRM_WAIT: 7, TOGGLE: 8, OPEN_LOBBIES: 9,
-    QUICK_JOIN: 10, KICK_PARTNER: 11,
+    QUICK_JOIN: 10, KICK_PARTNER: 11, LANG: 12,
   };
 
   const LINK_STATE = Object.freeze({
@@ -169,9 +171,10 @@
     return !!c && bannedRooms.has(c);
   }
 
-  let room = q.has('coop') ? (cleanRoomCode(q.get('coop')) || genRoomCode()) : '';
+  const back = window.MPResume?.back || null;      // this page replaces one whose GPU died in a room (web/resume.js): { room, role, level, epoch, own, ... }
+  let room = back ? back.room : q.has('coop') ? (cleanRoomCode(q.get('coop')) || genRoomCode()) : '';
   const wsBaseParam = q.get('coop_ws') || '';
-  const wantRoleParam = q.get('coop_role') || '';
+  const wantRoleParam = back?.role || q.get('coop_role') || '';
   let wantRole = wantRoleParam, strictJoin = false;
   // A join made inside a running page (open games list, a typed code, the game's own co-op menu). If the host is in a chapter, WELCOME
   // reloads this page as that game's invite link: the one fast path (web/index.html join gate: one boot into the host's savegame, no
@@ -181,14 +184,27 @@
     const base = wsBaseParam || (location.protocol === 'https:' ? `wss://${location.host}` : `ws://${location.hostname}:5189`);
     return /\/ws\/[\w-]+$/.test(base) ? base.replace(/\/ws\/[\w-]+$/, '/ws/' + rm) : base.replace(/\/$/, '') + '/ws/' + rm;
   }
+  // Who is online: a visible page says so with a random id that lives only in this page. The menu's polls carry it; elsewhere beatOnline.
+  const pageId = Array.from({ length: 16 }, () => (Math.random() * 36 | 0).toString(36)).join('');
+  let lastBeatMs = performance.now();
+  function takeOnline(data) {      // a relay without the count, or no relay: 0 = unknown, nothing is shown
+    const n = Number.isInteger(data?.online) && data.online > 0 ? data.online : 0;
+    if (n !== st.online) { st.online = n; mbTextStale = true; }
+  }
+  function beatOnline() {
+    if (typeof fetch !== 'function' || document.hidden || performance.now() - lastBeatMs < 60000) return;
+    fetch(makeLobbiesUrl(), { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(takeOnline).catch(() => {});
+  }
   function makeLobbiesUrl() {
+    const beat = document.hidden ? '' : '?p=' + pageId;
+    if (beat) lastBeatMs = performance.now();
     if (wsBaseParam) {
       const u = new URL(wsBaseParam.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:'));
       u.pathname = '/ws/lobbies';
-      u.search = '';
+      u.search = beat;
       return u.href;
     }
-    return '/ws/lobbies';
+    return '/ws/lobbies' + beat;
   }
   function syncUrlRoom(rm) {
     try {
@@ -204,9 +220,9 @@
     LINK_STATE, linkState: LINK_STATE.OFF, connected: false, box: false, menuBridge: false, epoch: 0, sessionId: 0,
     levelEpoch: 0, peerLevelEpoch: 0, followedLevel: '', followedEpoch: 0,
     localDifficulty: -1, peerDifficulty: -1, peerMaxHp: 60,
-    isPublic: q.has('coop') ? false : initPrefs.isPublic, afkKick: initPrefs.afkKick, shareCheats: initPrefs.shareCheats,
+    isPublic: back ? back.isPublic : q.has('coop') ? false : initPrefs.isPublic, afkKick: back ? back.afkKick : initPrefs.afkKick, shareCheats: back ? back.shareCheats : initPrefs.shareCheats,
     cheatsMask: initPrefs.cheatsMask, hostCheatsMask: initPrefs.cheatsMask, effectiveCheats: initPrefs.cheatsMask,
-    localReady: false, peerReady: false, lobbies: [],
+    localReady: false, peerReady: false, lobbies: [], online: 0,
     afkIdleMs: 0, afkWarned: false, kickedReason: '',
     transport: 'ws', p2pTx: 0, p2pRx: 0, wsTx: 0, wsRx: 0, jitterMs: 0, _dropP2p: null,
     waypoint: { visible: false, offscreen: false, x: 0, y: 0, distM: 0, downed: false },
@@ -215,21 +231,22 @@
     positionErrorM: 0, maxPositionErrorM: 0, maxP2StepM: 0, txEvents: 0, rxEvents: 0, lostEvents: 0,
     localPos: null, localYaw: 0, localHp: 0, localFlags: 0, localMode: 0, peerPos: null, peerHp: 0, peerFlags: 0, peerMode: 0, p2Pos: null, p2Hp: 0,
     level: '', peerLevel: '', p2Ptr: 0, retargets: 0, p2Shots: 0, p2Hits: 0, revives: 0, rxApplied: 0, enemies: 0, err: '',
-    openRoom: null, joinRoom: null, leaveRoom: null, quickJoin: null, kickPartner: null, refreshLobbies: null, jumpChapter: null, setCheat: null, setReady: null, notifyActive: null,
+    openRoom: null, joinRoom: null, leaveRoom: null, away: null, quickJoin: null, kickPartner: null, refreshLobbies: null, jumpChapter: null, setCheat: null, setReady: null, notifyActive: null,
   };
 
-  const urlLevel = /^\w{1,31}$/.test(q.get('level') || '') ? q.get('level') : '';
+  const urlLevel = back ? back.level : /^\w{1,31}$/.test(q.get('level') || '') ? q.get('level') : '';
   // Invite link: the page boots straight into the host's chapter (web/index.html backdrop awaits MPCoopBoot). bootLevel/bootEpoch then
   // name that already-loaded level for the epoch WELCOME reported, so follow() adopts it instead of a second gm_init; bootLoadoutDue
   // owes the chapter loadout once the level is up (a gm_init load brings its own; a host savegame carries the weapons).
-  let bootLevel = urlLevel, bootEpoch = 0, bootOfferEpoch = 0, bootLoadoutDue = false, bootSettled = !q.has('coop'), bootResolve = null, bootT0 = performance.now();
+  let bootLevel = urlLevel, bootEpoch = 0, bootOfferEpoch = 0, bootLoadoutDue = false, bootSettled = !q.has('coop') || !!back?.own, bootResolve = null, bootT0 = performance.now();
   // Resolves '' or {level, save}: save = the host's live savegame (Uint8Array) or null (web/index.html boots it with S_LoadGame).
   window.MPCoopBoot = bootSettled ? Promise.resolve('') : new Promise(r => { bootResolve = r; });
   // Stage (a) of that boot, for the page's first decision (web/index.html): is this page a joiner, and in which chapter. Resolves once,
   // '' or the host's level: at WELCOME (role client and a valid level in the room), or '' at WELCOME of anyone else or 1500 ms from
   // script load with none. The launcher is not opened before it; the savegame (MPCoopBoot, stage b) follows with its own 5000 ms.
-  let joinDecided = !q.has('coop'), joinResolve = null;
-  window.MPCoopJoin = joinDecided ? Promise.resolve('') : new Promise(r => { joinResolve = r; });
+  let joinDecided = !q.has('coop') || !!back, joinResolve = null;      // back from a GPU loss: known without the relay
+  const bootWaitMs = back ? 10000 : 1500;
+  window.MPCoopJoin = joinDecided ? Promise.resolve(back && !back.own ? back.level : '') : new Promise(r => { joinResolve = r; });
   const joinDecide = lv => { if (joinDecided) return; joinDecided = true; joinResolve(lv); };
   // Snapshot transfer (client side), one writer: snapSet. idle -> requested (K_SNAPREQ sent) -> receiving -> ready | failed.
   // SNAP_BUSY_MS: a host that answers "busy" (in a scene, saving, just served one) is asked again every 1500 ms for this long before the
@@ -244,7 +261,7 @@
   // Read-only for the boot screen (web/index.html bootUI): the snapshot transfer's state and counts, and the chapter labels.
   Object.defineProperties(st, { join: { get: () => ({ state: snap.state, got: snap.got, count: snap.count, len: snap.len }) }, chapterLabel: { value: CHAPTER_LABEL } });
   const settleBoot = (lv, save = null) => { if (bootSettled) return false; bootSettled = true;
-    if (snap.state === 'idle' && performance.now() - bootT0 >= 1500) lv = '';   // past the deadline the page booted without it
+    if (snap.state === 'idle' && performance.now() - bootT0 >= bootWaitMs) lv = '';   // past the deadline the page booted without it
     if (snap.state === 'ready') save = snap.save;
     bootResolve(lv ? { level: lv, save } : ''); return !!lv; };
   // web/index.html calls this only when the backdrop really boots into the offered level (desktop live backdrop). A phone or a picker
@@ -255,14 +272,14 @@
     if (!joinDecided && performance.now() - bootT0 >= 1500) joinDecide('');
     if (bootSettled) { clearInterval(bootDeadline); return; }
     const asked = snap.state === 'requested' || snap.state === 'receiving' || snap.state === 'busy';
-    if (asked ? performance.now() - snap.t0 >= SNAP_WAIT_MS : performance.now() - bootT0 >= 1500) {
+    if (asked ? performance.now() - snap.t0 >= SNAP_WAIT_MS : performance.now() - bootT0 >= bootWaitMs) {
       if (asked) { snapSet('failed'); settleBoot(st.peerLevel); } else settleBoot('');
       clearInterval(bootDeadline);
     }
   }, 250);
   let downSince = 0, prevPos = null, prevSent = 0, prevTransit = null, jitterEwma = 0;
   let welcomed = false, ws = null, box = 0, mbPtr = 0, txSeq = 0, lastRxSeq = 0, lastPeerEventSeq = 0, lastTxEventSeq = 0;
-  let pc = null, dc = null, p2pGen = 0, p2pLastRx = 0, p2pSuppressed = false, pendingIce = [];
+  let pc = null, dc = null, p2pGen = 0, p2pLastRx = 0, p2pSuppressed = false, pendingIce = [], p2pRetryAt = 0, p2pRetryMs = 5000;
   let hostLevel = '', hostLevelEpoch = 0, hostLevelReady = false, hostReloadArmed = false, hostWasDead = false, hostJumpInflight = false, hostJumpSettlingUntil = 0, sentLevel = '', sentLevelEpoch = 0;
   let clientWasDead = false, clientSelfReloadLevel = '', clientSelfReloadUntil = 0;
   let initialSyncDone = false, midLevelAtWelcome = false, followGen = 0, followTargetLevel = '', followTargetEpoch = 0, lastFollowTry = -Infinity, retry = 500, retryTimer = 0;
@@ -276,19 +293,18 @@
   let localAfkCountdownEnd = 0, lastClientActiveSend = 0, lastPeerCheatsMask = 0, prevLocalYaw = null;
   let wasPeerDown = false, captionTimer = 0, captionInteractive = false;
   let soloReloadGen = 0, soloReloadTimer = 0;
+  // Its own world and the same epoch: nobody loads the level again (follow() still does when the host has moved on meanwhile).
+  if (back?.role === 'host') { hostLevel = back.level; hostLevelEpoch = st.levelEpoch = back.epoch; }
+  else if (back?.own && back.level) { st.followedLevel = back.level; st.followedEpoch = back.epoch; initialSyncDone = true; }
   let prevMenuVis = null;
 
-  let menuEnteredAt = 0, lastSpecLevel = '', hoverSpecTimer = 0, hoverSpecLevel = '';
+  let menuEnteredAt = 0, lastSpecLevel = '';
   const M = () => window.RN_M;
   const holdJoin = on => { if (typeof st.holdJoin === 'function') st.holdJoin(on); };
   function prefetchLevel(lv, speculative = false) {
     const target = validLevel(lv);
     if (!target) return;
-    if (!speculative) {
-      lastSpecLevel = '';
-      if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
-      hoverSpecLevel = '';
-    }
+    if (!speculative) lastSpecLevel = '';
     const m = M();
     if (!m || typeof m._rn_prefetch_buf !== 'function' || typeof m._rn_prefetch_go !== 'function') return;
     const ptr = m._rn_prefetch_buf() >>> 0;
@@ -299,15 +315,9 @@
     m._rn_prefetch_go();
   }
   function updateMenuEnteredAt() {
-    if (inGameMenu() && !isBootVisible() && !room && st.linkState === LINK_STATE.OFF) {
-      menuEnteredAt ||= performance.now();
-    } else {
-      menuEnteredAt = 0;
-      if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
-      hoverSpecLevel = '';
-    }
+    menuEnteredAt = inGameMenu() && !isBootVisible() && !room && st.linkState === LINK_STATE.OFF ? menuEnteredAt || performance.now() : 0;
   }
-  function maybeSpeculativePrefetch(preferredLv = '') {
+  function maybeSpeculativePrefetch() {
     if (isMobile) return;
     if (['compact', 'ultralite', 'low', 'phone'].includes(window.MP_PROFILE || '')) return;
     const conn = typeof navigator !== 'undefined' ? navigator?.connection : null;
@@ -315,8 +325,7 @@
     if (typeof document !== 'undefined' && document.hidden) return;
     if (isBootVisible() || !inGameMenu() || room || st.linkState !== LINK_STATE.OFF) return;
     if (!(menuEnteredAt > 0)) return;   // no dwell: the guess yields to the guest's reads (host/files.c pre_main), and the line idles in the menu (bench_pf j1: 4 s at 0 MB/s before the click)
-    const pick = validLevel(preferredLv)
-      || validLevel(st.lobbies.find(x => x && x.inGame && validLevel(x.level) && !isBannedRoom(x.room))?.level)
+    const pick = validLevel(st.lobbies.find(x => x && x.inGame && validLevel(x.level) && !isBannedRoom(x.room))?.level)
       || validLevel(st.lobbies.find(x => x && validLevel(x.level) && !isBannedRoom(x.room))?.level);
     if (pick && pick !== lastSpecLevel) {
       lastSpecLevel = pick;
@@ -522,8 +531,18 @@
       dropDeadLobby(goneRoom);
       leaveRoom(true, { reload: false });
       if (prevLevel && !skipRedundantReload) reloadSoloChapter(prevLevel);
-      showCaption(prevLevel ? 'HOST GONE · PLAYING SOLO' : 'HOST GONE · BACK TO MENU', 3600, false, true);
+      showCaption(prevLevel ? P('HOST GONE · PLAYING SOLO') : P('HOST GONE · BACK TO MENU'), 3600, false, true);
     }, waitMs);
+  }
+
+  // The GPU died: out of the room like a closed tab (no host_end), so the relay frees the role now and the partner plays on.
+  function away() {
+    const host = st.role === 'host';
+    const id = { room, role: st.role, isPublic: st.isPublic, afkKick: st.afkKick, shareCheats: st.shareCheats, quick: quickHost,
+      level: host ? hostLevel : st.peerLevel || st.followedLevel, epoch: host ? hostLevelEpoch + (hostReloadArmed ? 1 : 0) : st.followedEpoch };
+    transition('LEAVE');
+    syncUrlRoom(id.room);                                   // the player's own reload still finds the room
+    return id.role ? id : null;
   }
 
   function transition(ev, d = {}) {
@@ -533,6 +552,7 @@
         clearTimeout(hostGoneTimer); hostGoneTimer = 0;
         if (ws) { const old = ws; ws = null; try { old.close(1000, 'leave'); } catch {} }
         teardownP2p(false);
+        p2pRetryAt = 0; p2pRetryMs = 5000;
         room = '';
         st.room = '';
         st.ws = '';
@@ -596,6 +616,7 @@
       case 'CLOSE':
         ws = null;
         teardownP2p(false);
+        p2pRetryAt = 0; p2pRetryMs = 5000;
         if (inPageJoin.active) {
           inPageJoin.active = false;
           inPageJoin.holdGen++;
@@ -615,21 +636,24 @@
         resetAfkTracking();
         clearRx();
         bumpSession();
-        if (d.code === 4001) {
+        if (back && !welcomed && (d.code === 4001 || d.code === 4002) && performance.now() - bootT0 < 45000) {
+          st.err = 'reconnecting';                             // the relay still holds the dead page's place (30 s at most)
+          st.linkState = LINK_STATE.CONNECTING;
+        } else if (d.code === 4001) {
           const prevRoom = room;
           transition('LEAVE', { err: 'room full' });
           dropDeadLobby(prevRoom);
-          showCaption('GAME IS FULL', 3600, true, true);
+          showCaption(P('GAME IS FULL'), 3600, true, true);
           return;
         } else if (d.code === 4004) {
           const prevRoom = room;
           transition('LEAVE', { err: 'no host' });
           dropDeadLobby(prevRoom);
-          showCaption('GAME NOT FOUND', 3600, true, true);
+          showCaption(P('GAME NOT FOUND'), 3600, true, true);
           return;
         } else if (d.code === 4002 && !welcomed) {
           transition('LEAVE', { err: 'role taken' });
-          showCaption('SLOT TAKEN', 3600, true, true);
+          showCaption(P('SLOT TAKEN'), 3600, true, true);
           return;
         } else if (d.code === 4003) {
           const prevRoom = room, wasClient = st.role === 'client', prevLevel = currentLiveLevel();
@@ -640,15 +664,15 @@
           if (wasClient && prevLevel && !skipRedundantReload) reloadSoloChapter(prevLevel);
           showCaption(
             afk
-              ? (prevLevel ? 'DROPPED FOR BEING IDLE · SOLO' : 'DROPPED FOR BEING IDLE')
-              : (prevLevel ? 'REMOVED FROM GAME · LOADING SOLO' : 'REMOVED FROM GAME'),
+              ? (prevLevel ? P('DROPPED FOR BEING IDLE · SOLO') : P('DROPPED FOR BEING IDLE'))
+              : (prevLevel ? P('REMOVED FROM GAME · LOADING SOLO') : P('REMOVED FROM GAME')),
             4500, true, true
           );
           return;
         } else if (d.code === 4005) {
           if (room) banRoom(room);
           transition('LEAVE', { err: 'banned' });
-          showCaption('BLOCKED FROM THIS GAME', 4200, true, true);
+          showCaption(P('BLOCKED FROM THIS GAME'), 4200, true, true);
           return;
         } else if (d.code === 4006) {
           const prevRoom = room, wasClient = st.role === 'client', prevLevel = currentLiveLevel();
@@ -657,9 +681,9 @@
           dropDeadLobby(prevRoom);
           if (wasClient && prevLevel && !skipRedundantReload) {
             reloadSoloChapter(prevLevel);
-            showCaption('HOST ENDED CO-OP · LOADING SOLO', 4200, false, true);
+            showCaption(P('HOST ENDED CO-OP · LOADING SOLO'), 4200, false, true);
           } else {
-            showCaption(prevLevel ? 'HOST ENDED CO-OP · PLAYING SOLO' : 'HOST ENDED CO-OP', 3600, false, true);
+            showCaption(prevLevel ? P('HOST ENDED CO-OP · PLAYING SOLO') : P('HOST ENDED CO-OP'), 3600, false, true);
           }
           return;
         } else if (!room) {
@@ -672,6 +696,7 @@
       case 'WELCOME': {
         welcomed = true;
         teardownP2p(false);
+        p2pRetryAt = 0; p2pRetryMs = 5000;
         if (!st.err.startsWith('abi ')) st.err = '';
         st.role = d.role;
         st.epoch = Number(d.epoch) || 0;
@@ -708,7 +733,7 @@
             cancelSoloReload();
             inPageJoin = { active: true, room, level: lv, epoch: ep, gen: ++inPageJoin.gen, t0: performance.now(), holdGen: inPageJoin.holdGen + 1 };
             holdJoin(true);
-            showCaption('JOINING ' + (CHAPTER_LABEL[lv] || lv).toUpperCase() + '…', 8000, false, true);
+            showCaption(P('JOINING {ch}…', { ch: htmlChapter(lv).toUpperCase() }), 8000, false, true);
             snap.first = 0;
             startInPageSnap = true;
           } else {
@@ -717,7 +742,7 @@
               const u = new URL(location.href);
               u.searchParams.set('coop', room); u.searchParams.delete('level'); u.searchParams.delete('coop_role');
               sessionStorage.setItem('mp.autojoin', room);      // the gate enters by itself: the JOIN was already clicked here
-              showCaption(`JOINING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 8000, false, true);
+              showCaption(P('JOINING {ch}…', { ch: htmlChapter(lv).toUpperCase() }), 8000, false, true);
               leaving = true;
               location.replace(u.href);
               return;
@@ -727,7 +752,7 @@
         liveJoin = false;
         joinDecide(st.role === 'client' && CHAPTER_LIST.includes(lv) ? lv : '');
         if (!startInPageSnap) {
-          if (st.role === 'client' && CHAPTER_LIST.includes(lv)) { bootOfferEpoch = ep; if (!(st.connected && !bootSettled && performance.now() - bootT0 < 1500 && snapRequest())) settleBoot(lv); } else settleBoot('');
+          if (st.role === 'client' && CHAPTER_LIST.includes(lv)) { bootOfferEpoch = ep; if (!(st.connected && !bootSettled && performance.now() - bootT0 < bootWaitMs && snapRequest())) settleBoot(lv); } else settleBoot('');
         }
         if (st.role === 'client' && lv && lv === st.followedLevel && ep > 0 && ep < st.followedEpoch) {
           st.followedEpoch = 0;
@@ -764,6 +789,7 @@
         clearTimeout(hostGoneTimer); hostGoneTimer = 0;
         hostLeftMidFollow = false;
         teardownP2p(false);
+        p2pRetryAt = 0; p2pRetryMs = 5000;
         st.connected = true;
         st.peerReady = false;
         if (d.epoch) st.epoch = Number(d.epoch);
@@ -776,7 +802,7 @@
           sendLobbyState();
           startP2pHost();
         }
-        showCaption('PARTNER JOINED');
+        showCaption(P('PARTNER JOINED'));
         st.linkState = computeLinkState();
         break;
       case 'PEER_LEFT': {
@@ -803,7 +829,7 @@
         resetAfkTracking();
         clearRx();
         bumpSession();
-        showCaption(st.role === 'host' ? (st.isPublic ? 'PARTNER LEFT · ROOM OPEN' : 'PARTNER LEFT') : 'HOST DISCONNECTED', 3600, false, true);
+        showCaption(st.role === 'host' ? (st.isPublic ? P('PARTNER LEFT · ROOM OPEN') : P('PARTNER LEFT')) : P('HOST DISCONNECTED'), 3600, false, true);
         st.linkState = LINK_STATE.WAITING_PEER;
         if (st.role === 'client') {
           if (wasFollowInflight && !clientEverSynced) hostLeftMidFollow = true;
@@ -885,72 +911,95 @@
     if (!p || m.HEAPU32[p >>> 2] !== MB_MAGIC || m.HEAPU32[(p + MB.ver) >>> 2] !== MB_VER) return 0;
     return p;
   }
-  function writeCStr(m, off, str, maxBytes) {
-    // Max Payne's bitmap menu font is pure 7-bit ASCII; map non-ASCII punctuation (e.g. middle dot) cleanly to '-'.
-    const s = String(str || '').replace(/[^\x20-\x7e]/g, '-').slice(0, maxBytes - 1);
-    for (let i = 0; i < maxBytes; i++) m.HEAPU8[off + i] = i < s.length ? s.charCodeAt(i) : 0;
+  let cpCacheKey = null, cpCacheMap = null;
+  function cpEncodeMap() {
+    const raw = window.MP_MENU?._cp || '';
+    if (cpCacheMap && cpCacheKey === raw) return cpCacheMap;
+    cpCacheKey = raw;
+    const m = new Map();
+    const c80 = [0x20ac,0,0x201a,0x192,0x201e,0x2026,0x2020,0x2021,0x2c6,0x2030,0x160,0x2039,0x152,0,0x17d,0,0,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x2dc,0x2122,0x161,0x203a,0x153,0,0x17e,0x178];
+    for (let i = 0x80; i < 0xa0; i++) if (c80[i - 0x80]) m.set(c80[i - 0x80], i);
+    for (let i = 0xa0; i < 0x100; i++) m.set(i, i);
+    for (let i = 0; i + 2 < raw.length;) {
+      const slot = parseInt(raw.slice(i, i + 2), 16), cp = raw.codePointAt(i + 2);
+      m.set(cp, slot);
+      i += 2 + (cp > 0xffff ? 2 : 1);
+    }
+    return (cpCacheMap = m);
   }
+  function writeCStr(m, off, str, maxBytes) {
+    // One byte per glyph of the menu font, driven by window.MP_MENU._cp (same table as host/menulang.c).
+    const s = String(str || '').slice(0, maxBytes - 1), enc = cpEncodeMap();
+    for (let i = 0; i < maxBytes; i++) {
+      const u = i < s.length ? s.charCodeAt(i) : 0;
+      m.HEAPU8[off + i] = i >= s.length ? 0 : (u >= 0x20 && u < 0x7f) ? u : (enc.get(u) ?? 0x2d);
+    }
+  }
+  // The visitor's menu language (web/menu_<lang>.json, web/index.html); the English text is the key. {name} = a value.
+  const L = (s, v) => (window.MP_MENU?.[s] || s).replace(/\{(\w+)\}/g, (_, k) => v[k]);
+  const P = (s, v) => (typeof T === 'function' ? T(s, v) : (window.MP_PAGE?.[s] || s).replace(/\{(\w+)\}/g, (m, k) => v && k in v ? v[k] : m));
+  const menuChapter = lv => (CHAPTER_LABEL[lv] || lv).replace(/[^\x20-\x7e]/g, '-').replace(/Part|Ch\.|Prologue|Tutorial/g, w => L(w));
+  const htmlChapter = lv => (CHAPTER_LABEL[lv] || lv).replace(/Part|Ch\.|Prologue|Tutorial/g, w => L(w));
   let lastMbScalarSig = '', lastMbTextKey = '', lastMbPtr = 0, mbTextStale = true;
   function formatLobbyLabel(item) {
     if (!item || !item.room) return '-';
-    const lv = item.level ? (CHAPTER_LABEL[item.level] || item.level).replace(/[^\x20-\x7e]/g, '-') : 'Open Lobby';
-    const status = item.inGame ? '[Playing]' : '[In Menu]';
-    const tag = item.shareCheats ? ' - Cheats' : '';
+    const lv = item.level ? menuChapter(item.level) : L('Open Lobby');
+    const status = `[${L(item.inGame ? 'Playing' : 'In Menu')}]`;
+    const tag = item.shareCheats ? ` - ${L('Cheats')}` : '';
     return `${lv} ${status}${tag}`.slice(0, 42);
   }
   function formatLobbyTip(item) {
-    if (!item?.room) return 'No public games found - Host your own or Refresh';
-    const lv = item.level ? (CHAPTER_LABEL[item.level] || item.level).replace(/[^\x20-\x7e]/g, '-') : 'Open Lobby';
-    const afk = item.afkKick === false ? 'Idle Kick Off' : 'Idle Kick 90s';
-    const ch = item.shareCheats ? 'Shared Cheats' : 'Own Cheats';
-    return `Join ${lv} (${item.inGame ? 'Playing' : 'In Menu'}) - ${afk} - ${ch}`;
+    if (!item?.room) return L('No public games found - Host your own or Refresh');
+    const lv = item.level ? menuChapter(item.level) : L('Open Lobby');
+    const afk = L(item.afkKick === false ? 'Idle Kick Off' : 'Idle Kick 90s');
+    const ch = L(item.shareCheats ? 'Shared Cheats' : 'Own Cheats');
+    return L('Join {lv} ({state}) - {afk} - {ch}', { lv, state: L(item.inGame ? 'Playing' : 'In Menu'), afk, ch });
   }
   function statusLineText() {
     // Keep labels short so they never overlap the right-hand Toggle checkbox column (x=547..571 in 4:3 menu).
-    if (!room || st.linkState === LINK_STATE.OFF) return st.lobbies.length ? `Quick Join (${st.lobbies.length})` : 'Quick Join';
-    if (st.role === 'host') return st.connected ? 'Kick Partner' : `Invite ${room}`;
-    if (st.role === 'client') return st.connected ? `Game ${room}` : `Host Left (${room})`;
-    return `Joining ${room}`;
+    if (!room || st.linkState === LINK_STATE.OFF) return L('Quick Join');
+    if (st.role === 'host' && !st.connected) return L('Invite {room}', { room });
+    if (st.role) return L(st.connected ? 'Game {room}' : 'Host Left ({room})', { room });
+    return L('Joining {room}', { room });
   }
   function statusLineTip() {
     if (!room || st.linkState === LINK_STATE.OFF) {
-      return st.lobbies.length > 0
+      return L(st.lobbies.length > 0
         ? 'Join an open public game right now'
-        : 'No open games right now - Host Game to open yours';
+        : 'No open games - Opens a public one for you');
     }
-    if (st.role === 'host') {
-      if (!st.connected) return `Game ${room} (1/2, ${st.isPublic ? 'Public' : 'Private'}) - Copy invite link`;
-      return 'Remove partner to their own solo game and reopen 1/2';
+    if (st.role === 'host' && !st.connected) return L('Game {room} (1/2, {kind}) - Copy invite link', { room, kind: L(st.isPublic ? 'Public' : 'Private') });
+    if (st.role) {
+      return L(st.connected
+        ? 'In game {room} - Copy invite link'
+        : 'Host dropped from {room} - Reconnecting...', { room });
     }
-    if (st.role === 'client') {
-      return st.connected
-        ? `In game ${room} - Copy invite link`
-        : `Host dropped from ${room} - Reconnecting...`;
-    }
-    return `Joining game ${room}...`;
+    return L('Joining game {room}...', { room });
   }
   function actionLineText() {
-    if (!room || st.linkState === LINK_STATE.OFF) return 'Host Game';
-    return st.role === 'client' ? 'Leave Game' : 'End Co-op';
+    if (!room || st.linkState === LINK_STATE.OFF) return L('Host Game');
+    return L(st.role === 'client' ? 'Leave Game' : 'End Co-op');
   }
   function actionLineTip() {
     if (!room || st.linkState === LINK_STATE.OFF) {
-      return st.isPublic
+      return L(st.isPublic
         ? 'Open a public game for anyone to join'
-        : 'Open a private invite-only game';
+        : 'Open a private invite-only game');
     }
-    return st.role === 'client'
-      ? `Leave ${room} and return to solo play`
-      : `Close ${room} and return to solo play`;
+    return L(st.role === 'client'
+      ? 'Leave {room} and return to solo play'
+      : 'Close {room} and return to solo play', { room });
   }
   function chapterLineTip() {
-    if (st.role === 'client') return 'Suggest a chapter and mark yourself ready';
+    if (st.role === 'client') return L('Connected - mark Ready or suggest a chapter');
     if (st.role === 'host' && peerSuggested) {
-      const name = (CHAPTER_LABEL[peerSuggested] || peerSuggested).replace(/[^\x20-\x7e]/g, '-');
-      return `Partner wants ${name} - Pick a chapter to start`;
+      return L('Partner wants {name} - Pick a chapter to start', { name: menuChapter(peerSuggested) });
     }
-    if (st.role === 'host') return 'Jump both players to any chapter';
-    return 'Jump to any chapter with its starting gear';
+    if (st.role === 'host') {
+      return L(!st.connected ? 'Invite a friend or start playing - they join you'
+        : st.peerReady ? 'Partner ready - pick a chapter or New Game' : 'Partner joined - waiting for Ready');
+    }
+    return L('Jump to any chapter with its starting gear');
   }
   function syncMenuBridge() {
     if (!mbPtr) { mbPtr = findMenuBridge(); st.menuBridge = !!mbPtr; }
@@ -988,7 +1037,7 @@
     // Publish JS state before draining the C command ring. A C toggle racing this sync is then either
     // consumed after these stores, or enqueued after them and cannot be overwritten by stale JS values.
     if (!pollingCmds) pollMenuCommands();
-    const textKey = `${rNum}|${connBit}|${prBit}|${lrBit}|${pubBit}|${shBit}|${cm}|${ec}|${st.linkState}|${room}|${peerSuggested}|${lobbyRefreshSeq}|${st.lobbies.length}`;
+    const textKey = `${rNum}|${connBit}|${prBit}|${lrBit}|${pubBit}|${shBit}|${cm}|${ec}|${st.linkState}|${room}|${peerSuggested}|${lobbyRefreshSeq}|${st.lobbies.length}|${st.online}`;
     const inPlay = !inGameMenu() && (st.localMode === 2 || st.localMode === 3 || st.engineState === 3);
     if (inPlay) {
       if (textKey !== lastMbTextKey) mbTextStale = true;
@@ -1008,9 +1057,9 @@
     const lobEn = [];
     for (let i = 0; i < MB_MAX_LOBBIES; i++) {
       if (i < lob.length) { lobLabels.push(formatLobbyLabel(lob[i])); lobTips.push(formatLobbyTip(lob[i])); lobEn.push(1); }
-      else { lobLabels.push(i === 0 ? 'No Open Games' : ''); lobTips.push(formatLobbyTip(null)); lobEn.push(0); }
+      else { lobLabels.push(i === 0 ? L('No Open Games') : ''); lobTips.push(formatLobbyTip(null)); lobEn.push(0); }
     }
-    const sig = `${scalarSig}|${sText}|${aText}|${sTip}|${aTip}|${cTip}|${lobLabels.join(';')}|${lobTips.join(';')}|${lobEn.join(',')}`;
+    const sig = `${scalarSig}|${sText}|${aText}|${sTip}|${aTip}|${cTip}|${lobLabels.join(';')}|${lobTips.join(';')}|${lobEn.join(',')}|${st.online}`;
     if (sig !== lastMenuSig) {
       lastMenuSig = sig;
       writeCStr(m, mbPtr + MB.statusText, sText, 64);
@@ -1019,6 +1068,7 @@
       writeCStr(m, mbPtr + MB.actionTip, aTip, 96);
       writeCStr(m, mbPtr + MB.chapterTip, cTip, 96);
       Atomics.store(u, (mbPtr + MB.lobbyCount) >>> 2, lob.length);
+      Atomics.store(u, (mbPtr + MB.online) >>> 2, st.online);
       for (let i = 0; i < MB_MAX_LOBBIES; i++) {
         Atomics.store(u, (mbPtr + MB.lobbyEnabled + i * 4) >>> 2, lobEn[i]);
         writeCStr(m, mbPtr + MB.lobbyText + i * 64, lobLabels[i], 64);
@@ -1062,7 +1112,7 @@
           else jumpChapter(lv);
         }
       } else if (type === MCMD.CONFIRM_WAIT) {
-        showCaption('WAITING FOR PARTNER', 3200, false, true);
+        showCaption(P('WAITING FOR PARTNER'), 3200, false, true);
       } else if (type === MCMD.TOGGLE) {
         const id = (arg >>> 8) & 0xff, val = (arg & 1) !== 0;
         handleMenuToggle(id, val);
@@ -1070,6 +1120,8 @@
         quickJoin();
       } else if (type === MCMD.KICK_PARTNER) {
         kickPartner();
+      } else if (type === MCMD.LANG) {
+        window.MPPickLang?.();
       }
     }
     } finally { pollingCmds = false; }
@@ -1082,29 +1134,31 @@
       if (st.role === 'host') st.hostCheatsMask = st.cheatsMask;
       recomputeEffectiveCheats();
       savePrefs();
-      showCaption(`${CHEAT_NAMES[id - 10]} ${val ? 'ON' : 'OFF'}`);
+      showCaption(val ? P('{cheat} ON', { cheat: CHEAT_NAMES()[id - 10] }) : P('{cheat} OFF', { cheat: CHEAT_NAMES()[id - 10] }));
       if (st.role === 'host') sendLobbyState();
       if (st.connected) send(JSON.stringify({ type: 'peer_cheats', mask: st.effectiveCheats & 31 }));
+    } else if (id === 24) {
+      window.MPSubs?.set(val);
     } else if (id === 20) {
       st.isPublic = val;
       savePrefs();
       if (st.role === 'host') sendLobbyState();
-      showCaption(val ? 'PUBLIC GAME' : 'PRIVATE GAME');
+      showCaption(val ? P('PUBLIC GAME') : P('PRIVATE GAME'));
     } else if (id === 21) {
       st.localReady = val;
       if (st.role === 'client' && ws?.readyState === 1) send(JSON.stringify({ type: 'ready', ready: val }));
-      showCaption(val ? 'READY' : 'NOT READY');
+      showCaption(val ? P('READY') : P('NOT READY'));
     } else if (id === 22) {
       st.afkKick = val;
       savePrefs();
       if (st.role === 'host') sendLobbyState();
-      showCaption(val ? 'IDLE KICK · ON' : 'IDLE KICK · OFF');
+      showCaption(val ? P('IDLE KICK · ON') : P('IDLE KICK · OFF'));
     } else if (id === 23) {
       st.shareCheats = val;
       if (st.role === 'host') st.hostCheatsMask = st.cheatsMask;
       savePrefs();
       if (st.role === 'host') sendLobbyState();
-      showCaption(val ? 'CHEATS · SHARED' : 'CHEATS · OWN');
+      showCaption(val ? P('CHEATS · SHARED') : P('CHEATS · OWN'));
     }
     syncMenuBridge();
     syncWpLoop();
@@ -1114,6 +1168,7 @@
     if (st.role !== 'host' || ws?.readyState !== 1) return;
     send(JSON.stringify({
       type: 'lobby',
+      quick: quickHost,
       isPublic: !!st.isPublic,
       afkKick: !!st.afkKick,
       shareCheats: !!st.shareCheats,
@@ -1167,7 +1222,9 @@
     run().then(finish, () => finish(false));
     return true;
   }
-  function openRoom(customCode = '') {
+  function openRoom(customCode = '', quick = false) {
+    quickHost = quick;
+    if (quick) st.isPublic = true;
     cancelSoloReload();
     if (room && st.linkState !== LINK_STATE.OFF) leaveRoom(true, { reload: false });
     room = cleanRoomCode(customCode) || genRoomCode();
@@ -1179,7 +1236,7 @@
     recomputeEffectiveCheats();
     syncUrlRoom(room);
     connect();
-    showCaption(st.isPublic ? `PUBLIC GAME ${room} OPEN` : `PRIVATE GAME ${room} OPEN`, 3200, false, true);
+    showCaption(quick ? L('Game open - waiting for a player') : st.isPublic ? P('PUBLIC GAME {room} OPEN', { room }) : P('PRIVATE GAME {room} OPEN', { room }), 3200, false, true);
     syncMenuBridge();
     draw();
     return room;
@@ -1188,8 +1245,6 @@
     const clean = cleanRoomCode(code);
     if (!clean) return false;
     lastSpecLevel = '';
-    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
-    hoverSpecLevel = '';
     cancelSoloReload();
     cancelJumpBox();
     if (room && st.linkState !== LINK_STATE.OFF) leaveRoom(true, { reload: false });
@@ -1204,7 +1259,7 @@
     st.localReady = false;
     syncUrlRoom(room);
     connect();
-    showCaption(`JOINING ${room}...`, 3200, false, true);
+    showCaption(P('JOINING {room}...', { room }), 3200, false, true);
     syncMenuBridge();
     draw();
     return true;
@@ -1216,21 +1271,42 @@
     const pick = st.lobbies.find(x => x && x.room && x.inGame && !isBannedRoom(x.room))
       || st.lobbies.find(x => x && x.room && !isBannedRoom(x.room));
     if (pick) return joinRoom(pick.room);
-    showCaption('NO OPEN GAMES · PRESS HOST TO OPEN', 3200, false, true);
-    return false;
+    openRoom('', true);
+    return true;
+  }
+  // Two players press Quick Join with nobody waiting: both open a game. The one whose room is newer goes to the older one. A room its
+  // host opened by hand, or one already in a chapter, never moves, so the quick one goes there. Only from the main menu, only alone.
+  let quickHost = !!back?.quick, quickMovedAt = 0, ownListed = null;
+  function quickMeet() {
+    if (quickMovedAt && !room && st.linkState === LINK_STATE.OFF) {        // the room it went to was gone: wait in its own again
+      const again = performance.now() - quickMovedAt < 15000 && !st.kickedReason && inGameMenu();
+      quickMovedAt = 0;
+      if (again) openRoom('', true);
+      return;
+    }
+    if (st.connected) quickMovedAt = 0;
+    if (!quickHost || st.role !== 'host' || !room || st.connected || !st.isPublic || !inGameMenu() || document.hidden) return;
+    refreshLobbies(false, { background: true, minMs: 2500 });
+    if (ownListed?.room !== room || ownListed.inGame) return;
+    const mine = ownListed, before = (a, b) => (a.since || 0) !== (b.since || 0) ? (a.since || 0) < (b.since || 0) : a.room < b.room;
+    const to = st.lobbies.filter(x => !isBannedRoom(x.room) && (mine.since ? x.inGame || !x.quick || before(x, mine) : x.room < mine.room))
+      .sort((a, b) => (b.inGame ? 1 : 0) - (a.inGame ? 1 : 0) || (before(a, b) ? -1 : 1))[0];
+    if (!to) return;
+    quickHost = false;
+    if (joinRoom(to.room)) quickMovedAt = performance.now();
   }
   function kickPartner() {
     if (st.role !== 'host' || !st.connected || ws?.readyState !== 1) return false;
     if (!send(JSON.stringify({ type: 'kick', reason: 'host' }))) return false;
     resetAfkTracking();
-    showCaption(st.isPublic ? 'PARTNER REMOVED · ROOM OPEN' : 'PARTNER REMOVED', 3600, false, true);
+    showCaption(st.isPublic ? P('PARTNER REMOVED · ROOM OPEN') : P('PARTNER REMOVED'), 3600, false, true);
     return true;
   }
   function suggestChapter(lv) {
     if (st.role !== 'client' || !validLevel(lv) || ws?.readyState !== 1) return false;
     st.localReady = true;
     send(JSON.stringify({ type: 'suggest', level: lv }));
-    showCaption(`SUGGESTED ${CHAPTER_LABEL[lv] || lv}`.toUpperCase(), 3200, false, true);
+    showCaption(P('SUGGESTED {ch}', { ch: htmlChapter(lv).toUpperCase() }), 3200, false, true);
     syncMenuBridge();
     draw();
     return true;
@@ -1245,9 +1321,9 @@
       // One second before the solo gm_init: a Join right after Leave (joinRoom -> cancelSoloReload) then skips a whole level load.
       clearTimeout(soloReloadTimer);
       soloReloadTimer = setTimeout(() => { soloReloadTimer = 0; if (!room) reloadSoloChapter(prevLevel); }, 1000);
-      showCaption('LEFT CO-OP · LOADING SOLO', 3600, false, true);
+      showCaption(P('LEFT CO-OP · LOADING SOLO'), 3600, false, true);
     } else if (!silent && was) {
-      showCaption(wasRole === 'host' ? 'CO-OP ENDED · PLAYING SOLO' : 'BACK TO SOLO', 3200, false, true);
+      showCaption(wasRole === 'host' ? P('CO-OP ENDED · PLAYING SOLO') : P('BACK TO SOLO'), 3200, false, true);
     }
     draw();
   }
@@ -1273,11 +1349,14 @@
       st.lobbies = Array.isArray(data?.lobbies)
         ? data.lobbies.filter(x => x && x.room && x.room !== room && !isBannedRoom(x.room))
         : [];
+      ownListed = room ? data?.lobbies?.find?.(x => x?.room === room) || null : null;
+      takeOnline(data);
       mbTextStale = true;
-      if (announce) showCaption(st.lobbies.length ? `${st.lobbies.length} OPEN GAME${st.lobbies.length > 1 ? 'S' : ''}` : 'NO OPEN GAMES', 3200, false, true);
+      if (announce) showCaption(st.lobbies.length ? (st.lobbies.length > 1 ? P('{n} OPEN GAMES', { n: st.lobbies.length }) : P('{n} OPEN GAME', { n: st.lobbies.length })) : P('NO OPEN GAMES'), 3200, false, true);
     } catch {
       if (seq !== lobbyRefreshSeq) return st.lobbies;
-      if (announce) showCaption('CANNOT REACH LOBBY SERVER', 3200, false, true);
+      takeOnline(null);
+      if (announce) showCaption(P('CANNOT REACH LOBBY SERVER'), 3200, false, true);
     } finally {
       if (seq === lobbyRefreshSeq) lobbyFetchInflight = false;
     }
@@ -1301,11 +1380,9 @@
   async function jumpChapter(lv) {
     if (!validLevel(lv) || st.role === 'client' || hostJumpInflight) return false;
     lastSpecLevel = '';
-    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
-    hoverSpecLevel = '';
     const ff = window.MPFF;
     if (!ff?.send) return false;
-    showCaption(`LOADING ${CHAPTER_LABEL[lv] || lv}…`.toUpperCase(), 3200, false, true);
+    showCaption(P('LOADING {ch}…', { ch: htmlChapter(lv).toUpperCase() }), 3200, false, true);
     const prevLevel = hostLevel, prevEpoch = hostLevelEpoch;
     if (st.role === 'host') {
       st.peerReady = false; // Ready is a per-chapter handshake
@@ -1350,6 +1427,7 @@
   st.openRoom = openRoom;
   st.joinRoom = joinRoom;
   st.leaveRoom = leaveRoom;
+  st.away = away;
   st.quickJoin = quickJoin;
   st.kickPartner = kickPartner;
   st.refreshLobbies = refreshLobbies;
@@ -1401,6 +1479,8 @@
   const statBuf = new Uint8Array(40);
   const statDv = new DataView(statBuf.buffer);
   const txScratchRes = { pk: txScratch, dv: txScratchDv, n: 0, len: 0 };
+  const pingBuf = new Uint8Array(HDR), pingDv = new DataView(pingBuf.buffer);
+  const pongBuf = new Uint8Array(HDR);
 
   function readTx(forSend) {
     const m = M(), u = m.HEAPU32, s = (box + O.txSeq) >>> 2;
@@ -1419,13 +1499,10 @@
         for (let at = P_EVTS; at < P_EN; at += EVT) newest = Math.max(newest, txScratchDv.getUint32(at, true));
         if (newest < lastTxEventSeq) lastTxEventSeq = 0;
         if (newest > lastTxEventSeq) { st.txEvents += newest - lastTxEventSeq; lastTxEventSeq = newest; }
-        if (!forSend) {
-          txScratchRes.n = n;
-          txScratchRes.len = len;
-          return txScratchRes;
-        }
-        const pk = txScratch.slice(0, len);
-        return { pk, dv: new DataView(pk.buffer), n, len };
+        txScratchRes.pk = forSend ? txScratch.subarray(0, len) : txScratch;
+        txScratchRes.n = n;
+        txScratchRes.len = len;
+        return txScratchRes;
       }
     }
     return null;
@@ -1457,10 +1534,11 @@
     const odd = (base + 1) >>> 0, even = (base + 2) >>> 0;
     Atomics.store(u, s, odd);
     try { fn(M(), u); } finally { Atomics.store(u, s, even); }
+    if (window.MP_LITE) M().rnCoopFlush?.();   // web/lite.js: the block goes to the game's worker now
   }
 
-  function writeRx(pk, n) {
-    const dv = new DataView(pk.buffer, pk.byteOffset);
+  function writeRx(pk, n, dv) {
+    dv ||= new DataView(pk.buffer, pk.byteOffset, pk.byteLength);
     const pflags = dv.getUint32(P_TX + 8, true) & COOP_F_MASK;
     withRxLock((m, u) => {
       u[(box + O.rxSession) >>> 2] = st.sessionId >>> 0;
@@ -1491,7 +1569,11 @@
 
   // ---- Hybrid WebRTC unreliable P2P DataChannel + instant WS failover ------------------------------------------------
   function teardownP2p(suppress = false) {
-    if (suppress) p2pSuppressed = true;
+    if (suppress) { p2pSuppressed = true; p2pRetryAt = 0; }
+    else if (p2pEnabled && !p2pSuppressed && st.role === 'host' && st.connected && (pc || dc)) {
+      p2pRetryAt = performance.now() + p2pRetryMs;
+      p2pRetryMs = Math.min(p2pRetryMs * 2, 30000);
+    }
     p2pGen += 1;
     pendingIce = [];
     p2pLastRx = 0;
@@ -1517,6 +1599,8 @@
       if (gen !== p2pGen || dc !== ch || !st.connected || p2pSuppressed) return;
       st.transport = 'p2p';
       p2pLastRx = performance.now();
+      p2pRetryAt = 0;
+      p2pRetryMs = 5000;
       draw();
     };
     ch.onclose = () => { if (gen === p2pGen && dc === ch) { teardownP2p(false); draw(); } };
@@ -1568,6 +1652,7 @@
   function startP2pHost() {
     if (!p2pEnabled || p2pSuppressed || st.role !== 'host' || !st.connected || ws?.readyState !== 1) return;
     teardownP2p(false);
+    p2pRetryAt = 0;
     const gen = p2pGen;
     let conn;
     try {
@@ -1686,13 +1771,13 @@
       st.shareCheats = !!o.shareCheats;
       st.hostCheatsMask = Number.isInteger(o.hostCheats) ? (o.hostCheats & 31) : 0;
       recomputeEffectiveCheats();
-      if (st.shareCheats !== wasShared) showCaption(st.shareCheats ? 'CHEATS · SHARED' : 'CHEATS · OWN');
+      if (st.shareCheats !== wasShared) showCaption(st.shareCheats ? P('CHEATS · SHARED') : P('CHEATS · OWN'));
       syncMenuBridge();
     } else if (o.type === 'ready' && st.role === 'host') {
       st.peerReady = !!o.ready;
       p2LastActiveMs = performance.now();
       st.afkWarned = false;
-      showCaption(st.peerReady ? 'PARTNER READY' : 'PARTNER NOT READY', 3200, false, true);
+      showCaption(st.peerReady ? P('PARTNER READY') : P('PARTNER NOT READY'), 3200, false, true);
       syncMenuBridge();
     } else if (o.type === 'suggest' && st.role === 'host') {
       const lv = validLevel(o.level);
@@ -1701,7 +1786,7 @@
         st.peerReady = true;
         p2LastActiveMs = performance.now();
         st.afkWarned = false;
-        showCaption(`PARTNER WANTS ${CHAPTER_LABEL[lv] || lv}`.toUpperCase(), 4000, false, true);
+        showCaption(P('PARTNER WANTS {ch}', { ch: htmlChapter(lv).toUpperCase() }), 4000, false, true);
         syncMenuBridge();
       }
     } else if (o.type === 'peer_cheats') {
@@ -1709,8 +1794,8 @@
       const added = mask & ~lastPeerCheatsMask;
       lastPeerCheatsMask = mask;
       if (added) {
-        const names = CHEAT_NAMES.filter((_, i) => (added & (1 << i)) !== 0);
-        if (names.length) showCaption(`PARTNER: ${names[0]}`);
+        const names = CHEAT_NAMES().filter((_, i) => (added & (1 << i)) !== 0);
+        if (names.length) showCaption(P('PARTNER: {cheat}', { cheat: names[0] }));
       }
     } else if (o.type === 'active' && st.role === 'host') {
       p2LastActiveMs = performance.now();
@@ -1719,7 +1804,7 @@
     } else if (o.type === 'afk_warn' && st.role === 'client') {
       const secs = Math.max(1, Number(o.secsLeft) || 20);
       localAfkCountdownEnd = performance.now() + secs * 1000;
-      showCaption(`MOVE TO STAY · ${secs}S`, secs * 1000);
+      showCaption(P('MOVE TO STAY · {s}S', { s: secs }), secs * 1000);
     } else if (o.type === 'kicked') {
       st.kickedReason = o.reason === 'afk' ? 'afk' : 'host';
     } else if (o.type === 'banned') {
@@ -1911,7 +1996,7 @@
   function packet(pk) {
     if (pk.length < HDR) return;
     const dv = new DataView(pk.buffer, pk.byteOffset, pk.byteLength), kind = pk[0];
-    if (kind === K_PING) { const r = pk.slice(0, HDR); r[0] = K_PONG; sendBin(r); return; }
+    if (kind === K_PING) { pongBuf.set(pk.subarray(0, HDR)); pongBuf[0] = K_PONG; sendBin(pongBuf); return; }
     if (kind === K_PONG) {
       const sent = dv.getFloat64(12, true);
       if (!Number.isFinite(sent)) return;
@@ -1984,7 +2069,7 @@
       st.peerLevel = lv;
     }
     if (st.role === 'client') st.enemies = n;
-    if (box) { lead(dv, sent); writeRx(pk, n); }
+    if (box) { lead(dv, sent); writeRx(pk, n, dv); }
     transition('REFRESH');
   }
 
@@ -2012,14 +2097,14 @@
         p2LastActiveMs = now;
         st.afkIdleMs = 0;
         st.afkWarned = false;
-        showCaption('PARTNER DROPPED (IDLE)', 4000, false, true);
+        showCaption(P('PARTNER DROPPED (IDLE)'), 4000, false, true);
       }
       return;
     }
     const warnAt = afkTimeoutMs - afkWarnBeforeMs;
     if (idle >= warnAt && (!st.afkWarned || now - p2WarnSentAt >= 5000)) {
       const secsLeft = Math.max(1, Math.ceil((afkTimeoutMs - idle) / 1000));
-      if (!st.afkWarned) showCaption('PARTNER IDLE');
+      if (!st.afkWarned) showCaption(P('PARTNER IDLE'));
       st.afkWarned = true;
       p2WarnSentAt = now;
       send(JSON.stringify({ type: 'afk_warn', secsLeft }));
@@ -2058,10 +2143,21 @@
     return false;
   }
 
+  // Cap queued unreliable binary snapshots below the 64 KiB control-channel limit so congested Wi-Fi/cellular drops
+  // stale snapshots instead of building multi-second bufferbloat or starving JSON control messages (level/kick/rtc).
+  const BIN_BUF_LIMIT = 16384;
   function sendBin(b) {
-    if (st.transport === 'p2p' && dc?.readyState === 'open' && dc.bufferedAmount < 65536) {
+    if (st.transport === 'p2p' && dc?.readyState === 'open') {
+      if (dc.bufferedAmount >= BIN_BUF_LIMIT) {
+        st.droppedPackets++;
+        return false;
+      }
       try { dc.send(b); st.p2pTx++; return true; }
       catch { teardownP2p(false); draw(); }
+    }
+    if (ws?.readyState === 1 && ws.bufferedAmount >= BIN_BUF_LIMIT) {
+      st.droppedPackets++;
+      return false;
     }
     if (send(b)) { st.wsTx++; return true; }
     return false;
@@ -2175,6 +2271,10 @@
     if (st.transport === 'p2p' && p2pLastRx > 0 && performance.now() - p2pLastRx > 1500) {
       teardownP2p(false);
       draw();
+    }
+    if (p2pEnabled && !p2pSuppressed && st.role === 'host' && st.connected && st.transport === 'ws' && !pc &&
+        p2pRetryAt > 0 && ws?.readyState === 1 && performance.now() >= p2pRetryAt) {
+      startP2pHost();
     }
     if (!box) { box = findBox(); st.box = !!box; if (box) setHead(); }
     if (box) {
@@ -2307,9 +2407,9 @@
   setInterval(tick, tickMs);
   function sendPing() {
     if (room && st.connected) {
-      const p = new Uint8Array(HDR); p[0] = K_PING;
-      new DataView(p.buffer).setFloat64(12, performance.now(), true);
-      sendBin(p);
+      pingBuf.fill(0); pingBuf[0] = K_PING;
+      pingDv.setFloat64(12, performance.now(), true);
+      sendBin(pingBuf);
     }
   }
   function sendKeepalive() {
@@ -2341,8 +2441,6 @@
   // ---- Authentic Max Payne 2001 Cool-Noir UI (measured palette from menu.jpg & desktop-comic.jpg, z-index 20 < #fsguide 30) ----
   // Zero green status dots, zero debug telemetry.
   const MONO = '"Courier New",Courier,"American Typewriter",ui-monospace,monospace';
-  // "PART I · CHAPTER 3": the part and chapter in full, the first line of every co-op card (CHAPTER_LABEL, checked against levels.txt).
-  const chapterFull = lv => (CHAPTER_LABEL[lv] || lv || '').replace('Ch. ', 'Chapter ').toUpperCase();
   const css = document.createElement('style');
   css.textContent = `
     /* Graphic-novel caption boxes, shared with web/launcher.css #boot: slate newsprint, ink type, 2px near-black border, a 4px rule on the left, a hard 3px shadow.
@@ -2407,113 +2505,66 @@
     html[data-device="phone"] #coop-hp .ch-sil,html[data-device="tablet"] #coop-hp .ch-sil{width:14px;height:30px}
     html[data-device="phone"] #coop-hp .ch-bar,html[data-device="tablet"] #coop-hp .ch-bar{width:44px;height:2px}
 
-    /* The player's own game: its part and chapter is the title. Same caption box; the rule turns crimson while the room waits for a partner. */
-    #coop-pill{position:fixed;top:max(18px,env(safe-area-inset-top));right:max(22px,env(safe-area-inset-right));z-index:20;
-      display:none;flex-wrap:wrap;align-items:center;gap:5px 6px;width:300px;max-width:calc(100vw - 24px);padding:7px 8px 8px 12px;
-      background:#b5c0be;color:#10110f;border:2px solid #08090a;border-left:4px solid #5b6665;border-radius:0;box-shadow:3px 3px 0 #000;
-      font:700 12px/1.1 ${MONO};letter-spacing:.04em;text-transform:uppercase;
-      font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none}
-    #coop-pill[data-show]{display:flex}
-    #coop-pill.wait{border-left-color:#c40000}
-    #coop-pill .cp-ttl{flex:1 0 100%;min-width:0;font:800 17px/1.1 ${MONO};letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #coop-pill .cp-code{font-weight:800;font-size:13px;letter-spacing:.1em}
-    #coop-pill .cp-code::before{content:"ROOM ";color:#3d4544;font-weight:700;font-size:10px;letter-spacing:.06em}
-    #coop-pill .cp-st{color:#2b302f;white-space:nowrap;margin-right:auto;padding:0 6px 0 2px}
-    #coop-pill.wait .cp-st{color:#8c0000}
-    #coop-pill button{position:relative;background:#10110f;color:#f3efe6;border:2px solid #08090a;border-radius:0;
-      padding:5px 9px;min-height:30px;font:800 11px/1 ${MONO};letter-spacing:.06em;text-transform:uppercase;
-      cursor:pointer;touch-action:manipulation;transition:transform 120ms ease,background-color 120ms linear}
-    #coop-pill button:hover{background:#2b302f}
-    #coop-pill button:focus-visible{outline:2px solid #c40000;outline-offset:2px}
-    #coop-pill button:active{transform:scale(.97)}
-    #coop-pill .cp-kick,#coop-pill .cp-leave{box-shadow:inset 0 -3px 0 #c40000}
-    #coop-pill .cp-kick:hover,#coop-pill .cp-leave:hover{background:#c40000}
-    #coop-pill .cp-ready.on{background:#c40000}
-    #coop-pill .cp-hint{flex:1 0 100%;display:flex;align-items:center;gap:8px;margin:2px 0 0;padding:6px 0 0;
-      border-top:1px solid rgba(16,17,15,.3)}
-    #coop-pill .cp-hint-t{flex:1 1 auto;min-width:0;font:700 11px/1.3 ${MONO};letter-spacing:.02em;text-transform:none;color:#2b302f}
-    #coop-pill .cp-start{flex:0 0 auto;background:#c40000;color:#f3efe6}
-    #coop-pill .cp-start:hover{background:#e00000}
-    html[data-device="phone"] #coop-pill,html[data-device="tablet"] #coop-pill{
-      top:max(8px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));width:min(300px,46vw);gap:4px 4px;padding:5px 6px 6px 10px}
-    html[data-device="phone"] #coop-pill .cp-ttl,html[data-device="tablet"] #coop-pill .cp-ttl{font-size:14px}
-    html[data-device="phone"] #coop-pill .cp-st,html[data-device="tablet"] #coop-pill .cp-st{flex:1 0 50%}
-    html[data-device="phone"] #coop-pill .cp-code,html[data-device="tablet"] #coop-pill .cp-code{font-size:12px}
-    html[data-device="phone"] #coop-pill button,html[data-device="tablet"] #coop-pill button{padding:0 8px;min-height:44px;font-size:11px}
-    html[data-device="phone"] #coop-pill .cp-hint-t,html[data-device="tablet"] #coop-pill .cp-hint-t{font-size:10px}
-    @media (max-height:410px){html[data-device="phone"] #coop-pill .cp-hint-t,html[data-device="tablet"] #coop-pill .cp-hint-t{display:none}
-      html[data-device="phone"] #coop-pill .cp-hint,html[data-device="tablet"] #coop-pill .cp-hint{justify-content:flex-end}}
-
-    /* Menu-only card: a stack of caption boxes (head, one per open game, actions) over the game's own menu picture. Each open game's
-       first line is its part and chapter, the second its state, then one JOIN. */
-    #coop-lobby{position:fixed;top:max(18px,env(safe-area-inset-top));right:max(22px,env(safe-area-inset-right));z-index:21;
-      display:none;flex-direction:column;gap:9px;width:288px;max-width:calc(100vw - 24px);color:#10110f;
-      font:700 12px/1.15 ${MONO};letter-spacing:.04em;text-transform:uppercase;
+    /* Menu-only card: ONE unified dark noir panel tucked top-right (no stacked boxes, Max Payne's face stays 100% clean). */
+    #coop-lobby{position:fixed;top:max(10px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));z-index:21;
+      display:none;flex-direction:column;width:max-content;min-width:224px;max-width:calc(100vw - 24px);color:#f3efe6;
+      background:rgba(10,11,13,.84);border:1px solid rgba(243,239,230,.16);border-left:2px solid rgba(243,239,230,.32);
+      font:700 11px/1.15 ${MONO};letter-spacing:.05em;text-transform:uppercase;
       font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none}
     #coop-lobby[data-show]{display:flex}
+    #coop-lobby.has-games{border-left-color:#c40000}
     #coop-lobby.collapsed{width:auto}
-    #coop-lobby .cl-head,#coop-lobby .cl-row,#coop-lobby .cl-empty-act{background:#b5c0be;border:2px solid #08090a;border-left:4px solid #5b6665;box-shadow:3px 3px 0 #000}
-    #coop-lobby.has-games .cl-head{border-left-color:#c40000}
-    #coop-lobby .cl-head{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;padding:8px 6px 9px 11px}
-    #coop-lobby .cl-new{order:0;flex:0 0 auto;background:#10110f;color:#b5c0be;padding:3px 7px 2px;font:800 10px/1.2 ${MONO};letter-spacing:.12em}
-    #coop-lobby .cl-cnt{order:1;color:#10110f;white-space:nowrap;font-size:11px;font-weight:800;letter-spacing:.08em}
-    #coop-lobby.has-games .cl-cnt{color:#a00000}
-    #coop-lobby .cl-hact{order:2;margin-left:auto;display:flex;align-items:center;gap:2px}
-    #coop-lobby .cl-ttl{order:3;flex:1 0 100%;margin-top:7px;font:800 19px/1 ${MONO};letter-spacing:.02em;color:#10110f;white-space:nowrap}
-    #coop-lobby .cl-sub{order:4;flex:1 0 100%;margin-top:5px;font:700 11px/1.3 ${MONO};letter-spacing:.02em;text-transform:none;color:#2b302f}
-    #coop-lobby.collapsed .cl-head{flex-wrap:nowrap;padding:5px 4px 5px 10px}
-    #coop-lobby.collapsed .cl-ttl{order:1;flex:0 0 auto;margin:0;font-size:13px;letter-spacing:.04em}
-    #coop-lobby.collapsed .cl-cnt{order:2}
-    #coop-lobby.collapsed .cl-ttl::after{content:"·";margin-left:8px}
-    #coop-lobby.collapsed .cl-hact{order:3}
-    #coop-lobby.collapsed .cl-sub{display:none}
-    #coop-lobby button{background:#10110f;color:#f3efe6;border:2px solid #08090a;border-radius:0;
-      padding:6px 10px;min-height:32px;white-space:nowrap;font:800 11px/1 ${MONO};letter-spacing:.06em;text-transform:uppercase;
+    #coop-lobby .cl-head{display:flex;align-items:center;gap:6px;padding:6px 6px 6px 9px}
+    #coop-lobby .cl-new{display:none}
+    #coop-lobby .cl-cnt{order:2;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:rgba(243,239,230,.68);white-space:nowrap;font-size:10px;font-weight:700;letter-spacing:.06em}
+    #coop-lobby.has-games .cl-cnt{color:#ff5b52}
+    #coop-lobby .cl-hact{order:3;flex:none;margin-left:auto;display:flex;align-items:center;gap:2px}
+    #coop-lobby .cl-ttl{order:1;font:800 11px/1 ${MONO};letter-spacing:.06em;color:#f3efe6;white-space:nowrap}
+    #coop-lobby .cl-sub{display:none}
+    #coop-lobby.collapsed .cl-head{flex-wrap:nowrap;padding:4px 5px 4px 9px;cursor:pointer}
+    #coop-lobby.collapsed .cl-cnt:empty{display:none}
+    #coop-lobby button{background:rgba(243,239,230,.08);color:#f3efe6;border:1px solid rgba(243,239,230,.18);border-radius:0;
+      padding:5px 8px;min-height:28px;white-space:nowrap;font:700 10px/1 ${MONO};letter-spacing:.06em;text-transform:uppercase;
       cursor:pointer;touch-action:manipulation;transition:transform 120ms ease,background-color 120ms linear}
-    #coop-lobby button:hover{background:#2b302f}
+    #coop-lobby button:hover{background:rgba(243,239,230,.18)}
     #coop-lobby button:focus-visible{outline:2px solid #c40000;outline-offset:2px}
     #coop-lobby button:active{transform:scale(.97)}
-    #coop-lobby .cl-ref,#coop-lobby .cl-tog{min-width:32px;padding:5px 6px;font-size:15px;background:transparent;color:#10110f;border-color:transparent}
-    #coop-lobby .cl-ref:hover,#coop-lobby .cl-tog:hover{background:#10110f;color:#f3efe6}
-    #coop-lobby .cl-host-inline,#coop-lobby .cl-quick{background:#c40000;color:#f3efe6;padding:8px 14px;font-size:12px}
-    #coop-lobby .cl-host-inline:hover,#coop-lobby .cl-quick:hover{background:#e00000}
-    #coop-lobby .cl-empty-act{display:flex;align-items:center;gap:6px;padding:8px 8px 8px 11px}
-    #coop-lobby .cl-body{display:flex;flex-direction:column;gap:9px}
-    #coop-lobby .cl-list{display:flex;flex-direction:column;gap:9px;max-height:236px;overflow-y:auto;padding:0 5px 5px 0;margin:0 -5px -5px 0;-webkit-overflow-scrolling:touch;
-      scrollbar-width:thin;scrollbar-color:#b5c0be transparent}
-    #coop-lobby .cl-row{display:flex;align-items:center;gap:8px;padding:7px 7px 8px 11px}
-    #coop-lobby .cl-row.live{border-left-color:#c40000}
-    #coop-lobby .cl-info{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 auto}
-    #coop-lobby .cl-ch{font:800 16px/1.05 ${MONO};letter-spacing:.01em;color:#10110f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #coop-lobby .cl-meta{font-size:11px;font-weight:700;color:#2b302f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #coop-lobby .cl-join{flex:0 0 auto;background:#c40000;color:#f3efe6;padding:8px 13px;font-size:12px}
-    #coop-lobby .cl-join:hover{background:#e00000}
-    #coop-lobby .cl-foot{display:flex;align-items:center;gap:6px;padding:7px 7px 7px 8px;background:#10110f;border:2px solid #08090a;box-shadow:3px 3px 0 #000}
-    #coop-lobby .cl-foot button{background:transparent;color:#b5c0be;border-color:#5b6665}
-    #coop-lobby .cl-foot button:hover{background:#2b302f;color:#f3efe6}
-    #coop-lobby .cl-foot .cl-quick{flex:1 1 auto;text-align:left;background:#c40000;color:#f3efe6;border-color:#08090a}
-    #coop-lobby .cl-foot .cl-quick:hover{background:#e00000}
+    #coop-lobby .cl-ref,#coop-lobby .cl-tog{min-width:24px;min-height:24px;padding:2px 4px;font-size:13px;background:transparent;color:rgba(243,239,230,.75);border:0}
+    #coop-lobby .cl-ref:hover,#coop-lobby .cl-tog:hover{background:rgba(243,239,230,.14);color:#fff}
+    #coop-lobby .cl-host-inline,#coop-lobby .cl-quick{background:#c40000;color:#f3efe6;border-color:#c40000;padding:6px 10px;font-size:10px}
+    #coop-lobby .cl-host-inline:hover,#coop-lobby .cl-quick:hover{background:#e01a1a}
+    #coop-lobby .cl-empty-act{display:flex;align-items:center;gap:5px;padding:6px 8px 7px;border-top:1px solid rgba(243,239,230,.1)}
+    #coop-lobby .cl-body{display:flex;flex-direction:column;border-top:1px solid rgba(243,239,230,.1)}
+    #coop-lobby .cl-list{display:flex;flex-direction:column;max-height:140px;overflow-y:auto;-webkit-overflow-scrolling:touch;
+      scrollbar-width:thin;scrollbar-color:rgba(243,239,230,.3) transparent}
+    #coop-lobby .cl-row{display:flex;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid rgba(243,239,230,.08)}
+    #coop-lobby .cl-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+    #coop-lobby .cl-ch{font:700 11px/1.1 ${MONO};letter-spacing:.02em;color:#f3efe6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #coop-lobby .cl-meta{font-size:9px;font-weight:600;color:rgba(243,239,230,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #coop-lobby .cl-join{flex:0 0 auto;background:#c40000;color:#f3efe6;border-color:#c40000;padding:5px 9px;font-size:10px}
+    #coop-lobby .cl-join:hover{background:#e01a1a}
+    #coop-lobby .cl-foot{display:flex;align-items:center;gap:4px;padding:6px 8px 7px}
+    #coop-lobby .cl-foot button{background:transparent;color:rgba(243,239,230,.78);border-color:rgba(243,239,230,.2)}
+    #coop-lobby .cl-foot button:hover{background:rgba(243,239,230,.14);color:#fff}
+    #coop-lobby .cl-foot .cl-quick{flex:1 1 auto;text-align:center;background:#c40000;color:#f3efe6;border-color:#c40000}
+    #coop-lobby .cl-foot .cl-quick:hover{background:#e01a1a}
     #coop-lobby .cl-host{flex:0 0 auto}
-    #coop-lobby .cl-code-btn{background:transparent;color:#10110f;border-color:#10110f}
-    #coop-lobby .cl-code-btn:hover{background:#10110f;color:#f3efe6}
+    #coop-lobby .cl-code-btn{background:transparent;color:rgba(243,239,230,.82);border-color:rgba(243,239,230,.22)}
+    #coop-lobby .cl-code-btn:hover{background:rgba(243,239,230,.14);color:#fff}
     html[data-device="phone"] #coop-lobby,html[data-device="tablet"] #coop-lobby{
-      top:max(8px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));width:min(268px,40vw);gap:7px;font-size:11px}
+      top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));width:min(210px,33vw);font-size:10px}
     html[data-device="phone"] #coop-lobby.collapsed,html[data-device="tablet"] #coop-lobby.collapsed{width:auto}
-    html[data-device="phone"] #coop-lobby .cl-head,html[data-device="tablet"] #coop-lobby .cl-head{padding:5px 3px 6px 9px;gap:0 6px}
-    html[data-device="phone"] #coop-lobby .cl-ttl,html[data-device="tablet"] #coop-lobby .cl-ttl{margin-top:4px;font-size:15px}
-    html[data-device="phone"] #coop-lobby.collapsed .cl-ttl,html[data-device="tablet"] #coop-lobby.collapsed .cl-ttl{margin:0;font-size:12px}
-    html[data-device="phone"] #coop-lobby .cl-sub,html[data-device="tablet"] #coop-lobby .cl-sub{font-size:10px;margin-top:3px}
-    html[data-device="phone"] #coop-lobby.has-games .cl-sub,html[data-device="tablet"] #coop-lobby.has-games .cl-sub{display:none}
-    html[data-device="phone"] #coop-lobby .cl-list,html[data-device="tablet"] #coop-lobby .cl-list{max-height:112px;gap:7px}
-    html[data-device="phone"] #coop-lobby .cl-row,html[data-device="tablet"] #coop-lobby .cl-row{padding:3px 3px 4px 9px;gap:6px}
-    html[data-device="phone"] #coop-lobby .cl-ch,html[data-device="tablet"] #coop-lobby .cl-ch{font-size:13px}
-    html[data-device="phone"] #coop-lobby .cl-meta,html[data-device="tablet"] #coop-lobby .cl-meta{font-size:10px}
-    html[data-device="phone"] #coop-lobby button,html[data-device="tablet"] #coop-lobby button{padding:0 9px;min-height:44px;font-size:11px}
-    html[data-device="phone"] #coop-lobby .cl-ref,html[data-device="phone"] #coop-lobby .cl-tog,html[data-device="tablet"] #coop-lobby .cl-ref,html[data-device="tablet"] #coop-lobby .cl-tog{min-width:44px;padding:0}
-    html[data-device="phone"] #coop-lobby .cl-empty-act,html[data-device="tablet"] #coop-lobby .cl-empty-act{padding:4px 4px 5px 9px;gap:4px}
-    html[data-device="phone"] #coop-lobby .cl-foot,html[data-device="tablet"] #coop-lobby .cl-foot{padding:4px 4px 5px 5px;gap:4px}
-    @media (max-height:410px){html[data-device="phone"] #coop-lobby .cl-sub,html[data-device="tablet"] #coop-lobby .cl-sub{display:none}}
+    html[data-device="phone"] #coop-lobby .cl-head,html[data-device="tablet"] #coop-lobby .cl-head{padding:4px 5px 4px 8px;gap:5px}
+    html[data-device="phone"] #coop-lobby .cl-list,html[data-device="tablet"] #coop-lobby .cl-list{max-height:92px}
+    html[data-device="phone"] #coop-lobby button,html[data-device="tablet"] #coop-lobby button{padding:0 7px;min-height:30px;font-size:10px}
+    html[data-device="phone"] #coop-lobby .cl-ref,html[data-device="phone"] #coop-lobby .cl-tog,html[data-device="tablet"] #coop-lobby .cl-ref,html[data-device="tablet"] #coop-lobby .cl-tog{min-width:26px;min-height:26px;padding:0}
+    html[data-device="phone"] #coop-lobby.has-games .cl-ref,html[data-device="tablet"] #coop-lobby.has-games .cl-ref{display:none}
+    html[data-device="phone"] #coop-lobby .cl-foot button,html[data-device="tablet"] #coop-lobby .cl-foot button{padding:0 4px;font-size:9px;letter-spacing:0}
 
+    /* Longer words than English: the badge gives its place to the count, buttons share the row and wrap whole. */
+    #coop-lobby.has-games .cl-new{display:none}
+    #coop-lobby .cl-foot,#coop-lobby .cl-empty-act{flex-wrap:wrap}
+    #coop-lobby .cl-foot button,#coop-lobby .cl-foot .cl-quick,#coop-lobby .cl-empty-act button{flex:1 1 auto;padding-left:7px;padding-right:7px;text-align:center}
     #coop-wp{position:fixed;inset:0;pointer-events:none;z-index:19;overflow:hidden;user-select:none;-webkit-user-select:none}
     #coop-wp .cw-m{position:absolute;left:0;top:0;display:none;flex-direction:column;align-items:center;gap:3px;will-change:transform,opacity;
       font:700 11px/1 "Barlow Condensed","Arial Narrow",sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#dfe3dc;
@@ -2531,8 +2582,9 @@
       font:800 12px/1.1 ${MONO};letter-spacing:.06em;padding:3px 7px}
     #coop-wp .cw-m.hint .cw-arrow{border-top-color:#c40000}
     #coop-wp .cw-m.hint.off .cw-arrow{border-top-color:transparent;border-left-color:#c40000}
-    @media (prefers-reduced-motion:reduce){#coop-cap,#coop-hp .ch-fill,#coop-pill,#coop-pill button,#coop-lobby,#coop-lobby button,#coop-lobby .cl-row,#coop-cap input,#coop-cap button{transition:none}
-      #coop-pill button:active,#coop-lobby button:active,#coop-cap button:active{transform:none}}
+    @media (prefers-reduced-motion:reduce){#coop-cap,#coop-hp .ch-fill,#coop-cap input,#coop-cap button{transition:none}
+      #coop-cap button:active{transform:none}}
+    @media (prefers-reduced-motion:reduce){#coop-lobby button{transition:none}#coop-lobby button:active{transform:none}}
   `;
   document.head.appendChild(css);
 
@@ -2544,12 +2596,12 @@
   const capTxt = cap.querySelector('.cc-txt'), capAct = cap.querySelector('.cc-act');
 
   let cheatBadge = null;   // made on first use
-  const CHEAT_SHORT = ['God mode', 'All weapons', 'Ammo', 'Bullet time', 'Noclip'];
+  const CHEAT_SHORT = () => [P('God mode'), P('All weapons'), P('Ammo'), P('Bullet time'), P('Noclip')];
   let lastBadge = '';
   function drawCheats() {
     const m = M(), g = m?._rn_gamestate_addr ? (m._rn_gamestate_addr() >>> 2) : 0;
-    const on = !!g && m.HEAPU32[g + 3] === 3 ? CHEAT_SHORT.filter((_, i) => st.effectiveCheats >> i & 1) : [];   // mode 3 = in a level
-    const text = on.length ? `Cheats: ${on.join(' · ')}` : '';
+    const on = !!g && m.HEAPU32[g + 3] === 3 ? CHEAT_SHORT().filter((_, i) => st.effectiveCheats >> i & 1) : [];   // mode 3 = in a level
+    const text = on.length ? P('Cheats: {list}', { list: on.join(' · ') }) : '';
     if (text === lastBadge) return;
     lastBadge = text;
     if (!cheatBadge) {
@@ -2568,19 +2620,6 @@
   hpBar.innerHTML = `<svg class="ch-sil" viewBox="0 0 28 60" aria-hidden="true"><defs><clipPath id="mp-coop-sil"><path d="${SIL_PATH}"/></clipPath></defs><path d="${SIL_PATH}" fill="rgba(154,160,156,0.54)"/><rect class="ch-pain" x="0" y="60" width="28" height="0" fill="rgba(162,26,18,0.92)" clip-path="url(#mp-coop-sil)"/><path d="${SIL_PATH}" fill="none" stroke="#0d0e0d" stroke-width="1.4" stroke-linejoin="round"/></svg><span class="ch-col"><span class="ch-lbl">PARTNER</span><span class="ch-bar"><i class="ch-fill"></i></span></span>`;
   const hpLbl = hpBar.querySelector('.ch-lbl'), hpFill = hpBar.querySelector('.ch-fill'), hpPain = hpBar.querySelector('.ch-pain');
 
-  const pill = document.createElement('div');
-  pill.id = 'coop-pill';
-  pill.innerHTML = '<span class="cp-ttl"></span><span class="cp-code"></span><span class="cp-st"></span>' +
-    '<button type="button" class="cp-inv"></button>' +
-    '<button type="button" class="cp-ready" style="display:none"></button>' +
-    '<button type="button" class="cp-kick" style="display:none">KICK</button>' +
-    '<button type="button" class="cp-leave"></button>' +
-    '<span class="cp-hint" style="display:none"><span class="cp-hint-t"></span><button type="button" class="cp-start" style="display:none">PLAY CH. 1</button></span>';
-  const pillTtl = pill.querySelector('.cp-ttl'), pillCode = pill.querySelector('.cp-code'), pillSt = pill.querySelector('.cp-st'), pillBtn = pill.querySelector('.cp-inv');
-  const pillReady = pill.querySelector('.cp-ready'), pillKick = pill.querySelector('.cp-kick'), pillLeave = pill.querySelector('.cp-leave');
-  const pillHint = pill.querySelector('.cp-hint'), pillHintT = pill.querySelector('.cp-hint-t'), pillStart = pill.querySelector('.cp-start');
-
-  // Created after pill (divs[3]) so VM harnesses expecting divs[0..2] = cap, hpBar, pill keep exact indices.
   const lobbyEl = document.createElement('div');
   lobbyEl.id = 'coop-lobby';
   lobbyEl.innerHTML = '<div class="cl-head"><span class="cl-new">NEW</span><span class="cl-ttl">CO-OP AVAILABLE</span><span class="cl-cnt">0 OPEN</span>' +
@@ -2602,118 +2641,28 @@
   const wpM = wpRoot.querySelector('.cw-m'), wpLbl = wpRoot.querySelector('.cw-lbl');
   const wpFill = wpRoot.querySelector('.cw-fill'), wpArrow = wpRoot.querySelector('.cw-arrow');
 
-  let pillFeedbackUntil = 0, pillFeedbackText = '', pillFeedbackTimer = 0;
-  let lastPillShow = null, lastPillWait = null, lastPillTtl = null, lastPillCode = '', lastPillSt = '', lastPillBtn = '';
-  let lastPillReadyShow = null, lastPillReadyTxt = '', lastPillReadyOn = null, lastPillKickShow = null, lastPillLeaveTxt = '';
-  let wasLobbyVisible = false, lobbyAnswered = false, lobbyCollapsed = false, lastLobbyShow = null, lastLobbySig = '';
-  let lastPillHint = null;
   let lastHpFill = '', lastPainH = -1, lastHpLbl = '', lastHpLow = null, lastHpDowned = null, lastHpShow = null;
+  let lastHpLeft = '', lastHpBottom = '';
   let lastWpDisplay = '', lastWpOpacity = '', lastWpTransform = '', lastWpClass = '', lastWpArrow = '', lastWpFill = '', lastWpLbl = '';
+  const wpProj = { sx: 0, sy: 0, offscreen: false, angleDeg: 0, rectL: 0, rectT: 0, rectW: 0, rectH: 0 };
   let wpRaf = 0, cachedCanvasEl = null, cachedCanvasRect = null, rectObserver = null;
 
+  let wasLobbyVisible = false, lobbyAnswered = false, lobbyCollapsed = (typeof window !== 'undefined' && (window.MP_DEVICE === 'phone' || window.MP_DEVICE === 'tablet')), lastLobbyShow = null, lastLobbySig = '';
   const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-  function setPillFeedback(txt) {
-    pillFeedbackText = txt;
-    pillFeedbackUntil = performance.now() + 1800;
-    clearTimeout(pillFeedbackTimer);
-    pillFeedbackTimer = setTimeout(() => { pillFeedbackUntil = 0; pillFeedbackText = ''; drawPill(); }, 1850);
-    drawPill();
-  }
-  function wireOverlayIsolation(el) {
-    for (const ev of ['pointerdown', 'mousedown', 'touchstart']) {
-      el.addEventListener(ev, e => { e.stopPropagation(); }, ev === 'touchstart' ? { passive: true } : false);
-    }
-  }
-  wireOverlayIsolation(pill);
-  pill.addEventListener('click', e => { e.stopPropagation(); });
-  for (const btn of [pillBtn, pillReady, pillKick, pillLeave, pillStart]) {
-    btn.addEventListener('pointerdown', e => { e.stopPropagation(); });
-    btn.addEventListener('touchstart', e => { e.stopPropagation(); }, { passive: true });
-  }
-  pillBtn.addEventListener('click', async e => {
-    e.stopPropagation();
-    if (!room) return;
-    const href = inviteHref();
-    try {
-      const nav = typeof navigator !== 'undefined' ? navigator : null;
-      if (isMobile && typeof nav?.share === 'function') {
-        try {
-          await nav.share({ title: `Max Payne Co-op (${room})`, url: href });
-          setPillFeedback('SHARED');
-          return;
-        } catch (err) {
-          if (err?.name === 'AbortError') return;
-        }
-      }
-      if (nav?.clipboard?.writeText) {
-        try {
-          await nav.clipboard.writeText(href);
-          setPillFeedback('COPIED');
-          return;
-        } catch {}
-      }
-      triggerInvite();
-    } finally {
-      pillBtn.blur?.();
-      document.getElementById('screen')?.focus?.();
-    }
-  });
-  pillReady.addEventListener('click', e => {
-    e.stopPropagation();
-    if (st.role === 'client' && st.connected) st.setReady(!st.localReady);
-    pillReady.blur?.();
-    document.getElementById('screen')?.focus?.();
-  });
-  pillKick.addEventListener('click', e => {
-    e.stopPropagation();
-    kickPartner();
-    pillKick.blur?.();
-    document.getElementById('screen')?.focus?.();
-  });
-  pillStart.addEventListener('click', e => {
-    e.stopPropagation();
-    if (st.role !== 'client') jumpChapter('part1_level1');
-    pillStart.blur?.();
-    document.getElementById('screen')?.focus?.();
-  });
-  pillLeave.addEventListener('click', e => {
-    e.stopPropagation();
-    leaveRoom();
-    pillLeave.blur?.();
-    document.getElementById('screen')?.focus?.();
-  });
-
-  wireOverlayIsolation(lobbyEl);
-  const scheduleHoverSpec = e => {
-    const row = e.target?.closest?.('.cl-row');
-    const lv = validLevel(row?.getAttribute?.('data-level') || row?.dataset?.level || '');
-    if (!lv || lv === lastSpecLevel) return;
-    if (hoverSpecTimer && hoverSpecLevel === lv) return;
-    clearTimeout(hoverSpecTimer);
-    hoverSpecLevel = lv;
-    hoverSpecTimer = setTimeout(() => {
-      hoverSpecTimer = 0;
-      hoverSpecLevel = '';
-      maybeSpeculativePrefetch(lv);
-    }, 150);
-  };
-  lobbyList.addEventListener('mouseover', scheduleHoverSpec);
-  lobbyList.addEventListener('focusin', scheduleHoverSpec);
-  lobbyList.addEventListener('mouseleave', () => {
-    if (hoverSpecTimer) { clearTimeout(hoverSpecTimer); hoverSpecTimer = 0; }
-    hoverSpecLevel = '';
-  });
+  for (const t of ['pointerdown', 'mousedown', 'touchstart']) lobbyEl.addEventListener(t, e => e.stopPropagation(), { passive: true });   // not a click in the game
   lobbyEl.addEventListener('click', e => {
     e.stopPropagation();
     const btn = e.target?.closest?.('button');
-    if (!btn) return;
+    if (!btn) {
+      if (lobbyCollapsed && e.target?.closest?.('.cl-head')) { lobbyCollapsed = false; drawLobby(); }
+      return;
+    }
     if (btn.classList.contains('cl-join')) {
       const rm = btn.getAttribute?.('data-room') || btn.dataset?.room || '';
       if (rm) joinRoom(rm);
-    } else if (btn.classList.contains('cl-quick')) {
+    } else if (btn.classList.contains('cl-quick') || btn.classList.contains('cl-host-inline')) {
       quickJoin();
-    } else if (btn.classList.contains('cl-host') || btn.classList.contains('cl-host-inline')) {
+    } else if (btn.classList.contains('cl-host')) {
       openRoom();
     } else if (btn.classList.contains('cl-code-btn')) {
       openCodeBar();
@@ -2774,26 +2723,26 @@
     if (!isMobile && nav?.clipboard?.writeText) {
       try {
         await nav.clipboard.writeText(href);
-        showCaption(`INVITE COPIED · ${room}`, 3200, false, true);
+        showCaption(P('INVITE COPIED · {room}', { room }), 3200, false, true);
         return;
       } catch { /* Safari async gesture restriction: fall through to 1-tap caption bar */ }
     }
     clearTimeout(captionTimer);
     captionInteractive = true;
     cap.classList.remove('danger');
-    capTxt.textContent = `GAME ${room}`;
-    capAct.innerHTML = '<button type=button class=cc-copy>Copy Link</button>' +
-      (typeof nav?.share === 'function' ? '<button type=button class=cc-share>Share</button>' : '') +
-      '<button type=button class=cc-x aria-label="Close">×</button>';
+    capTxt.textContent = P('GAME {room}', { room });
+    capAct.innerHTML = `<button type=button class=cc-copy>${escHtml(P('link'))}</button>` +
+      (typeof nav?.share === 'function' ? `<button type=button class=cc-share>${escHtml(P('Share'))}</button>` : '') +
+      `<button type=button class=cc-x aria-label="${escHtml(P('close'))}">×</button>`;
     cap.setAttribute('data-interactive', '');
     cap.setAttribute('data-show', '');
     capAct.querySelector('.cc-copy').onclick = async () => {
-      try { await nav.clipboard.writeText(href); hideCaption(); showCaption(`INVITE COPIED · ${room}`, 3200, false, true); }
-      catch { hideCaption(); showCaption(`GAME ${room}`, 6000, false, true); }
+      try { await nav.clipboard.writeText(href); hideCaption(); showCaption(P('INVITE COPIED · {room}', { room }), 3200, false, true); }
+      catch { hideCaption(); showCaption(P('GAME {room}', { room }), 6000, false, true); }
     };
     const sh = capAct.querySelector('.cc-share');
     if (sh) sh.onclick = async () => {
-      try { await nav.share({ title: `Max Payne Co-op (${room})`, url: href }); hideCaption(); showCaption('INVITE SENT', 3200, false, true); }
+      try { await nav.share({ title: `Max Payne Co-op (${room})`, url: href }); hideCaption(); showCaption(P('INVITE SENT'), 3200, false, true); }
       catch { hideCaption(); }
     };
     capAct.querySelector('.cc-x').onclick = hideCaption;
@@ -2802,10 +2751,10 @@
     clearTimeout(captionTimer);
     captionInteractive = true;
     cap.classList.remove('danger');
-    capTxt.textContent = 'JOIN GAME';
+    capTxt.textContent = P('JOIN GAME');
     capAct.innerHTML = '<form style="display:flex;gap:6px;align-items:center">' +
-      '<input name=code maxlength=256 autocomplete=off autocapitalize=characters spellcheck=false placeholder="GAME CODE OR LINK" aria-label="Game code">' +
-      '<button type=submit>Join</button><button type=button class=cc-x aria-label="Close">×</button></form>';
+      `<input name=code maxlength=256 autocomplete=off autocapitalize=characters spellcheck=false placeholder="${escHtml(P('GAME CODE OR LINK'))}" aria-label="${escHtml(P('Game code'))}">` +
+      `<button type=submit>${escHtml(P('JOIN'))}</button><button type=button class=cc-x aria-label="${escHtml(P('close'))}">×</button></form>`;
     cap.setAttribute('data-interactive', '');
     cap.setAttribute('data-show', '');
     const inp = capAct.querySelector('input');
@@ -2833,69 +2782,7 @@
       typeof bootEl.getBoundingClientRect === 'function' && bootEl.getBoundingClientRect().height > 0);
   }
 
-  function drawPill() {
-    const bootVis = isBootVisible();
-    const show = !!room && st.linkState !== LINK_STATE.OFF && inGameMenu() && !bootVis;
-    if (!show) {
-      if (lastPillShow !== false) { pill.removeAttribute('data-show'); lastPillShow = false; }
-      return;
-    }
-    let pSt;
-    if (st.linkState === LINK_STATE.CONNECTING) pSt = 'LINKING';
-    else if (!st.connected) pSt = st.role === 'client' ? 'HOST LEFT' : '1/2 OPEN';
-    else if (st.linkState === LINK_STATE.FOLLOW_PENDING || st.linkState === LINK_STATE.FOLLOW_INFLIGHT) pSt = 'SYNCING';
-    else if (st.linkState === LINK_STATE.SYNCING && (st.engineState === 3 || (!inGameMenu() && (st.peerLevel || st.level)))) pSt = 'SYNCING';
-    else pSt = (st.role === 'host' ? st.peerReady : st.localReady) ? '2/2 READY' : '2/2';
-    const isWait = !st.connected;
-    if (lastPillWait !== isWait) { pill.classList.toggle('wait', isWait); lastPillWait = isWait; }
-    // The title: where this game is. In a chapter its part and chapter; a client at the menu follows the host's; otherwise the host still has to pick one.
-    const ttlLv = currentLiveLevel() || (st.role === 'client' ? validLevel(st.peerLevel) : '');
-    const ttl = ttlLv ? chapterFull(ttlLv) : st.role === 'client' ? 'WAITING FOR THE HOST' : 'PICK A CHAPTER';
-    if (lastPillTtl !== ttl) { pillTtl.textContent = ttl; lastPillTtl = ttl; }
-    if (lastPillCode !== room) { pillCode.textContent = room; lastPillCode = room; }
-    if (lastPillSt !== pSt) { pillSt.textContent = pSt; lastPillSt = pSt; }
-    const nav = typeof navigator !== 'undefined' ? navigator : null;
-    const baseBtn = (isMobile && typeof nav?.share === 'function') ? 'SHARE' : 'INVITE';
-    const btnTxt = (pillFeedbackText && performance.now() < pillFeedbackUntil) ? pillFeedbackText : baseBtn;
-    if (lastPillBtn !== btnTxt) { pillBtn.textContent = btnTxt; lastPillBtn = btnTxt; }
-
-    const showReady = st.role === 'client' && st.connected && !currentLiveLevel();
-    const readyTxt = st.localReady ? 'UNREADY' : 'READY';
-    if (lastPillReadyShow !== showReady) { pillReady.style.display = showReady ? '' : 'none'; lastPillReadyShow = showReady; }
-    if (showReady && lastPillReadyTxt !== readyTxt) { pillReady.textContent = readyTxt; lastPillReadyTxt = readyTxt; }
-    if (lastPillReadyOn !== !!st.localReady) { pillReady.classList.toggle('on', !!st.localReady); lastPillReadyOn = !!st.localReady; }
-
-    const showKick = st.role === 'host' && st.connected;
-    if (lastPillKickShow !== showKick) { pillKick.style.display = showKick ? '' : 'none'; lastPillKickShow = showKick; }
-
-    const leaveTxt = st.role === 'host' ? 'END' : 'LEAVE';
-    if (lastPillLeaveTxt !== leaveTxt) { pillLeave.textContent = leaveTxt; lastPillLeaveTxt = leaveTxt; }
-
-    // Guidance row: only on the main menu before any chapter runs; the pause menu inside a chapter stays clean.
-    let hint = '', hintStart = false;
-    if (!currentLiveLevel() && st.linkState !== LINK_STATE.CONNECTING) {
-      if (st.role === 'host') {
-        hint = st.connected
-          ? (st.peerReady ? 'Partner ready · pick Chapters or New Game' : 'Partner joined · waiting for Ready')
-          : 'Send code to partner · pick Chapters or New Game';
-        hintStart = !st.connected || !!st.peerReady;
-      } else if (st.role === 'client' && st.connected) {
-        hint = 'Connected · mark Ready or pick a chapter to suggest';
-      }
-    }
-    const hintSig = `${hint}|${hintStart ? 1 : 0}`;
-    if (lastPillHint !== hintSig) {
-      lastPillHint = hintSig;
-      pillHint.style.display = hint ? '' : 'none';
-      pillHintT.textContent = hint;
-      pillStart.style.display = hintStart ? '' : 'none';
-    }
-
-    if (lastPillShow !== true) { pill.setAttribute('data-show', ''); lastPillShow = true; }
-  }
-
   function drawLobby() {
-    updateMenuEnteredAt();
     const bootVis = isBootVisible();
     const show = !room && st.linkState === LINK_STATE.OFF && inGameMenu() && !bootVis;
     if (!show) {
@@ -2915,13 +2802,15 @@
     const list = st.lobbies.slice(0, MB_MAX_LOBBIES);
     const hasGames = list.length > 0;
     const collapsed = lobbyCollapsed;
-    const sig = `${hasGames ? 1 : 0}|${collapsed ? 1 : 0}|${lobbyAnswered ? 1 : 0}|${list.map(x => `${x.room}:${x.level || ''}:${x.inGame ? 1 : 0}:${x.shareCheats ? 1 : 0}`).join(';')}`;
+    const sig = `${hasGames ? 1 : 0}|${collapsed ? 1 : 0}|${lobbyAnswered ? 1 : 0}|${st.online}|${window.MP_MENU ? 1 : 0}|${list.map(x => `${x.room}:${x.level || ''}:${x.inGame ? 1 : 0}:${x.shareCheats ? 1 : 0}`).join(';')}`;
     if (sig !== lastLobbySig) {
       lastLobbySig = sig;
       lobbyEl.classList.toggle('has-games', hasGames);
       lobbyEl.classList.toggle('collapsed', collapsed);
-      lobbyCnt.textContent = hasGames ? `${list.length} OPEN` : '0 OPEN';
-      lobbySub.textContent = hasGames ? 'Open public games · jump in' : lobbyAnswered ? 'No open games · open yours' : 'Looking for open games…';
+      for (const [sel, s] of [['.cl-new', 'NEW'], ['.cl-ttl', 'CO-OP AVAILABLE'], ['.cl-host-inline', 'QUICK JOIN'], ['.cl-host', 'OPEN CO-OP'], ['.cl-quick', 'QUICK JOIN'],
+        ['.cl-empty-act .cl-code-btn', 'JOIN CODE'], ['.cl-foot .cl-code-btn', 'CODE']]) { const el = lobbyEl.querySelector(sel); if (el) el.textContent = L(s); }
+      lobbyCnt.textContent = [hasGames && L('{n} OPEN', { n: list.length }), st.online > 1 && L('{n} ONLINE', { n: st.online })].filter(Boolean).join(' · ');
+      lobbySub.textContent = hasGames ? L('Open public games - jump in') : L(lobbyAnswered ? 'Play with someone right now' : 'Looking for open games...');
       lobbyEmptyAct.style.display = (!hasGames && !collapsed) ? '' : 'none';
       lobbyRef.style.display = collapsed ? 'none' : '';
       lobbyTog.textContent = collapsed ? '+' : '−';
@@ -2930,31 +2819,29 @@
       lobbyBody.style.display = (hasGames && !collapsed) ? '' : 'none';
       if (hasGames && !collapsed) {
         lobbyList.innerHTML = list.map(item => {
-          const ch = item.level ? chapterFull(item.level) : 'NO CHAPTER YET';
-          const meta = (item.inGame ? 'PLAYING' : 'IN MENU') + (item.shareCheats ? ' · CHEATS' : '');
-          return `<div class="cl-row${item.inGame ? ' live' : ''}" data-level="${escHtml(item.level || '')}"><span class="cl-info"><span class="cl-ch">${escHtml(ch)}</span><span class="cl-meta">${escHtml(meta)}</span></span><button type="button" class="cl-join" data-room="${escHtml(item.room)}" aria-label="Join ${escHtml(ch)}">JOIN</button></div>`;
+          const ch = item.level ? menuChapter(item.level) : L('Open Lobby');
+          const meta = L(item.inGame ? 'Playing' : 'In Menu') + (item.shareCheats ? ' · ' + L('Cheats') : '');
+          return `<div class="cl-row${item.inGame ? ' live' : ''}" data-level="${escHtml(item.level || '')}"><span class="cl-info"><span class="cl-ch">${escHtml(ch)}</span><span class="cl-meta">${escHtml(meta)}</span></span><button type="button" class="cl-join" data-room="${escHtml(item.room)}" aria-label="Join ${escHtml(ch)}">${escHtml(L('JOIN'))}</button></div>`;
         }).join('');
       } else {
         lobbyList.innerHTML = '';
       }
     }
     if (lastLobbyShow !== true) { lobbyEl.setAttribute('data-show', ''); lastLobbyShow = true; }
-    maybeSpeculativePrefetch();
   }
 
   function draw() {
     prevMenuVis = inGameMenu();
+    beatOnline();
+    quickMeet();
     drawCheats();
+    drawLobby();
     if (!room) {
       if (lastHpShow !== false) { hpBar.removeAttribute('data-show'); lastHpShow = false; }
-      drawPill();
-      drawLobby();
       syncWpLoop();
       return;
     }
     transition('REFRESH');
-    drawPill();
-    drawLobby();
     const active = st.linkState === LINK_STATE.ACTIVE;
     const maxHp = playerMaxHp(st.peerDifficulty >= 0 ? st.peerDifficulty : st.localDifficulty);
     st.peerMaxHp = Math.round(maxHp);
@@ -2974,10 +2861,10 @@
         lastPainH = painH;
       }
     }
-    const wantLbl = peerDown ? 'PARTNER DOWN · HOLD USE' : 'PARTNER';
+    const wantLbl = peerDown ? P('PARTNER DOWN · HOLD USE') : P('PARTNER');
     if (lastHpLbl !== wantLbl) { hpLbl.textContent = wantLbl; lastHpLbl = wantLbl; }
     if (peerDown && !wasPeerDown) {
-      showCaption('PARTNER DOWN · HOLD USE NEXT TO THEM', 4000, true);
+      showCaption(P('PARTNER DOWN · HOLD USE NEXT TO THEM'), 4000, true);
       hpBar.classList.add('flash');
       setTimeout(() => hpBar.classList.remove('flash'), 200);
     }
@@ -2993,7 +2880,7 @@
       downSince ||= performance.now();
       const left = Math.max(0, 30 - Math.floor((performance.now() - downSince) / 1000));
       if (!captionInteractive) {
-        const downTxt = `DOWN · BACK UP IN ${left}S`;
+        const downTxt = P('DOWN · BACK UP IN {s}S', { s: left });
         if (capTxt.textContent !== downTxt) capTxt.textContent = downTxt;
         if (!cap.classList.contains('danger')) cap.classList.add('danger');
         if (!cap.hasAttribute('data-show')) cap.setAttribute('data-show', '');
@@ -3007,7 +2894,7 @@
     if (localAfkCountdownEnd > 0 && !captionInteractive) {
       const left = Math.ceil((localAfkCountdownEnd - performance.now()) / 1000);
       if (left > 0) {
-        const afkTxt = `MOVE TO STAY · ${left}S`;
+        const afkTxt = P('MOVE TO STAY · {s}S', { s: left });
         if (capTxt.textContent !== afkTxt) capTxt.textContent = afkTxt;
         if (!cap.hasAttribute('data-show')) cap.setAttribute('data-show', '');
       } else {
@@ -3043,8 +2930,7 @@
 
   // A point in the camera room's frame (host/coop.c cam_view) -> page pixels, clamped to the frame edge with the arrow angle
   // when it is off screen. Shared by the partner marker and web/hint.js; null without a 3D camera.
-  function projectMarker(px, py, pz) {
-    if (!readCam()) return null;
+  function projectMarkerFromCam(out, px, py, pz) {
     const vcx = px * camV[0] + py * camV[4] + pz * camV[8] + camV[12];
     const vcy = px * camV[1] + py * camV[5] + pz * camV[9] + camV[13];
     const vcz = px * camV[2] + py * camV[6] + pz * camV[10] + camV[14];
@@ -3101,7 +2987,13 @@
       angleDeg = Math.atan2(dy, dx) * (180 / Math.PI);
     }
 
-    return { sx, sy, offscreen, angleDeg, rectL, rectT, rectW, rectH };
+    out.sx = sx; out.sy = sy; out.offscreen = offscreen; out.angleDeg = angleDeg;
+    out.rectL = rectL; out.rectT = rectT; out.rectW = rectW; out.rectH = rectH;
+    return out;
+  }
+  function projectMarker(px, py, pz) {
+    if (!readCam()) return null;
+    return projectMarkerFromCam({}, px, py, pz);
   }
 
   function hideWaypoint() {
@@ -3128,8 +3020,7 @@
     }
     if (!hasPos) { hideWaypoint(); return; }
 
-    const pr = projectMarker(px, py + 1.85, pz);
-    if (!pr) { hideWaypoint(); return; }
+    const pr = projectMarkerFromCam(wpProj, px, py + 1.85, pz);
     // Anchor desktop partner HUD inside Max Payne's own 4:3 HUD space just right of the Bullet Time hourglass + painkiller icon
     // so it NEVER collides with Max's silhouette on 4:3, 16:10, 16:9, or ultrawide viewports.
     if (!isMobile && pr.rectW > 0 && pr.rectH > 0) {
@@ -3137,8 +3028,8 @@
       const innerL = pr.rectL + (pr.rectW - innerW) * 0.5;
       const wantL = `${Math.round(innerL + innerW * 0.165)}px`;
       const wantB = `${Math.max(12, Math.round((window.innerHeight || pr.rectH) - (pr.rectT + pr.rectH)) + 12)}px`;
-      if (hpBar.style.left !== wantL) hpBar.style.left = wantL;
-      if (hpBar.style.bottom !== wantB) hpBar.style.bottom = wantB;
+      if (lastHpLeft !== wantL) { hpBar.style.left = wantL; lastHpLeft = wantL; }
+      if (lastHpBottom !== wantB) { hpBar.style.bottom = wantB; lastHpBottom = wantB; }
     }
     const { sx, sy, offscreen, angleDeg } = pr;
 
@@ -3176,7 +3067,7 @@
     if (lastWpArrow !== arrowXform) { wpArrow.style.transform = arrowXform; lastWpArrow = arrowXform; }
     const fillXform = `scaleX(${Math.round(hpFrac * 100) / 100})`;
     if (lastWpFill !== fillXform) { wpFill.style.transform = fillXform; lastWpFill = fillXform; }
-    const lblTxt = downed ? `REVIVE · HOLD USE · ${distRound}M` : (distM > 10 ? `PARTNER · ${distRound}M` : 'PARTNER');
+    const lblTxt = downed ? P('REVIVE · HOLD USE · {m}M', { m: distRound }) : (distM > 10 ? P('PARTNER · {m}M', { m: distRound }) : P('PARTNER'));
     if (lastWpLbl !== lblTxt) { wpLbl.textContent = lblTxt; lastWpLbl = lblTxt; }
   }
 
@@ -3234,9 +3125,8 @@
   const add = () => {
     document.body.appendChild(cap);
     document.body.appendChild(hpBar);
-    document.body.appendChild(wpRoot);
-    document.body.appendChild(pill);
     document.body.appendChild(lobbyEl);
+    document.body.appendChild(wpRoot);
     bindCanvasObserver();
     addEventListener?.('resize', refreshCanvasRect, { passive: true });
     if (typeof screen !== 'undefined') screen?.orientation?.addEventListener?.('change', refreshCanvasRect, { passive: true });

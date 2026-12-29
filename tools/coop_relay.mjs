@@ -23,7 +23,7 @@ const JSON_HDRS = {
   'cross-origin-resource-policy': 'cross-origin',
 };
 
-const DEFAULT_LOBBY = () => ({ isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false });
+const DEFAULT_LOBBY = () => ({ isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false, quick: false });
 
 function frame(op, payload) {
   const n = payload.length, h = n < 126 ? 2 : n < 65536 ? 4 : 10, b = Buffer.allocUnsafe(h + n);
@@ -91,6 +91,7 @@ class Peer {
   }
 }
 
+const ONLINE_TTL_MS = 150000, MAX_ONLINE = 5000;
 export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs = 0, dropPct = 0, impairRoom = '' } = {}) {
   delayMs = Math.max(0, Number(delayMs) || 0);
   jitterMs = Math.max(0, Number(jitterMs) || 0);
@@ -100,6 +101,14 @@ export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs =
   const impairStats = { forwarded: 0, delayed: 0, dropped: 0 };
   const sockets = new Set();
   const say = s => { if (!quiet) console.log(`[relay] ${s}`); };
+
+  const seen = new Map(); // page id -> last beat (same rules as CoopDirectory.presence in tools/coop/worker.js)
+  const presence = id => {
+    const now = Date.now();
+    for (const [k, at] of seen) if (now - at > ONLINE_TTL_MS) seen.delete(k);
+    if (/^[\w-]{8,32}$/.test(id) && (seen.has(id) || seen.size < MAX_ONLINE)) seen.set(id, now);
+    return seen.size;
+  };
 
   const publicLobbies = () => {
     const out = [];
@@ -113,6 +122,8 @@ export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs =
           shareCheats: r.lobby.shareCheats,
           peers: r.peers.size,
           inGame: !!r.level,
+          quick: !!r.lobby.quick,
+          since: r.since,
           updatedAt: r.updatedAt,
         });
       }
@@ -129,7 +140,7 @@ export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs =
     }
     if (req.url === '/ws/lobbies' || req.url.startsWith('/ws/lobbies?')) {
       res.writeHead(200, JSON_HDRS);
-      return res.end(JSON.stringify({ ok: true, lobbies: publicLobbies() }));
+      return res.end(JSON.stringify({ ok: true, lobbies: publicLobbies(), online: presence(new URL(req.url, 'http://x').searchParams.get('p') || '') }));
     }
     res.writeHead(404); res.end('coop relay: /ws/<room>, /ws/lobbies, or /health\n');
   });
@@ -183,6 +194,7 @@ export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs =
 
     if (role === 'host') {
       room.epoch += 1;
+      room.since = Date.now();
       room.level = '';
       room.levelEpoch = 0;
       room.lobby = DEFAULT_LOBBY();
@@ -264,6 +276,7 @@ export function startRelay(port = 5189, { quiet = false, delayMs = 0, jitterMs =
           } else if (t === 'lobby') {
             if (role !== 'host') return;
             if (typeof o.isPublic === 'boolean') room.lobby.isPublic = o.isPublic;
+            if (typeof o.quick === 'boolean') room.lobby.quick = o.quick;
             if (typeof o.afkKick === 'boolean') room.lobby.afkKick = o.afkKick;
             if (typeof o.shareCheats === 'boolean') room.lobby.shareCheats = o.shareCheats;
             if (Number.isInteger(o.hostCheats) && o.hostCheats >= 0 && o.hostCheats <= 31) room.lobby.hostCheats = o.hostCheats;

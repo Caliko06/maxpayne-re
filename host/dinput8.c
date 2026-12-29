@@ -1,6 +1,7 @@
 // dinput8: DirectInput8Create and the keyboard and mouse devices, as documented by Microsoft (DirectX 9).
 // The PC has one keyboard and one mouse, no game controllers. host/input.c delivers their events.
 #include "host.h"
+#include "moment.h"
 
 #define DI_OK 0u
 #define DIERR_INVALIDPARAM 0x80070057u
@@ -443,9 +444,11 @@ static int nsaved = -1;
 static void load_saved(void) {
     if (nsaved >= 0) return;
     nsaved = 0;
-    static char text[64 << 10];
-    int n = layer_load(USER_MAPS, (uint8_t *)text, sizeof text - 1);
-    if (n <= 0) return;
+    enum { TEXT_SZ = 64 << 10 };
+    char *text = malloc(TEXT_SZ);
+    if (!text) return;
+    int n = layer_load(USER_MAPS, (uint8_t *)text, TEXT_SZ - 1);
+    if (n <= 0) { free(text); return; }
     text[n] = 0;
     for (char *l = text; *l && nsaved < 1024;) {
         Saved s;
@@ -458,6 +461,7 @@ static void load_saved(void) {
         if (!e) break;
         l = e + 1;
     }
+    free(text);
 }
 static void save_map(Ctx *c, uint32_t af, int kind) {
     load_saved();
@@ -471,13 +475,16 @@ static void save_map(Ctx *c, uint32_t af, int kind) {
             saved[nsaved].sem = ld(c, a + 4, 4);
             saved[nsaved++].obj = ld(c, a + 32, 4);
         }
-    static char text[64 << 10];
+    enum { TEXT_SZ = 64 << 10 };
+    char *text = malloc(TEXT_SZ);
+    if (!text) return;
     int len = 0;
-    for (int j = 0; j < nsaved && len < (int)sizeof text - 80; j++) {
+    for (int j = 0; j < nsaved && len < TEXT_SZ - 80; j++) {
         for (int b = 0; b < 16; b++) len += snprintf(text + len, 3, "%02x", saved[j].guid[b]);
         len += snprintf(text + len, 40, " %x %x\n", saved[j].sem, saved[j].obj);
     }
     if (layer_store(USER_MAPS, (const uint8_t *)text, len)) rn_log("dinput8: cannot write save/" USER_MAPS);
+    free(text);
 }
 
 static uint32_t IDirectInputDevice8A_BuildActionMap(Ctx *c) {
@@ -601,7 +608,44 @@ static void push(Obj *o, uint32_t ofs, uint32_t data, uint32_t app) {
     TR("push %s ofs %u data %x (buffer %u, queued %u)", o->kind == KEYBOARD ? "keyboard" : "mouse", ofs, data, o->buffer, o->ev_tail - o->ev_head);
     if (!o->buffer) return;
     if (o->ev_tail - o->ev_head >= o->buffer || o->ev_tail - o->ev_head >= MAXEV) { o->overflow = 1; return; }
-    o->ev[o->ev_tail++ % MAXEV] = (Event){ofs, data, (uint32_t)(now_us() / 1000), ++seq, app};
+    o->ev[o->ev_tail++ % MAXEV] = (Event){ofs, data, (uint32_t)(guest_us() / 1000), ++seq, app};
+}
+// host/moment.c: the devices as the saved game had them, with the buttons as they are now and no old events.
+void dinput8_moment(int op) {
+    static Obj *sv; static int n;
+    if (op == MOM_SAVE) {
+        if (!sv) sv = malloc(sizeof objs);
+        if (!sv) return;
+        memcpy(sv, objs, sizeof objs); n = nobjs; return;
+    }
+    if (!sv) return;
+    for (int k = 0; k < n; k++) {
+        uint8_t now[8]; memcpy(now, objs[k].buttons, sizeof now);
+        objs[k] = sv[k];
+        objs[k].ev_head = objs[k].ev_tail = 0; objs[k].overflow = 0; memset(objs[k].axis, 0, sizeof objs[k].axis);
+        memcpy(objs[k].buttons, now, sizeof now);
+        if (objs[k].iface == I_DEV && objs[k].kind == MOUSE)
+            for (int b = 0; b < 8; b++) if (now[b] != sv[k].buttons[b])
+                for (int j = 0; j < objs[k].nf; j++) if (objs[k].f[j].what == 0x100u + (unsigned)b) push(&objs[k], objs[k].f[j].ofs, now[b], 0);
+    }
+    nobjs = n;
+    mouse_hold();
+}
+int dinput8_born(Ctx *c) {
+    (void)c;
+    SNAP(vtables); SNAP(objs); SNAP(nobjs);
+    if (rn_born_load) {
+        for (int k = 0; k < nobjs; k++) {
+            Obj *o = &objs[k];
+            o->ev_head = o->ev_tail = 0; o->overflow = 0; memset(o->axis, 0, sizeof o->axis);
+            for (int b = 0; b < 8; b++) if (o->buttons[b]) {
+                o->buttons[b] = 0;
+                for (int j = 0; o->iface == I_DEV && o->kind == MOUSE && j < o->nf; j++) if (o->f[j].what == 0x100u + (unsigned)b) push(o, o->f[j].ofs, 0, 0);
+            }
+        }
+        mouse_hold();
+    }
+    return 0;
 }
 void dinput8_key(uint8_t dik, int down) {
     for (int k = 0; k < nobjs; k++) {

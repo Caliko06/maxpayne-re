@@ -5,11 +5,14 @@
 // XHR (allowed in its worker), through a read-ahead buffer, so only what the game opens is fetched.
 #include <ctype.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "host.h"
 #include "silent_music.inc"
 #include "menu_patch.inc"
+#include "menulang.h"
+#include "moment.h"
 #ifdef __EMSCRIPTEN__
 #include <pthread.h>
 static void level_prefetch_start(void);
@@ -61,78 +64,91 @@ static int read_exact(int fd, uint64_t off, uint8_t *buf, size_t n) {
     return 0;
 }
 
-// Synthesize loose data/menu/menu.txt in memory from the user's own x_data.ras + menu_patch.inc.
-// R_File::load (0x10011e20) tries loose fopen before *.RAS, so this overrides x_data's menu.txt with zero
-// CDN/edge-cache mismatch (versioned by maxpayne.wasm / RN_V) and works identically on web, OPFS, and native.
-static int virtual_menu_ensure(void) {
-    if (virtual_menu_state != 0) return virtual_menu_state > 0 ? 0 : -1;
-    virtual_menu_state = -1;
-    int fd = gf_open("C:/MaxPayne/x_data.ras");
-    if (fd < 0) { rn_log("files: virtual menu skipped (x_data.ras open=%d)", fd); virtual_menu_state = 0; return -1; }
-    uint8_t hdr[0x2c];
-    if (read_exact(fd, 0, hdr, sizeof hdr) < 0 || memcmp(hdr, "RAS\0", 4) != 0) { gf_close(fd); return -1; }
+// One stored file of an archive, whole, in memory (malloc'd, a 0 after its last byte); NULL if it is not there. dir: "\\data\\menu\\";
+// dir_at: its index if the directory scan misses it (-1: none).
+static uint8_t *ras_file(const char *arc, const char *dir, int32_t dir_at, const char *name, uint32_t *size, int *no_archive) {
+    int fd = gf_open(arc);
+    if (no_archive) *no_archive = fd < 0;
+    if (fd < 0) return NULL;
+    uint8_t hdr[0x2c], *ft = NULL, *dt = NULL, *out = NULL;
+    if (read_exact(fd, 0, hdr, sizeof hdr) < 0 || memcmp(hdr, "RAS\0", 4) != 0) goto done;
     int32_t seed = (int32_t)u32le(hdr + 4);
     ras_decrypt(hdr + 8, 0x24, seed);
     uint32_t nfiles = u32le(hdr + 8), ndirs = u32le(hdr + 12), ftsize = u32le(hdr + 16), dtsize = u32le(hdr + 20);
-    if (!nfiles || !ftsize || ftsize > (16u << 20) || dtsize > (16u << 20)) { gf_close(fd); return -1; }
-    uint8_t *ft = malloc(ftsize), *dt = dtsize ? malloc(dtsize) : NULL;
-    if (!ft || (dtsize && !dt)) { free(ft); free(dt); gf_close(fd); return -1; }
-    if (read_exact(fd, 0x2c, ft, ftsize) < 0 || (dtsize && read_exact(fd, (uint64_t)0x2c + ftsize, dt, dtsize) < 0)) {
-        free(ft); free(dt); gf_close(fd); return -1;
-    }
+    if (!nfiles || !ftsize || ftsize > (16u << 20) || dtsize > (16u << 20)) goto done;
+    ft = malloc(ftsize);
+    dt = dtsize ? malloc(dtsize) : NULL;
+    if (!ft || (dtsize && !dt)) goto done;
+    if (read_exact(fd, 0x2c, ft, ftsize) < 0 || (dtsize && read_exact(fd, (uint64_t)0x2c + ftsize, dt, dtsize) < 0)) goto done;
     ras_decrypt(ft, ftsize, seed);
-    if (dt) ras_decrypt(dt, dtsize, seed);
-    // Find \data\menu\ directory index dynamically (falls back to 349 if dt scan misses; supports localized archives too).
-    int32_t menu_dir = 349;
     if (dt) {
+        ras_decrypt(dt, dtsize, seed);
         size_t dp = 0;
         for (uint32_t d = 0; d < ndirs && dp < dtsize; d++) {
             uint8_t *nul = memchr(dt + dp, 0, dtsize - dp);
             if (!nul) break;
-            if (!strcasecmp((const char *)(dt + dp), "\\data\\menu\\")) { menu_dir = (int32_t)d; break; }
+            if (!strcasecmp((const char *)(dt + dp), dir)) { dir_at = (int32_t)d; break; }
             dp = (size_t)(nul - dt) + 17;
         }
-        free(dt);
     }
-    uint64_t base = (uint64_t)0x2c + ftsize + dtsize, rel = 0, menu_off = 0;
-    uint32_t menu_sz = 0, menu_method = 0;
+    uint64_t at = (uint64_t)0x2c + ftsize + dtsize;
     size_t p = 0;
     for (uint32_t i = 0; i < nfiles && p < ftsize; i++) {
         uint8_t *nul = memchr(ft + p, 0, ftsize - p);
         if (!nul) break;
         size_t e = (size_t)(nul - ft);
         if (e + 0x29 > ftsize) break;
-        uint32_t orig = u32le(ft + e + 1), stored = u32le(ft + e + 5), dir = u32le(ft + e + 13), method = u32le(ft + e + 21);
-        if (!strcasecmp((const char *)(ft + p), "menu.txt") && (int32_t)dir == menu_dir) {
-            menu_off = base + rel;
-            menu_sz = orig;
-            menu_method = method;
+        uint32_t orig = u32le(ft + e + 1), stored = u32le(ft + e + 5), in = u32le(ft + e + 13), method = u32le(ft + e + 21);
+        if ((int32_t)in == dir_at && !strcasecmp((const char *)(ft + p), name)) {
+            if (!orig || method != 3 || orig > (1u << 20)) {
+                rn_log("files: %s in %s: size %u method %u not read", name, arc, orig, method);
+                break;
+            }
+            out = malloc(orig + 1);
+            if (out && read_exact(fd, at, out, orig) < 0) { free(out); out = NULL; }
+            if (out) { out[orig] = 0; *size = orig; }
             break;
         }
-        rel += stored;
+        at += stored;
         p = e + 0x29;
     }
+done:
     free(ft);
-    if (!menu_sz || menu_method != 3 || menu_sz > (1u << 20)) {
-        rn_log("files: virtual menu skipped (menu.txt dir=%d sz=%u method=%u)", menu_dir, menu_sz, menu_method);
-        gf_close(fd);
+    free(dt);
+    gf_close(fd);
+    return out;
+}
+
+// Synthesize loose data/menu/menu.txt in memory from the user's own x_data.ras + menu_patch.inc.
+// R_File::load (0x10011e20) tries loose fopen before *.RAS, so this overrides x_data's menu.txt with zero
+// CDN/edge-cache mismatch (versioned by maxpayne.wasm / RN_V) and works identically on web, OPFS, and native.
+static int virtual_menu_ensure(void) {
+    if (virtual_menu_state != 0) return virtual_menu_state > 0 ? 0 : -1;
+    virtual_menu_state = -1;
+    uint32_t menu_sz = 0;
+    int no_archive = 0;
+    char *orig = (char *)ras_file("C:/MaxPayne/x_data.ras", "\\data\\menu\\", 349, "menu.txt", &menu_sz, &no_archive);
+    if (!orig) {
+        rn_log("files: virtual menu skipped (%s)", no_archive ? "x_data.ras not open" : "no menu.txt in x_data.ras");
+        if (no_archive) virtual_menu_state = 0;
         return -1;
     }
-    char *orig = malloc(menu_sz + 1);
-    if (!orig) { gf_close(fd); return -1; }
-    if (read_exact(fd, menu_off, (uint8_t *)orig, menu_sz) < 0) { free(orig); gf_close(fd); return -1; }
-    gf_close(fd);
-    orig[menu_sz] = 0;
 
     // Same transforms and order as tools/ras.py cheats_menu(): menu center (header), difficulties unlocked (OnInit),
-    // Chapters before Load Game, Co-op + Cheats before Credits. A missing center line only keeps the retail value.
+    // Chapters before Load Game, Subtitles on Options > Sound, Co-op + Cheats entry before Credits, then hidden Cheats pages at the end of Root.
     const char *p_off = strstr(orig, MENU_PATCH_OFFSET_OLD);
     const char *p_on = strstr(orig, MENU_PATCH_ONINIT_ANCHOR);
     const char *p_ch = strstr(orig, MENU_PATCH_CHAPTERS_ANCHOR);
+    const char *p_sub = strstr(orig, MENU_PATCH_SUBS_ANCHOR);
+    const char *p_lng = strstr(orig, MENU_PATCH_LANG_ANCHOR);
     const char *p_cr = strstr(orig, MENU_PATCH_ANCHOR);
+    const char *p_end = strstr(orig, MENU_PATCH_END_ANCHOR);
     size_t off_old_len = sizeof(MENU_PATCH_OFFSET_OLD) - 1, off_new_len = sizeof(MENU_PATCH_OFFSET_NEW) - 1;
     size_t on_anchor_len = sizeof(MENU_PATCH_ONINIT_ANCHOR) - 1;
-    if (!p_on || !p_ch || !p_cr || p_on + on_anchor_len > p_ch || p_ch > p_cr) {
+    size_t sub_anchor_len = sizeof(MENU_PATCH_SUBS_ANCHOR) - 1;
+    size_t lng_head_len = sizeof(MENU_PATCH_LANG_HEAD) - 1;
+    if (!p_on || !p_ch || !p_sub || !p_lng || !p_cr || !p_end || p_on + on_anchor_len > p_ch || p_ch > p_sub ||
+        p_sub + sub_anchor_len > p_lng || p_lng + lng_head_len > p_cr || p_cr > p_end) {
         rn_log("files: virtual menu skipped (anchors not found in x_data.ras menu.txt)");
         free(orig);
         return -1;
@@ -141,8 +157,11 @@ static int virtual_menu_ensure(void) {
     if (!p_off) rn_log("files: virtual menu keeps retail MenuTextOffsetY (line not found before OnInit)");
     size_t on_extra_len = sizeof(MENU_PATCH_ONINIT_EXTRA) - 1;
     size_t chap_len = sizeof(MENU_PATCH_CHAPTERS_PAGE) - 1;
+    size_t subs_len = sizeof(MENU_PATCH_SUBS) - 1;
+    size_t lang_len = sizeof(MENU_PATCH_LANG) - 1;
     size_t pages_len = sizeof(MENU_PATCH_PAGES) - 1;
-    size_t total = menu_sz - (p_off ? off_old_len : 0) + (p_off ? off_new_len : 0) + on_extra_len + chap_len + pages_len;
+    size_t cheats_len = sizeof(MENU_PATCH_CHEATS) - 1;
+    size_t total = menu_sz - (p_off ? off_old_len : 0) + (p_off ? off_new_len : 0) + on_extra_len + chap_len + subs_len + lang_len + pages_len + cheats_len;
     uint8_t *out = malloc(total + 1);
     if (!out) { free(orig); return -1; }
     uint8_t *w = out;
@@ -159,9 +178,19 @@ static int virtual_menu_ensure(void) {
     MENU_COPY(r, p_ch - r);
     MENU_COPY(MENU_PATCH_CHAPTERS_PAGE, chap_len);
     r = p_ch;
+    MENU_COPY(r, (p_sub + sub_anchor_len) - r);
+    MENU_COPY(MENU_PATCH_SUBS, subs_len);     // Options > Sound: Subtitles toggle after the effects slider
+    r = p_sub + sub_anchor_len;
+    MENU_COPY(r, (p_lng + lng_head_len) - r);
+    MENU_COPY(MENU_PATCH_LANG, lang_len);     // Options: Language item before Back
+    r = p_lng + lng_head_len;
     MENU_COPY(r, p_cr - r);
     MENU_COPY(MENU_PATCH_PAGES, pages_len);
     r = p_cr;
+    p_end += sizeof(MENU_PATCH_END_ANCHOR) - 1; // insert after Quit, before Root's closing brace
+    MENU_COPY(r, p_end - r);
+    MENU_COPY(MENU_PATCH_CHEATS, cheats_len);
+    r = p_end;
     MENU_COPY(r, (orig + menu_sz) - r);
 #undef MENU_COPY
     if ((size_t)(w - out) != total) {
@@ -172,10 +201,99 @@ static int virtual_menu_ensure(void) {
     }
     *w = 0;
     free(orig);
+    size_t tr_n = 0;
+    uint8_t *tr = menulang_menu(out, total, &tr_n);
+    if (tr) { free(out); out = tr; total = tr_n; }
     virtual_menu = out;
-    virtual_menu_size = (uint64_t)(w - out);
+    virtual_menu_size = total;
     virtual_menu_state = 1;
     rn_log("files: virtual %s ready (%llu B from x_data.ras)", VIRTUAL_MENU_REL, (unsigned long long)virtual_menu_size);
+    return 0;
+}
+
+// The menu's rebuilt font strips (Russian; Spanish and Portuguese) (host/menulang.c), found loose before x_english.ras like menu.txt above. 0 = strip i is ready.
+#define FONT_DIR "data/menu/bitmaps/"
+static uint8_t *font_strip[MENU_FONTS];
+static size_t font_size[MENU_FONTS];
+static int font_state;             // 0 = untried, 1 = all five ready, -1 = unavailable: the game keeps its own strips
+static int font_strips_ensure(void) {
+    if (font_state) return font_state > 0 ? 0 : -1;
+    font_state = -1;
+    uint8_t *raw[MENU_FONTS] = {0};
+    uint32_t n[MENU_FONTS] = {0};
+    int ok = 1, first = menulang_has_hud_font() ? 0 : 3;
+    for (int i = first; ok && i < MENU_FONTS; i++) {
+        raw[i] = ras_file("C:/MaxPayne/x_english.ras", "\\data\\menu\\bitmaps\\", -1, menu_font_names[i], &n[i], NULL);
+        int color = i < 3 ? 0 : 3;
+        ok = raw[i] && (font_strip[i] = menulang_font(i, raw[i], n[i], raw[color], n[color], &font_size[i]));
+    }
+    for (int i = 0; i < MENU_FONTS; i++) {
+        free(raw[i]);
+        if (!ok) { free(font_strip[i]); font_strip[i] = NULL; }
+    }
+    rn_log("files: menu letters %s", ok ? "ready" : "not built, the menu keeps the game's own strips");
+    if (ok) font_state = 1;
+    return ok ? 0 : -1;
+}
+
+// Rebuilt HUD font strips (Hud_Universal_Medium.tga + _alpha.tga) so Cyrillic & Latin-Extended render crisply in HUD/objectives.
+#define HUD_FONT_DIR "data/hud/bitmaps/"
+static uint8_t *hud_font_strip[HUD_FONTS];
+static size_t hud_font_size[HUD_FONTS];
+static int hud_font_state;         // 0 = untried, 1 = both ready, -1 = unavailable
+static int hud_font_strips_ensure(void) {
+    if (hud_font_state) return hud_font_state > 0 ? 0 : -1;
+    hud_font_state = -1;
+    uint8_t *raw[HUD_FONTS] = {0};
+    uint32_t n[HUD_FONTS] = {0};
+    int ok = 1;
+    for (int i = 0; ok && i < HUD_FONTS; i++) {
+        raw[i] = ras_file("C:/MaxPayne/x_english.ras", "\\data\\hud\\bitmaps\\", -1, hud_font_names[i], &n[i], NULL);
+        ok = raw[i] && (hud_font_strip[i] = menulang_font(MENU_FONTS + i, raw[i], n[i], raw[0], n[0], &hud_font_size[i]));
+    }
+    for (int i = 0; i < HUD_FONTS; i++) {
+        free(raw[i]);
+        if (!ok) { free(hud_font_strip[i]); hud_font_strip[i] = NULL; }
+    }
+    rn_log("files: hud letters %s", ok ? "ready" : "not built, HUD keeps the game's own strips");
+    if (ok) hud_font_state = 1;
+    return ok ? 0 : -1;
+}
+
+// Virtual translated in-game text files (stringtable.txt, globalconfig.txt, graphicnovel.txt), synthesized from the user's RAS
+// archives when RN_MENU is active. Loose lookup overrides *.RAS just like menu.txt above.
+typedef struct {
+    const char *rel, *vpath, *arc, *dir, *name;
+    int stringtable;
+    uint8_t *buf;
+    size_t size;
+    int state;                     // 0 = untried, 1 = ready, -1 = unavailable
+} VText;
+static VText vtexts[] = {
+    {"data/database/stringtable.txt",      "@data/database/stringtable.txt",      "C:/MaxPayne/x_english.ras", "\\data\\database\\",      "stringtable.txt",  1, NULL, 0, 0},
+    {"data/globalconfig.txt",              "@data/globalconfig.txt",              "C:/MaxPayne/x_data.ras",    "\\data\\",                "globalconfig.txt", 0, NULL, 0, 0},
+    {"data/graphicnovel/graphicnovel.txt", "@data/graphicnovel/graphicnovel.txt", "C:/MaxPayne/x_data.ras",    "\\data\\graphicnovel\\",  "graphicnovel.txt", 0, NULL, 0, 0},
+};
+enum { NVTEXTS = (int)(sizeof vtexts / sizeof vtexts[0]) };
+
+static int vtext_ensure(VText *vt) {
+    if (vt->state) return vt->state > 0 ? 0 : -1;
+    vt->state = -1;
+    uint32_t orig_sz = 0;
+    int no_archive = 0;
+    uint8_t *orig = ras_file(vt->arc, vt->dir, -1, vt->name, &orig_sz, &no_archive);
+    if (!orig) {
+        if (no_archive) vt->state = 0;
+        return -1;
+    }
+    size_t tr_n = 0;
+    uint8_t *tr = vt->stringtable ? menulang_stringtable(orig, orig_sz, &tr_n) : menulang_defines(orig, orig_sz, &tr_n);
+    free(orig);
+    if (!tr) return -1;
+    vt->buf = tr;
+    vt->size = tr_n;
+    vt->state = 1;
+    rn_log("files: virtual %s ready (%zu B)", vt->rel, vt->size);
     return 0;
 }
 // Save files live whole in memory (data): changed there, written back whole by gf_flush and gf_close.
@@ -198,6 +316,7 @@ static int flag_on(const char *name) {
 }
 
 void files_set_root(const char *dir) {
+    menulang_init();
     no_movies = flag_on("RN_NOMOVIES");
     no_hd = flag_on("RN_NOHD");
     no_music = flag_on("RN_NOMUSIC");
@@ -274,6 +393,7 @@ static int game_rel(const char *gpath, char *rel, size_t n) {
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include <emscripten/threading.h>
 // Where the files come from: RN_FILES (web/opfs.js) is a blob: URL of {game, save}, each [[path, size, blob URL]] (size -1 =
 // a directory), for the game folder and saves the page keeps in OPFS; without it, tools/serve.py's /game-files.json and
 // /save-files.json, read by path. Module.rnUrls maps "game/<path>" / "save/<path>" to the URL web_read asks.
@@ -281,13 +401,35 @@ EM_JS(void, web_files, (const char *opfs, int zcap), {
     if (Module.rnFiles) return;
     Module.rnZcap = zcap;
     opfs >>>= 0;
-    var get = u => { var x = new XMLHttpRequest(); x.open('GET', u, false); x.send(); return JSON.parse(x.responseText); };
+    var pause = ms => {
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+        catch (e) { var end = Date.now() + ms; while (Date.now() < end) {} }
+    };
+    var get = u => {
+        var last = null;
+        for (var t = 0; t < 4; t++) {
+            try {
+                var x = new XMLHttpRequest();
+                x.open('GET', u, false);
+                x.send();
+                if (x.status === 200 || (u.startsWith('blob:') && x.responseText)) return JSON.parse(x.responseText);
+                last = new Error(u + ': HTTP ' + x.status);
+            } catch (e) { last = e; }
+            if (t < 3) pause([150, 400, 900][t]);
+        }
+        throw last || new Error('failed to load ' + u);
+    };
     var u = opfs ? UTF8ToString(opfs) : '';
     Module.rnUrls = new Map();
     if (u) {
-        Module.rnFiles = get(u);
-        for (const [p, n, b] of Module.rnFiles.game) Module.rnUrls.set('game/' + p, b);
-        for (const [p, n, b] of Module.rnFiles.save) if (b) Module.rnUrls.set('save/' + p, b);
+        try {
+            Module.rnFiles = get(u);
+        } catch (e) {
+            err('files: manifest ' + u + ' failed (' + (e && e.message || e) + '), falling back to /game-files.json');
+            Module.rnFiles = { game: get('/game-files.json'), save: [] };
+        }
+        for (const [p, n, b] of Module.rnFiles.game) if (b) Module.rnUrls.set('game/' + p, b);
+        for (const [p, n, b] of (Module.rnFiles.save || [])) if (b) Module.rnUrls.set('save/' + p, b);
     } else Module.rnFiles = { game: get('/game-files.json'), save: null };
     // Compressible files also exist as 1 MB gzip pieces (tools/build_public.py gzip_pieces); a host without them answers 404.
     var z = { piece: 1, files: {} };
@@ -298,18 +440,40 @@ EM_JS(void, web_files, (const char *opfs, int zcap), {
     Module.rnZ = z;
     Module.rnZc = new Map();
     Module.rnZw = new Set((z.boot || []).map(x => x[1]));   // the page fetched the boot pieces already (web/index.html)
-    var files = new Map(), dirs = new Set();
+    var files = new Map(), dirs = new Set(), dirEnts = new Map();
+    var addEnt = (d, nm, sz) => {
+        var m = dirEnts.get(d);
+        if (!m) { m = new Map(); dirEnts.set(d, m); }
+        if (sz >= 0 || !m.has(nm)) m.set(nm, sz);
+    };
     for (const [p, n] of Module.rnFiles.game) {
         var low = p.toLowerCase();
         files.set(low, [p, n]);
-        var parts = low.split('/');
-        for (var k = 1; k < parts.length; k++) dirs.add(parts.slice(0, k).join('/'));
+        var parts = p.split('/'), lparts = low.split('/');
+        for (var k = 1; k < parts.length; k++) {
+            var dk = lparts.slice(0, k).join('/');
+            dirs.add(dk);
+            addEnt(k > 1 ? lparts.slice(0, k - 1).join('/') : '', parts[k - 1], -1);
+        }
+        addEnt(parts.length > 1 ? lparts.slice(0, -1).join('/') : '', parts[parts.length - 1], n);
     }
-    Module.rnIndex = { files: files, dirs: dirs };
+    Module.rnIndex = { files: files, dirs: dirs, dirEnts: dirEnts };
 });
 // Every guest thread runs in its own worker with its own Module: each loads the index on its first use.
 // zcap: gzip pieces each worker keeps (web_read): interleaved x_data.ras / .ldb reads thrashed a cache of 4.
-static void files_load(void) { web_files(getenv("RN_FILES"), (flag_on("RN_LOWMEM") || flag_on("RN_COMPACT")) ? 8 : 24); }
+// A woken world runs before the page has listed its files: the page puts the URL here (web/born.js ready).
+static struct { int there; char url[508]; } files_slot;
+EMSCRIPTEN_KEEPALIVE void *rn_files_slot(void) { return &files_slot; }
+static const char *files_url(void) {
+    if (!getenv("RN_BORN")) return getenv("RN_FILES");
+    while (!__atomic_load_n(&files_slot.there, __ATOMIC_ACQUIRE)) emscripten_futex_wait(&files_slot.there, 0, 1000.0);
+    return files_slot.url[0] ? files_slot.url : NULL;
+}
+static void files_load(void) {
+    static __thread int seen; double t0 = emscripten_get_now(); int log = !seen && getenv("RN_BORN"); seen = 1;
+    web_files(files_url(), (flag_on("RN_LOWMEM") || flag_on("RN_COMPACT")) ? 8 : 24);;
+    if (log) rn_log("born: file index in this thread %.1f ms", emscripten_get_now() - t0);
+}
 // A level hint's bytes of a piece-backed file (web_read): its gzip pieces are fetched and dropped, so they wait in the browser's
 // HTTP cache (immutable, on disk) instead of the phone's 32 MB block cache, which held 16 MB of a 117 MB hint and let the guest
 // wait ~200 ms per miss for 20 s of part1_level1 (out/loadz1120/phone_log). 1 if it did that, 0 if the file has no pieces.
@@ -364,17 +528,12 @@ EM_JS(int, web_save_index, (char *out, int outsz), {
     if (lengthBytesUTF8(s) >= outsz) return -1;
     return stringToUTF8(s, out, outsz);
 });
-// Names in a game directory, "name\tsize\n" (size -1 = a directory), into out; the count.
+// Names in a game directory, "name\tsize\n" (size -1 = a directory), into out; the count (O(1) via dirEnts, BOOT-DIRLIST-01).
 EM_JS(int, web_list, (const char *rel, char *out, int outsz), {
     rel >>>= 0; out >>>= 0;
-    var dir = UTF8ToString(rel).toLowerCase(), seen = new Map();
-    var add = (p, n) => {
-        var low = p.toLowerCase();
-        if (dir && !low.startsWith(dir + '/')) return;
-        var rest = p.slice(dir ? dir.length + 1 : 0), k = rest.indexOf('/');
-        if (k < 0) seen.set(rest, n); else if (!seen.has(rest.slice(0, k))) seen.set(rest.slice(0, k), -1);
-    };
-    for (const [low, e] of Module.rnIndex.files) add(e[0], e[1]);
+    var dir = UTF8ToString(rel).toLowerCase();
+    var seen = Module.rnIndex.dirEnts && Module.rnIndex.dirEnts.get(dir);
+    if (!seen) { out && (HEAPU8[out] = 0); return 0; }
     var s = '';
     for (const [name, n] of seen) s += name + '\t' + n + '\n';
     stringToUTF8(s, out, outsz);
@@ -385,9 +544,18 @@ EM_JS(int, web_read, (const char *real, double off, uint8_t *dst, int n), {
     real >>>= 0; dst >>>= 0;
     // The game has no answer to a failed read (it hangs on its loading screen), and a play over the internet makes hundreds
     // of requests: a dropped one (a phone changing cell, a 5xx at the edge) is asked again after 0.3, 1, 2, 4 s.
+    // No answer (status 0: offline, a sleeping laptop, a network change), 429 or 5xx is the network's state, not the file's: a
+    // failed read is fatal to the guest, so it keeps asking for about 10 minutes (14 'ReadFile I/O error' deaths in 2 days).
     var r = UTF8ToString(real), waits = [300, 1000, 2000, 4000];
+    var again = (t, st) => t < (st === 0 || st === 206 || st === 408 || st === 429 || st >= 500 ? 150 : st === 304 || st === 403 ? 15 : waits.length);
+    var pause = t => {
+        var ms = waits[Math.min(t, waits.length - 1)];
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+        catch (e) { var end = Date.now() + ms; while (Date.now() < end) {} }
+    };
     var get = (url, range, ok) => {
         for (var t = 0; ; t++) {
+            var st = 0;
             try {
                 var x = new XMLHttpRequest();
                 x.open('GET', url, false);
@@ -395,25 +563,26 @@ EM_JS(int, web_read, (const char *real, double off, uint8_t *dst, int n), {
                 if (range) x.setRequestHeader('Range', range);
                 x.send();
                 if (ok(x)) return x;
-                err('files: ' + r + ' ' + url + ' ' + range + ': HTTP ' + x.status + ', try ' + (t + 1));
+                st = x.status;
+                err('files: ' + r + ' ' + url + ' ' + range + ': HTTP ' + x.status + ' (' + (x.response ? x.response.byteLength : 0) + ' B), try ' + (t + 1));
             } catch (e) { err('files: ' + r + ' ' + url + ' ' + range + ': ' + e.message + ', try ' + (t + 1)); }
-            if (t === waits.length) return null;
-            try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waits[t]); }
-            catch (e) { var end = Date.now() + waits[t]; while (Date.now() < end) {} }
+            if (!again(t, st)) return null;
+            pause(t);
         }
     };
     var names = Module.rnUrls.get(r) ? null : Module.rnZ.files[r];     // a blob: of the page (web/opfs.js) wins
+    var done = 0;
     if (names) {
         // Gzip pieces: the browser decodes them (Content-Encoding). This worker keeps its last rnZcap (24, 8 on a phone), so the guest's 256 KB
-        // blocks of one piece cost one request.
-        var P = Module.rnZ.piece, done = 0;
+        // blocks of one piece cost one request. If a piece fails or arrives truncated, fall through to direct Range on /game/... for the rest.
+        var P = Module.rnZ.piece, zOk = true;
         while (done < n) {
             var at = off + done, k = Math.floor(at / P), name = names[k], piece = Module.rnZc.get(name);
-            if (!name) break;
+            if (!name) { zOk = false; break; }
             if (piece) Module.rnZc.delete(name);
             else {
-                var x = get('/game-z/' + name + '.gz', null, x => x.status === 200);
-                if (!x) return -1;
+                var x = get('/game-z/' + name + '.gz', null, x => x.status === 200 && x.response && x.response.byteLength > 0);
+                if (!x) { zOk = false; break; }
                 piece = new Uint8Array(x.response);
                 if (Module.rnZc.size >= (Module.rnZcap || 4)) {
                     var _ek = Module.rnZc.keys().next().value, _eo = Module.rnZc.get(_ek);
@@ -423,34 +592,36 @@ EM_JS(int, web_read, (const char *real, double off, uint8_t *dst, int n), {
             }
             Module.rnZc.set(name, piece);
             var a = piece.subarray(at - k * P, Math.min(piece.length, at - k * P + n - done));
-            if (!a.length) break;
+            if (!a.length) { zOk = false; Module.rnZc.delete(name); break; }
+            if (typeof growMemViews === 'function') growMemViews();
             HEAPU8.set(a, dst + done);
             done += a.length;
         }
-        return done;
+        if (zOk || done >= n) return done;
+        off += done; dst += done; n -= done;
     }
     var url = Module.rnUrls.get(r) || '/' + r.split('/').map(encodeURIComponent).join('/');
     var rng = 'bytes=' + off + '-' + (off + n - 1);
-    if (ENVIRONMENT_IS_PTHREAD && !url.startsWith('blob:')) {
+    if (typeof ENVIRONMENT_IS_PTHREAD != 'undefined' && ENVIRONMENT_IS_PTHREAD && !url.startsWith('blob:')) {   // lite build: no pthreads
         var sig = Module._mpSig || (Module._mpSig = new Int32Array(new SharedArrayBuffer(12)));
         for (var t = 0; ; t++) {
             Atomics.store(sig, 0, 0);
             postMessage({ mpFetch: 1, u: url, range: rng, dst: dst, cap: n, off: off, sig: sig });
             Atomics.wait(sig, 0, 0);
             var got = Atomics.load(sig, 1), st = Atomics.load(sig, 2);
-            if (got >= 0) return got;
-            err('files: ' + r + ' ' + url + ' ' + rng + ': HTTP ' + st + ', try ' + (t + 1));
-            if (t === waits.length) return -1;
-            try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waits[t]); }
-            catch (e) { var end = Date.now() + waits[t]; while (Date.now() < end) {} }
+            if (got > 0 || (got === 0 && n === 0)) return done + got;
+            err('files: ' + r + ' ' + url + ' ' + rng + ': HTTP ' + st + ' (' + got + ' B), try ' + (t + 1));
+            if (got === -1 ? !again(t, st) : t >= waits.length) return done > 0 ? done : -1;
+            pause(t);
         }
     }
-    var x = get(url, rng, x => x.status === 206 || (x.status === 200 && x.response.byteLength >= off + n));
-    if (!x) return -1;
+    var x = get(url, rng, x => (x.status === 206 && x.response && x.response.byteLength > 0) || (x.status === 200 && x.response && x.response.byteLength >= off + n));
+    if (!x) return done > 0 ? done : -1;
     var a = x.status === 206 ? new Uint8Array(x.response) : new Uint8Array(x.response, off, n), al = a.length;
+    if (typeof growMemViews === 'function') growMemViews();
     HEAPU8.set(a, dst);
     try { if (x.response && x.response.transfer) x.response.transfer(0); } catch (e) {}
-    return al;
+    return done + al;
 });
 #endif
 
@@ -567,7 +738,7 @@ static int save_bytes(SaveEnt *e) {
 }
 // PUT a file (p, n), PUT a directory (dir), or DELETE (del), queued on the page's main thread (FIFO, then one promise
 // chain): the game thread does not wait. A failed request is a console error in the page log.
-static void save_send(const char *rel, const uint8_t *p, uint64_t n, int dir, int del) {
+static void save_send_now(const char *rel, const uint8_t *p, uint64_t n, int dir, int del) {
     char *r = strdup(rel);
     uint8_t *b = p ? malloc(n ? n : 1) : NULL;
     if (!r || (p && !b)) {      // out of memory: an empty PUT would truncate the player's save to 0 bytes, so send nothing
@@ -593,7 +764,32 @@ static void save_send(const char *rel, const uint8_t *p, uint64_t n, int dir, in
             .then(x => { if (!x.ok && !($4 && x.status === 404)) bad('HTTP ' + x.status); }, e => bad(e));   // deleting what is gone: done
     }, r, b, (int)n, dir, del);
 }
+// The game rewrites a save as DeleteFileA, then CreateFileA + WriteFile + CloseHandle (rlmfc R_File::save, rea/map/files.md).
+// Sent as they come, OPFS has no file between the DELETE and the last PUT: a full disk or a closed tab there loses the
+// slot. So the DELETE of a save file waits here (the table drops it at once: the guest sees it gone). A create of the same
+// file takes it back and sends no empty PUT; the PUT at close then replaces the old bytes in one move (web/opfs.js
+// writeFile). Any other save request, or the next Present (gf_tick), sends what still waits, in order.
+static char del_wait[8][256];
+static int ndel_wait;
+static void del_flush(void) {
+    for (int k = 0; k < ndel_wait; k++) save_send_now(del_wait[k], NULL, 0, 0, 1);
+    ndel_wait = 0;
+}
+static int del_take(const char *rel) {    // 1: rel's DELETE was waiting and is dropped
+    for (int k = 0; k < ndel_wait; k++)
+        if (!strcasecmp(del_wait[k], rel)) { memmove(del_wait[k], del_wait[k + 1], sizeof del_wait[0] * (ndel_wait - k - 1)); ndel_wait--; return 1; }
+    return 0;
+}
+static void save_send(const char *rel, const uint8_t *p, uint64_t n, int dir, int del) {
+    del_flush();
+    save_send_now(rel, p, n, dir, del);
+}
 #endif
+void gf_tick(void) {
+#ifdef __EMSCRIPTEN__
+    if (ndel_wait) del_flush();
+#endif
+}
 // 0 = found (size set), 1 = a directory, -1 = missing, -2 = outside the game and save folders.
 static int lookup(const char *gpath, char *real, size_t n, uint64_t *size) {
     char rel[512];
@@ -611,6 +807,27 @@ static int lookup(const char *gpath, char *real, size_t n, uint64_t *size) {
         *size = virtual_menu_size;
         return 0;
     }
+    if (!save && menulang_has_font() && !strncasecmp(rel, FONT_DIR, sizeof FONT_DIR - 1))
+        for (int i = menulang_has_hud_font() ? 0 : 3; i < MENU_FONTS; i++)
+            if (!strcasecmp(rel + sizeof FONT_DIR - 1, menu_font_names[i]) && font_strips_ensure() == 0) {
+                snprintf(real, n, "@" FONT_DIR "%s", menu_font_names[i]);
+                *size = font_size[i];
+                return 0;
+            }
+    if (!save && menulang_has_hud_font() && !strncasecmp(rel, HUD_FONT_DIR, sizeof HUD_FONT_DIR - 1))
+        for (int i = 0; i < HUD_FONTS; i++)
+            if (!strcasecmp(rel + sizeof HUD_FONT_DIR - 1, hud_font_names[i]) && hud_font_strips_ensure() == 0) {
+                snprintf(real, n, "@" HUD_FONT_DIR "%s", hud_font_names[i]);
+                *size = hud_font_size[i];
+                return 0;
+            }
+    if (!save && menulang_active())
+        for (int i = 0; i < NVTEXTS; i++)
+            if (!strcasecmp(rel, vtexts[i].rel) && vtext_ensure(&vtexts[i]) == 0) {
+                snprintf(real, n, "%s", vtexts[i].vpath);
+                *size = vtexts[i].size;
+                return 0;
+            }
     if (!save && omitted(rel)) {
         if (filelog()) rn_log("files: omitted %s", rel);
         return -1;
@@ -686,6 +903,13 @@ int gf_open(const char *gpath) {
         memset(g, 0, sizeof *g);
         if (!strcmp(real, SILENT_MUSIC_PATH)) g->literal = silent_music;
         else if (!strcmp(real, VIRTUAL_MENU_PATH)) g->literal = virtual_menu;
+        else if (!strncmp(real, "@" FONT_DIR, sizeof FONT_DIR)) {
+            for (int i = 0; i < MENU_FONTS; i++) if (!strcmp(real + sizeof FONT_DIR, menu_font_names[i])) g->literal = font_strip[i];
+        } else if (!strncmp(real, "@" HUD_FONT_DIR, sizeof HUD_FONT_DIR)) {
+            for (int i = 0; i < HUD_FONTS; i++) if (!strcmp(real + sizeof HUD_FONT_DIR, hud_font_names[i])) g->literal = hud_font_strip[i];
+        } else if (real[0] == '@') {
+            for (int i = 0; i < NVTEXTS; i++) if (!strcmp(real, vtexts[i].vpath)) g->literal = vtexts[i].buf;
+        }
 #ifndef __EMSCRIPTEN__
         if (!g->literal) {
             g->f = fopen(real, "rb");
@@ -749,11 +973,29 @@ static int timed_read(const char *real, uint64_t at, uint8_t *dst, uint32_t n) {
 #endif
 #ifdef __EMSCRIPTEN__
 enum BlkState { BLK_FREE, BLK_PREFETCHED, BLK_USED };
-typedef struct { uint64_t key, blk, used; uint8_t *p; uint32_t len; enum BlkState state; } Block;
+enum { S3_SMALL = 0, S3_MAIN = 1 };
+typedef struct { uint64_t key, blk, used; uint8_t *p; uint32_t len; enum BlkState state; uint8_t free_counted, freq, queue; } Block;
 // Guest and helper threads (level_prefetch below) share blocks[]; a read of the cache, a copy out of a block and an insert run under
 // blk_mu, a request to the server never does (pattern of RE-NFSU host/files.c blk_mu, Blk pieces).
 static pthread_mutex_t blk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t blk_cv = PTHREAD_COND_INITIALIZER;
 static int pre_count;                                  // BLK_PREFETCHED blocks (under blk_mu)
+static int pre_waiters;                                // helpers waiting on pre_count < cap
+static int blk_free_bufs;                              // BLK_FREE slots currently retaining a BLOCK heap buffer
+static uint8_t *slot4_buf;                             // sequential read-ahead scratch buffer (under blk_mu)
+static int slot4_cap;
+#define S3_GHOST_N 128u
+static uint64_t s3_ghost_key[S3_GHOST_N], s3_ghost_blk[S3_GHOST_N];
+static unsigned s3_ghost_head;
+static int s3_ghost_has(uint64_t key, uint64_t blk) {
+    for (unsigned i = 0; i < S3_GHOST_N; i++) if (s3_ghost_key[i] == key && s3_ghost_blk[i] == blk) return 1;
+    return 0;
+}
+static void s3_ghost_add(uint64_t key, uint64_t blk) {
+    s3_ghost_key[s3_ghost_head] = key;
+    s3_ghost_blk[s3_ghost_head] = blk;
+    s3_ghost_head = (s3_ghost_head + 1u) & (S3_GHOST_N - 1u);
+}
 #define NINFLIGHT 12
 static struct { uint64_t key, b0, b1; int on; } inflight[NINFLIGHT];   // requests on their way (under blk_mu): 0-3 the helpers, 4+ guests
 static int in_flight(uint64_t key, uint64_t b) {
@@ -762,6 +1004,24 @@ static int in_flight(uint64_t key, uint64_t b) {
 }
 static Block blocks[NBLOCKS];
 static uint64_t block_clock;
+static int cache_limit(void);
+static int keep_limit(void);
+static int cache_lowmem(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *g = getenv("RN_GROW");
+        v = flag_on("RN_LOWMEM") || flag_on("RN_COMPACT") || (g && *g && strcmp(g, "0") != 0) || keep_limit() < cache_limit();
+    }
+    return v;
+}
+static struct timespec wait_deadline_ms(int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)ms * 1000000ull;
+    ts.tv_sec += (time_t)(ns / 1000000000ull);
+    ts.tv_nsec = (long)(ns % 1000000000ull);
+    return ts;
+}
 static uint64_t path_key(const char *s) { uint64_t h = 1469598103934665603ull; for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull; return h; }
 // Open addressing under blk_mu; zero is empty, other entries are block indexes + 1.
 #define BLK_HASH_SIZE 1024u
@@ -782,10 +1042,15 @@ static Block *block_find(uint64_t key, uint64_t b) {
     }
     return NULL;
 }
-// The sole lifecycle writer. Free slots may retain their allocation for reuse.
+// The sole lifecycle writer. Low-memory profiles retain at most 2 free 256 KB buffers and free the rest immediately.
+static pthread_cond_t pre_cv;
 static void block_state(Block *c, enum BlkState state) {
     if (c->state == state) return;
-    if (c->state == BLK_PREFETCHED) pre_count--;
+    if (c->state == BLK_PREFETCHED) {
+        pre_count--;
+        if (pre_waiters > 0) pthread_cond_broadcast(&pre_cv);
+    }
+    if (c->free_counted) { c->free_counted = 0; blk_free_bufs--; }
     switch (state) {
     case BLK_FREE: {
         unsigned hole = block_bucket(c->key, c->blk);
@@ -801,6 +1066,16 @@ static void block_state(Block *c, enum BlkState state) {
             h = (h + 1) & (BLK_HASH_SIZE - 1);
         }
         block_hash[hole] = 0;
+        c->freq = 0; c->queue = S3_SMALL;
+        if (c->p) {
+            if (cache_lowmem() && (blk_free_bufs >= 2 || (c - blocks) >= keep_limit())) {
+                free(c->p);
+                c->p = NULL;
+            } else {
+                c->free_counted = 1;
+                blk_free_bufs++;
+            }
+        }
         break;
     }
     case BLK_PREFETCHED: pre_count++; break;
@@ -825,16 +1100,96 @@ static int cache_limit(void) {
     }
     return l;
 }
-// Eviction order: a free slot, else the least recently used block the guest has read; a prefetched block nobody has read goes
-// last (its request is paid for and its reader is coming: evicting it by age fetched 93 MB of part1_level1 twice on the phone,
-// 291 blocks, RN_FILELOG "refetch evict-unread"). keep_pre: a helper never evicts one at all (under blk_mu); NULL when every slot is one.
-static Block *block_slot(int keep_pre) {
-    Block *v = NULL, *pv = NULL;
-    for (int i = 0; i < cache_limit(); i++) {
+// RN_FILEKEEP_MB: how much of that is kept. On RN_LOWMEM/RN_GROW without explicit RN_FILEKEEP_MB, cap kept blocks at 32 MB.
+static int keep_limit(void) {
+    static int limit;
+    int l = __atomic_load_n(&limit, __ATOMIC_RELAXED);
+    if (!l) {
+        const char *s = getenv("RN_FILEKEEP_MB");
+        const char *g = getenv("RN_GROW");
+        int k = s && *s ? atoi(s) * 4 : 0;
+        if (k > 0) l = k < 16 ? 16 : (k > cache_limit() ? cache_limit() : k);
+        else if (flag_on("RN_LOWMEM") || flag_on("RN_COMPACT") || (g && *g && strcmp(g, "0") != 0))
+            l = cache_limit() < 32 * 4 ? cache_limit() : 32 * 4;
+        else l = cache_limit();
+        __atomic_store_n(&limit, l, __ATOMIC_RELAXED);
+    }
+    return l;
+}
+static void files_trim_cache(int free_scratch) {
+    int kl = keep_limit();
+    for (int i = 0; i < NBLOCKS; i++) {
         Block *c = &blocks[i];
-        if (c->state == BLK_FREE) return c;
+        if (i >= kl && c->state != BLK_FREE) block_state(c, BLK_FREE);
+        if (c->state == BLK_FREE && c->p) {
+            free(c->p);
+            c->p = NULL;
+            if (c->free_counted) { c->free_counted = 0; blk_free_bufs--; }
+        }
+    }
+    if (free_scratch && !inflight[4].on && slot4_buf) {
+        free(slot4_buf);
+        slot4_buf = NULL;
+        slot4_cap = 0;
+    }
+}
+// S3-FIFO eviction (Small 10% + Main 90% + Ghost ring) stops streaming scans from thrashing hot archive blocks on tight caches.
+// Free slots (preferring one with an existing buffer) go first; unread prefetched blocks go last (never evicted when keep_pre != 0).
+static Block *block_slot(int keep_pre) {
+    int kl = keep_limit();
+    Block *fb = NULL, *pv = NULL;
+    int small_n = 0, used_n = 0;
+    for (int i = 0; i < kl; i++) {
+        Block *c = &blocks[i];
+        if (c->state == BLK_FREE) {
+            if (c->p) return c;
+            if (!fb) fb = c;
+            continue;
+        }
         if (c->state == BLK_PREFETCHED) { if (!keep_pre && (!pv || c->used < pv->used)) pv = c; continue; }
-        if (!v || c->used < v->used) v = c;
+        used_n++;
+        if (c->queue == S3_SMALL) small_n++;
+    }
+    if (fb) return fb;
+    Block *v = NULL;
+    if (used_n > 0) {
+        int small_target = kl / 10;
+        if (small_target < 2) small_target = 2;
+        for (int pass = 0; pass < kl * 4 && !v; pass++) {
+            int pick_small = small_n > small_target || small_n == used_n;
+            Block *cand = NULL;
+            for (int i = 0; i < kl; i++) {
+                Block *c = &blocks[i];
+                if (c->state != BLK_USED) continue;
+                if (pick_small ? (c->queue != S3_SMALL) : (c->queue != S3_MAIN)) continue;
+                if (!cand || c->used < cand->used) cand = c;
+            }
+            if (!cand) {
+                if (pick_small) small_n = 0;
+                else break;
+                continue;
+            }
+            if (pick_small) {
+                if (cand->freq > 0) {
+                    cand->queue = S3_MAIN; cand->freq = 0; cand->used = ++block_clock; small_n--;
+                } else {
+                    s3_ghost_add(cand->key, cand->blk);
+                    v = cand;
+                }
+            } else {
+                if (cand->freq > 0) {
+                    cand->freq--; cand->used = ++block_clock;
+                } else {
+                    v = cand;
+                }
+            }
+        }
+        if (!v) {
+            for (int i = 0; i < kl; i++) {
+                Block *c = &blocks[i];
+                if (c->state == BLK_USED && (!v || c->used < v->used)) v = c;
+            }
+        }
     }
     if (!v) v = pv;
     if (v && v->state == BLK_PREFETCHED && filelog()) rn_log("refetch evict-unread blk %llu", (unsigned long long)v->blk);
@@ -849,48 +1204,118 @@ static uint32_t seen_bits[SEEN_BITS / 32];
 static unsigned seen_h(uint64_t key, uint64_t blk) { return (unsigned)(((key ^ (blk * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull) >> 44); }
 static void seen_set(uint64_t key, uint64_t blk) { unsigned h = seen_h(key, blk); seen_bits[h >> 5] |= 1u << (h & 31); }
 static int seen_get(uint64_t key, uint64_t blk) { unsigned h = seen_h(key, blk); return seen_bits[h >> 5] >> (h & 31) & 1; }
+static struct { uint64_t key, blk; char real[256]; } miss;     // the last block a guest read had to ask for: while playing, the music's
 // The block b of the file (BLOCK bytes, fewer at its end): from the cache, else one request; the least recently used one makes room.
 // Read-ahead: a miss on the block after the file's last miss doubles the run fetched in that one request (1, 2, 4 .. RA_MAX
 // blocks), as a disk read-ahead does. Over the internet a load is request count x round trip (rea/map/load.md), and a level
 // streams its archives mostly in order (2026-11-19: 72 of 175 archive reads to the menu started where the last one ended).
 #define RA_MAX 16                  // 4 MB per request at most (1 MB when cache_limit() <= 128 blocks / 32 MB)
+static void pk_reclaim_all(void);
+static void files_evict_all_locked(void) {
+    for (int i = 0; i < NBLOCKS; i++) {
+        Block *c = &blocks[i];
+        if (c->state != BLK_FREE) block_state(c, BLK_FREE);
+        if (c->p) {
+            free(c->p);
+            c->p = NULL;
+            if (c->free_counted) { c->free_counted = 0; blk_free_bufs--; }
+        }
+    }
+    if (!inflight[4].on && slot4_buf) {
+        free(slot4_buf);
+        slot4_buf = NULL;
+        slot4_cap = 0;
+    }
+}
+void files_reclaim_mem(void) {
+    pk_reclaim_all();
+    pthread_mutex_lock(&blk_mu);
+    files_evict_all_locked();
+    pthread_mutex_unlock(&blk_mu);
+}
+static uint8_t *steal_block_buf_locked(void) {
+    // Reclaim a 256 KB buffer directly from a free or least-recent cached block without asking malloc for new pages.
+    for (int i = 0; i < NBLOCKS; i++) {
+        Block *c = &blocks[i];
+        if (c->state == BLK_FREE && c->p) {
+            uint8_t *p = c->p; c->p = NULL;
+            if (c->free_counted) { c->free_counted = 0; blk_free_bufs--; }
+            return p;
+        }
+    }
+    Block *v = block_slot(0);
+    if (v && v->p) {
+        uint8_t *p = v->p; v->p = NULL;
+        if (v->free_counted) { v->free_counted = 0; blk_free_bufs--; }
+        return p;
+    }
+    return NULL;
+}
 static Block *block_get(GFile *g, uint64_t b) {
     uint64_t key = path_key(g->real);
     Block *c;
-    for (;;) {      // a helper or concurrent guest reader has this block on its way: wait for it without holding the GIL
+    for (;;) {      // a helper or concurrent guest reader has this block on its way: wait on blk_cv without holding the GIL
         c = block_find(key, b);
-        if (c) { c->used = ++block_clock; block_state(c, BLK_USED); seen_set(key, b); return c; }
+        if (c) {
+            if (c->state == BLK_USED && c->freq < 3) c->freq++;
+            else if (c->state == BLK_PREFETCHED) { c->queue = s3_ghost_has(key, b) ? S3_MAIN : S3_SMALL; c->freq = 0; c->used = ++block_clock; }
+            block_state(c, BLK_USED); seen_set(key, b); return c;
+        }
         if (!in_flight(key, b)) break;
         pthread_mutex_unlock(&blk_mu);
         gil_release();
-        usleep(1000);
+        pthread_mutex_lock(&blk_mu);
+        if (!block_find(key, b) && in_flight(key, b)) {
+            struct timespec ts = wait_deadline_ms(50);
+            pthread_cond_timedwait(&blk_cv, &blk_mu, &ts);
+        }
+        pthread_mutex_unlock(&blk_mu);
         gil_acquire();
         pthread_mutex_lock(&blk_mu);
     }
-    int ra_max = cache_limit() <= 32 * 4 ? 4 : RA_MAX;
-    static uint64_t last_key, last_blk, run = 1;
-    run = key == last_key && b == last_blk + 1 ? (run * 2 > (uint64_t)ra_max ? (uint64_t)ra_max : run * 2) : 1;
+    int kl = keep_limit();
+    int ra_max = kl <= 32 * 4 ? 4 : RA_MAX;
+    static uint64_t run = 1;
+    run = key == miss.key && b == miss.blk + 1 ? (run * 2 > (uint64_t)ra_max ? (uint64_t)ra_max : run * 2) : 1;
     uint64_t at = b * BLOCK, nb = 1;
     while (nb < run && (b + nb) * BLOCK < g->size && !block_find(key, b + nb) && !in_flight(key, b + nb)) nb++;   // a helper's blocks are not asked twice
     uint64_t want = g->size - at < nb * BLOCK ? g->size - at : nb * BLOCK;
     int slot = -1;
     for (int i = 4; i < NINFLIGHT; i++) if (!inflight[i].on) { slot = i; break; }
-    static uint8_t *slot4_buf;
-    static int slot4_cap;
-    uint8_t *buf;
-    int own_buf = 0;
-    if (slot == 4) {
+    uint8_t *buf = NULL;
+    int own_buf = 0, single_blk = nb == 1;
+    if (single_blk) {
+        // Single-block fetch: read directly into a BLOCK buffer and transfer ownership on insert (zero 256 KB memcpy).
+        buf = malloc(BLOCK);
+        if (!buf) buf = steal_block_buf_locked();
+        own_buf = 1;
+    } else if (slot == 4) {
         if (!slot4_buf || slot4_cap < ra_max) {
             uint8_t *nbuf = realloc(slot4_buf, (size_t)ra_max * BLOCK);
-            if (!nbuf) return NULL;
-            slot4_buf = nbuf;
-            slot4_cap = ra_max;
+            if (nbuf) { slot4_buf = nbuf; slot4_cap = ra_max; }
         }
-        buf = slot4_buf;
+        if (slot4_buf && slot4_cap >= (int)nb) buf = slot4_buf;
     } else {
         buf = malloc((size_t)want);
-        if (!buf) return NULL;
+        if (buf) own_buf = 1;
+    }
+    // Under memory pressure (e.g. 384 MB Android growable heap), drop read-ahead to 1 block, release cached packs/blocks, and reuse/retry.
+    if (!buf) {
+        nb = 1;
+        want = g->size - at < BLOCK ? g->size - at : BLOCK;
+        single_blk = 1;
         own_buf = 1;
+        buf = steal_block_buf_locked();
+        if (!buf) {
+            files_evict_all_locked();
+            pthread_mutex_unlock(&blk_mu);
+            pk_reclaim_all();
+            buf = malloc(BLOCK);
+            pthread_mutex_lock(&blk_mu);
+            slot = -1;                  // blk_mu was dropped: another reader may have taken the slot
+            for (int i = 4; i < NINFLIGHT; i++) if (!inflight[i].on) { slot = i; break; }
+        }
+        if (!buf) { rn_log("files: block_get oom on %s", g->real); return NULL; }
     }
     if (slot >= 0) {
         inflight[slot].key = key; inflight[slot].b0 = b; inflight[slot].b1 = b + nb - 1; inflight[slot].on = 1;   // the helpers skip it (desk_after: 233 MB vs 137 MB unique by 70 s)
@@ -900,28 +1325,54 @@ static Block *block_get(GFile *g, uint64_t b) {
     pthread_mutex_unlock(&blk_mu);
     int r = timed_read(real, at, buf, (uint32_t)want);
     pthread_mutex_lock(&blk_mu);
-    if (slot >= 0) inflight[slot].on = 0;
-    if (r <= 0) { if (own_buf) free(buf); return NULL; }
-    last_key = key; last_blk = b + nb - 1;
+    if (r <= 0) {
+        if (slot >= 0) { inflight[slot].on = 0; pthread_cond_broadcast(&blk_cv); }
+        if (own_buf) free(buf);
+        return NULL;
+    }
+    miss.key = key; miss.blk = b + nb - 1; snprintf(miss.real, sizeof miss.real, "%s", real);
+    uint64_t n_got = ((uint64_t)r + BLOCK - 1) / BLOCK;
+    if (n_got > nb) n_got = nb;
     Block *first = NULL;
-    for (uint64_t k = 0; k < nb && k * BLOCK < (uint64_t)r; k++) {
+    // Insert furthest read-ahead blocks first and k==0 LAST so S3-FIFO block_slot(0) can never self-evict `first`.
+    for (uint64_t i = n_got; i-- > 0; ) {
+        uint64_t k = i;
         Block *v = block_find(key, b + k);
         if (!v) {
             v = block_slot(0);
-            if (!v->p && !(v->p = malloc(BLOCK))) { if (own_buf) free(buf); return NULL; }
             uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
-            memcpy(v->p, buf + k * BLOCK, len);
+            if (single_blk && own_buf) {
+                if (v->p) {
+                    if (v->free_counted) { v->free_counted = 0; blk_free_bufs--; }
+                    free(v->p);
+                }
+                v->p = buf;
+                own_buf = 0;
+            } else {
+                if (!v->p && !(v->p = malloc(BLOCK)) && !(v->p = steal_block_buf_locked())) {
+                    if (k == 0) {
+                        if (slot >= 0) { inflight[slot].on = 0; pthread_cond_broadcast(&blk_cv); }
+                        if (own_buf) free(buf);
+                        rn_log("files: block_get insert oom on %s", real);
+                        return NULL;
+                    }
+                    continue;   // skip read-ahead block under OOM, keep going to k == 0
+                }
+                memcpy(v->p, buf + k * BLOCK, len);
+            }
             v->key = key; v->blk = b + k; v->len = len; v->used = ++block_clock;
+            v->queue = s3_ghost_has(key, b + k) ? S3_MAIN : S3_SMALL; v->freq = 0;
             block_state(v, BLK_USED);
         } else {
-            v->used = ++block_clock;
+            if (v->state == BLK_USED && v->freq < 3) v->freq++;
+            else { v->queue = s3_ghost_has(key, b + k) ? S3_MAIN : S3_SMALL; v->freq = 0; v->used = ++block_clock; }
             block_state(v, BLK_USED);
         }
         seen_set(key, b + k);
-        if (!first) first = v;
+        if (k == 0) first = v;
     }
+    if (slot >= 0) { inflight[slot].on = 0; pthread_cond_broadcast(&blk_cv); }
     if (own_buf) free(buf);
-    if (first) first->used = ++block_clock;     // the block asked for is the newest
     return first;
 }
 
@@ -1009,6 +1460,7 @@ static void pre_level_ex(const char *lv, int spec) {
     pre_warm_bytes = 0;
     pre_ready = 0;
     pre_need_parse = 1;
+    files_trim_cache(1);
     pthread_cond_broadcast(&pre_cv);
     pthread_mutex_unlock(&blk_mu);
     pre_spawn_upto(1);              // pre_parse adds the rest for a real level
@@ -1121,21 +1573,112 @@ static void pre_parse(void) {     // the caller claimed pre_need_parse; blk_mu n
     pre_spawn_upto(want);
 }
 
+// ---- non-blocking async streaming audio (music & voice refills never stall the guest thread) --------------------------------
+// When S_Sound::refill holds IDirectSoundBuffer::Lock and calls S_WaveLoader::getData -> R_UnbufferedFileStream::read -> ReadFile,
+// the bytes being read are guaranteed pure PCM samples (never headers or level data, any archive/language/mod).
+// If the blocks are not yet in cache, enqueue a 1 MB async prefetch on pre_main workers (highest priority) and wait at most
+// AUD_WAIT_MS before answering with PCM silence (0x80 for 8-bit, 0x00 for 16-bit) so slow network reads never freeze gameplay.
+extern int rn_dsound_stream_silence(uint8_t *sil_byte);
+extern void rn_dsound_note_late_silence(void);
+#define AUD_WAIT_MS 16             // fast local/cached fetches finish inside 1 frame; stalled network yields silence at <=16 ms
+#define AUD_RUN 4                  // 4 x 256 KB = one 1 MB piece (~12 s of 8-bit stereo 44.1 kHz audio)
+#define AUD_NQ 8
+static struct { char real[256]; uint64_t key, b0, fsize, t0; int state; } aud_q[AUD_NQ];   // blk_mu; 0 free, 1 asked, 2 in flight
+static unsigned aud_silent;
+static int aud_ask(const GFile *g, uint64_t key, uint64_t b) {     // blk_mu held: returns slot or -1 if queue full
+    uint64_t b0 = b / AUD_RUN * AUD_RUN;
+    int slot = -1;
+    for (int i = 0; i < AUD_NQ; i++) {
+        if (aud_q[i].state && aud_q[i].key == key && aud_q[i].b0 == b0) return i;
+        if (!aud_q[i].state && slot < 0) slot = i;
+    }
+    if (slot < 0) return -1;
+    snprintf(aud_q[slot].real, sizeof aud_q[slot].real, "%s", g->real);
+    aud_q[slot].key = key; aud_q[slot].b0 = b0; aud_q[slot].fsize = g->size; aud_q[slot].t0 = now_us(); aud_q[slot].state = 1;
+    pthread_cond_broadcast(&pre_cv);
+    return slot;
+}
+static int aud_blocks_ready(uint64_t key, uint64_t b0, uint64_t b1) {     // blk_mu held
+    for (uint64_t k = b0; k <= b1; k++) if (!block_find(key, k)) return 0;
+    return 1;
+}
+// 1: answered with PCM silence (never stalls the guest thread). 0: blocks are cached or not a streaming audio refill.
+static int aud_read(GFile *g, uint64_t at, uint8_t *dst, uint32_t n) {
+    uint8_t sil = 0;
+    if (!n || !rn_dsound_stream_silence(&sil)) return 0;
+    uint64_t key = path_key(g->real), b0 = at / BLOCK, b1 = (at + n - 1) / BLOCK;
+    int silent = 0;
+    uint64_t from = now_us();
+    pthread_mutex_lock(&blk_mu);
+    if (!aud_blocks_ready(key, b0, b1)) {
+        if (pre_spawned == 0) {
+            pthread_mutex_unlock(&blk_mu);
+            pre_spawn_upto(pre_workers() < 2 ? 1 : 2);
+            pthread_mutex_lock(&blk_mu);
+        }
+        if (pre_spawned > 0) {
+            while (!aud_blocks_ready(key, b0, b1)) {
+                int q = -1;
+                for (uint64_t k = b0; k <= b1; k++) if (!block_find(key, k)) { q = aud_ask(g, key, k); break; }
+                uint64_t next = (b1 / AUD_RUN + 1) * AUD_RUN;
+                if (next * BLOCK < g->size && !block_find(key, next)) aud_ask(g, key, next);
+                if (q < 0 || now_us() - (aud_q[q].t0 < from ? aud_q[q].t0 : from) >= AUD_WAIT_MS * 1000) { silent = 1; break; }
+                pthread_mutex_unlock(&blk_mu);
+                gil_release(); usleep(2000); gil_acquire();
+                pthread_mutex_lock(&blk_mu);
+            }
+        }
+    } else if (pre_spawned > 0) {
+        uint64_t next = (b1 / AUD_RUN + 1) * AUD_RUN;     // always keep the next 1 MB piece warming ahead of the play cursor
+        if (next * BLOCK < g->size && !block_find(key, next)) aud_ask(g, key, next);
+    }
+    pthread_mutex_unlock(&blk_mu);
+    if (!silent) return 0;
+    memset(dst, sil, n);
+    rn_dsound_note_late_silence();
+    if (++aud_silent <= 8 || filelog())
+        rn_log("files: async audio stream %s @ %llu late, %u B silence (0x%02x)", g->real, (unsigned long long)at, n, sil);
+    return 1;
+}
+static int aud_work(void) {        // prefetch worker, blk_mu held: fetches one queued audio piece; 0 when none waits
+    int q = -1;
+    for (int i = 0; i < AUD_NQ && q < 0; i++) if (aud_q[i].state == 1) q = i;
+    if (q < 0) return 0;
+    char real[256]; snprintf(real, sizeof real, "%s", aud_q[q].real);
+    uint64_t key = aud_q[q].key, b0 = aud_q[q].b0, fsize = aud_q[q].fsize;
+    aud_q[q].state = 2;
+    pthread_mutex_unlock(&blk_mu);
+    uint8_t *buf = malloc(AUD_RUN * BLOCK);
+    uint64_t left = fsize > b0 * BLOCK ? fsize - b0 * BLOCK : 0;
+    int r = (buf && left) ? web_read(real, (double)(b0 * BLOCK), buf, (int)(left < AUD_RUN * BLOCK ? left : AUD_RUN * BLOCK)) : 0;
+    pthread_mutex_lock(&blk_mu);
+    for (uint64_t k = 0; r > 0 && k < AUD_RUN && k * BLOCK < (uint64_t)r; k++) {
+        if (block_find(key, b0 + k)) continue;
+        Block *v = block_slot(0);
+        if (!v || (!v->p && !(v->p = malloc(BLOCK)))) break;
+        uint32_t len = (uint64_t)r - k * BLOCK < BLOCK ? (uint32_t)((uint64_t)r - k * BLOCK) : BLOCK;
+        memcpy(v->p, buf + k * BLOCK, len);
+        v->key = key; v->blk = b0 + k; v->len = len; v->used = ++block_clock; v->queue = S3_SMALL; v->freq = 0;
+        block_state(v, BLK_USED);
+        seen_set(key, b0 + k);
+    }
+    aud_q[q].state = 0;
+    pthread_cond_broadcast(&blk_cv);
+    free(buf);
+    return 1;
+}
 static void *pre_main(void *arg) {
     int id = (int)(intptr_t)arg;
-    uint8_t *buf = malloc(PCHUNK * BLOCK);
-    if (!buf) {
-        pthread_mutex_lock(&blk_mu); pre_spawned--; pthread_mutex_unlock(&blk_mu);
-        rn_threads_live(-1, "prefetch");
-        return NULL;
-    }
+    uint8_t *buf = NULL;
     files_load();                  // each worker has its own Module.rnUrls
     const uint64_t warm_cap = (flag_on("RN_LOWMEM") || flag_on("RN_COMPACT")) ? (32u << 20) : (96u << 20);
     unsigned kick = 0;
     pthread_mutex_lock(&blk_mu);
     for (;;) {
+        if (aud_work()) continue;      // live streaming audio first: never stalls behind packs or speculative hints
         if (id < 2 && kick != pk_kick) {   // a level pack replaced the queue: its segments, then back here
             kick = pk_kick;
+            if (buf) { free(buf); buf = NULL; }
             pthread_mutex_unlock(&blk_mu);
             pk_pump(id);
             pthread_mutex_lock(&blk_mu);
@@ -1150,13 +1693,22 @@ static void *pre_main(void *arg) {
         }
         if (pq_head == pq_tail && pre_ready && pre_lv[0] && !pre_done_lv[0])
             snprintf(pre_done_lv, sizeof pre_done_lv, "%s", pre_lv);
-        if (pq_head == pq_tail || (pre_spec && id > 0)) { pthread_cond_wait(&pre_cv, &blk_mu); continue; }
+        if (pq_head == pq_tail || (pre_spec && id > 0)) {
+            if (buf) { free(buf); buf = NULL; }
+            files_trim_cache(1);
+            pthread_cond_wait(&pre_cv, &blk_mu);
+            continue;
+        }
         if (pre_spec && __atomic_load_n(&guest_reading, __ATOMIC_RELAXED) > 0) {   // a guess yields to the guest's reads
             pthread_mutex_unlock(&blk_mu); usleep(40000); pthread_mutex_lock(&blk_mu); continue;
         }
         unsigned q = pq_head % NPQ;
         if (rn_zwarm(pq[q].real)) {     // no budget: the browser's cache holds it
-            if (pre_spec && pre_warm_bytes >= warm_cap) { pthread_cond_wait(&pre_cv, &blk_mu); continue; }   // until a real request
+            if (pre_spec && pre_warm_bytes >= warm_cap) {
+                if (buf) { free(buf); buf = NULL; }
+                pthread_cond_wait(&pre_cv, &blk_mu);
+                continue;
+            }   // until a real request
             if (!pre_spec && warm_active >= 1 && __atomic_load_n(&guest_reading, __ATOMIC_RELAXED) > 0) {
                 pthread_mutex_unlock(&blk_mu); usleep(10000); pthread_mutex_lock(&blk_mu); continue;   // one warmer while the guest reads
             }
@@ -1188,11 +1740,15 @@ static void *pre_main(void *arg) {
             warm_active--;
             continue;
         }
-        uint32_t cap = cache_limit() / 4;
+        uint32_t cap = keep_limit() < cache_limit() ? keep_limit() / 2 : cache_limit() / 4;
         if (cap < PCHUNK) cap = PCHUNK;     // a tiny cache: still one chunk at a time, never a wait that cannot end
         if ((uint32_t)pre_count + PCHUNK > cap) {
             if (pre_spec) { pq_head++; continue; }   // menu guess: skip non-z block-cache overflow so later .ldb zwarm entries still warm
-            pthread_mutex_unlock(&blk_mu); usleep(20000); pthread_mutex_lock(&blk_mu); continue;
+            struct timespec ts = wait_deadline_ms(50);
+            pre_waiters++;
+            pthread_cond_timedwait(&pre_cv, &blk_mu, &ts);
+            pre_waiters--;
+            continue;
         }
         uint64_t key = path_key(pq[q].real), b0 = pq[q].b0, b1 = pq[q].b1;
 #define PRE_HAVE(x) (block_find(key, x) || in_flight(key, x) || seen_get(key, x))   // the guest or another helper got there first
@@ -1204,6 +1760,12 @@ static void *pre_main(void *arg) {
         int slot = -1;
         for (int i = 0; i < 4 && b0 <= b1; i++) if (!inflight[i].on) { slot = i; break; }
         if (b0 > b1 || slot < 0) continue;      // nothing to bring, or all four lanes busy (cannot happen with NPRE 4 threads)
+        if (!buf && !(buf = malloc(PCHUNK * BLOCK))) {
+            pre_spawned--;
+            pthread_mutex_unlock(&blk_mu);
+            rn_threads_live(-1, "prefetch");
+            return NULL;
+        }
         inflight[slot].key = key; inflight[slot].b0 = b0; inflight[slot].b1 = b1; inflight[slot].on = 1;
         char real[256]; snprintf(real, sizeof real, "%s", pq[q].real);
         pthread_mutex_unlock(&blk_mu);
@@ -1221,6 +1783,7 @@ static void *pre_main(void *arg) {
             block_state(v, BLK_PREFETCHED);
         }
         inflight[slot].on = 0;
+        pthread_cond_broadcast(&blk_cv);
     }
 }
 
@@ -1243,6 +1806,7 @@ typedef struct { uint64_t key, off, pos; uint32_t len; uint8_t done; } PkExt;
 enum PkState { PK_NONE, PK_FLIGHT, PK_HERE, PK_GONE };
 typedef struct { uint8_t *p; uint32_t len; int refs; enum PkState state; } PkSeg;
 static pthread_mutex_t pk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pk_cv = PTHREAD_COND_INITIALIZER;
 // One pack generation's arrays. refs: 1 while it is the pack's, +1 per thread that dropped pk_mu with them in hand (pk_get's
 // request, a pk_read): a lobby hover, another hover, then the JOIN start three packs while a worker is still inside pk_fetch.
 typedef struct { int refs; PkExt *e; int *by; PkSeg *s; } PkData;
@@ -1272,7 +1836,7 @@ EM_JS(int, pk_fetch, (const char *url, uint8_t *dst, int cap), {
     var u = UTF8ToString(url >>> 0), p = Module.rnFiles && Module.rnFiles.packs;
     if (p && p[u]) u = p[u];
     dst >>>= 0;
-    if (ENVIRONMENT_IS_PTHREAD) {
+    if (typeof ENVIRONMENT_IS_PTHREAD != 'undefined' && ENVIRONMENT_IS_PTHREAD) {
         var sig = Module._mpSig || (Module._mpSig = new Int32Array(new SharedArrayBuffer(12)));
         for (var t = 0; t < 4; t++) {
             Atomics.store(sig, 0, 0);
@@ -1324,7 +1888,20 @@ static void pk_report(Pack *P, const char *why) {     // under pk_mu
 }
 static void pk_free_seg(Pack *P, PkSeg *s) {           // under pk_mu
     if (s->state == PK_HERE) { free(s->p); s->p = NULL; P->held -= s->len; }
-    s->state = PK_GONE;
+    // Let go before all of it was read (a phone's budget): it comes again as this segment, which the page still holds (web/screens.js ahead), not as
+    // 1 MB pieces of the archive. New Game on an iPhone took 15 of those, 10 MB, on top of the pack (2026-12-27).
+    s->state = P->slot && s->refs > 0 ? PK_NONE : PK_GONE;
+}
+static void pk_reclaim_all(void) {
+    pthread_mutex_lock(&pk_mu);
+    for (int i = 0; i < 2; i++) {
+        Pack *P = &packs[i];
+        if (!P->on || !P->s) continue;
+        for (int k = 0; k < P->ns; k++)
+            if (P->s[k].state == PK_HERE) pk_free_seg(P, &P->s[k]);
+    }
+    pthread_cond_broadcast(&pk_cv);
+    pthread_mutex_unlock(&pk_mu);
 }
 static int pk_unread(Pack *P) {     // under pk_mu: an extent of it is still to be read
     for (int k = 0; k < P->ns; k++) if (P->s[k].state != PK_GONE && P->s[k].refs > 0) return 1;
@@ -1338,6 +1915,7 @@ static void pk_drop(Pack *P, const char *why) {     // under pk_mu: the pack let
     pk_unref(P->d);
     P->d = NULL; P->e = NULL; P->by = NULL; P->s = NULL; P->ne = P->ns = 0;
     P->on = 0; P->gen++; P->id[0] = 0;
+    pthread_cond_broadcast(&pk_cv);
 }
 static int pk_start1(int slot, const char *level, int armed, int how, int guest) {
     Pack *P = &packs[slot];
@@ -1443,7 +2021,12 @@ static PkSeg *pk_get(Pack *P, int k, unsigned gen, int guest) {
             d->refs++;
             pthread_mutex_unlock(&pk_mu);
             if (guest) gil_release();
-            usleep(1000);
+            pthread_mutex_lock(&pk_mu);
+            if (P->gen == gen && s->state == PK_FLIGHT) {
+                struct timespec ts = wait_deadline_ms(50);
+                pthread_cond_timedwait(&pk_cv, &pk_mu, &ts);
+            }
+            pthread_mutex_unlock(&pk_mu);
             if (guest) gil_acquire();
             pthread_mutex_lock(&pk_mu);
             pk_unref(d);
@@ -1453,6 +2036,18 @@ static PkSeg *pk_get(Pack *P, int k, unsigned gen, int guest) {
         P->held += s->len; if (P->held > P->peak) P->peak = P->held;
         uint32_t len = s->len;
         uint8_t *p = malloc(len);
+        if (!p) {
+            // Reclaim already-loaded pack segments (even handed boot-light segments under OOM) and cached file blocks, then retry once.
+            for (int pi = 0; pi < 2; pi++) if (packs[pi].on && packs[pi].s)
+                for (int j = 0; j < packs[pi].ns; j++) if (packs[pi].s[j].state == PK_HERE) pk_free_seg(&packs[pi], &packs[pi].s[j]);
+            pthread_mutex_unlock(&pk_mu);
+            pthread_mutex_lock(&blk_mu);
+            files_evict_all_locked();
+            pthread_mutex_unlock(&blk_mu);
+            p = malloc(len);
+            pthread_mutex_lock(&pk_mu);
+            if (P->gen != gen) { free(p); pthread_cond_broadcast(&pk_cv); return NULL; }
+        }
         char url[160]; snprintf(url, sizeof url, "/packs/%s/%d.br", P->id, k);
         d->refs++;
         pthread_mutex_unlock(&pk_mu);
@@ -1461,9 +2056,10 @@ static PkSeg *pk_get(Pack *P, int k, unsigned gen, int guest) {
         if (guest) gil_acquire();
         pthread_mutex_lock(&pk_mu);
         pk_unref(d);
-        if (P->gen != gen) { free(p); return NULL; }
-        if (r != (int)len) { free(p); P->held -= len; s->state = PK_GONE; rn_log("files: pack segment %s: %d of %u B", url, r, len); return NULL; }
+        if (P->gen != gen) { free(p); pthread_cond_broadcast(&pk_cv); return NULL; }
+        if (r != (int)len) { free(p); P->held -= len; s->state = PK_GONE; pthread_cond_broadcast(&pk_cv); rn_log("files: pack segment %s: %d of %u B", url, r, len); return NULL; }
         s->p = p; s->state = PK_HERE;
+        pthread_cond_broadcast(&pk_cv);
     }
 }
 static void pk_pump(int id) {       // on prefetch worker id (pre_main), until the level pack is fetched or replaced
@@ -1472,6 +2068,10 @@ static void pk_pump(int id) {       // on prefetch worker id (pre_main), until t
     pthread_mutex_lock(&pk_mu);
     unsigned gen = P->gen;
     while (P->on && P->gen == gen) {
+        pthread_mutex_unlock(&pk_mu);
+        pthread_mutex_lock(&blk_mu); aud_work(); pthread_mutex_unlock(&blk_mu);     // streaming audio never waits behind a level pack
+        pthread_mutex_lock(&pk_mu);
+        if (!P->on || P->gen != gen) break;
         while (P->next < P->ns && P->s[P->next].state != PK_NONE) P->next++;
         if (P->next >= P->ns) break;
         // Before the engine names the level (the boot hint), only while the boot pack comes from the page's memory, never ahead
@@ -1524,7 +2124,9 @@ static uint32_t pk_read(Pack *P, uint64_t key, uint64_t at, uint8_t *dst, uint32
             P->top = k;
             // Only over the budget: the read order differs from the recording's (a chapter pick through web/ffwd.js read
             // segment 19 early), and freeing everything PK_LAG behind sent 17.6 MB of the pack back to the server as pieces.
-            int over = P->held > (uint64_t)cache_limit() / 2 * BLOCK;
+            // Never for budget alone when the page handed the pack over: the light boot pack (17.2 MB) is just past a phone's 16 MB,
+            // and letting its first segment go early downloaded 1.1 MB of it again as pieces on every first visit.
+            int over = !P->handed && P->held > (uint64_t)cache_limit() / 2 * BLOCK;
             for (int j = 0; j < k - PK_LAG; j++) if (P->s[j].state == PK_HERE && (over || P->s[j].refs <= 0)) pk_free_seg(P, &P->s[j]);
         }
     }
@@ -1533,7 +2135,7 @@ static uint32_t pk_read(Pack *P, uint64_t key, uint64_t at, uint8_t *dst, uint32
         if (at + got == x->off + x->len && !x->done) {
             x->done = 1;
             for (uint64_t j = x->pos / P->seg; j <= (x->pos + x->len - 1) / P->seg; j++)
-                if (--P->s[j].refs <= 0 && P->s[j].state == PK_HERE && ((int)j < P->top - PK_LAG || P->held > (uint64_t)cache_limit() / 2 * BLOCK))
+                if (--P->s[j].refs <= 0 && P->s[j].state == PK_HERE && ((int)j < P->top - PK_LAG || (!P->handed && P->held > (uint64_t)cache_limit() / 2 * BLOCK)))
                     pk_free_seg(P, &P->s[j]);
             int left = 0;
             for (int j = 0; j < P->ns && !left; j++) left = P->s[j].state != PK_GONE && P->s[j].refs > 0;
@@ -1559,11 +2161,58 @@ static int pk_start(int slot, const char *level, int armed, int how, int guest) 
         pre_gen++;
         pre_lv[0] = 0;
         snprintf(pre_done_lv, sizeof pre_done_lv, "%s", level);
+        files_trim_cache(1);
         pthread_mutex_unlock(&blk_mu);
     }
     return 1;
 }
+// A stored world takes along the blocks read last and the next ones of its stream (the music): the woken game's first frames then
+// read nothing. files_ahead asks a helper for those that are not here yet; 1 while they are on their way.
+#define AHEAD 3
+int files_ahead(void) {
+    static uint64_t asked;
+    int need = 0;
+    pthread_mutex_lock(&blk_mu);
+    for (uint64_t b = miss.blk + 1; miss.key && b <= miss.blk + AHEAD; b++) if (!block_find(miss.key, b)) need = 1;
+    if (need && asked != miss.blk + 1 && pq_head == pq_tail && pre_spawned > 0) {
+        unsigned k = pq_tail++ % NPQ;
+        snprintf(pq[k].real, sizeof pq[k].real, "%s", miss.real); pq[k].b0 = miss.blk + 1; pq[k].b1 = miss.blk + AHEAD;
+        asked = miss.blk + 1; pre_spec = 0;
+        pthread_cond_broadcast(&pre_cv);
+    }
+    pthread_mutex_unlock(&blk_mu);
+    return need && pre_spawned > 0;
+}
+static void blocks_born(void) {
+    static uint8_t take[NBLOCKS];
+    int n = 0;
+    SNAP(miss);
+    pthread_mutex_lock(&blk_mu);
+    if (!rn_born_load) for (int i = 0; i < NBLOCKS; i++) {
+        Block *b = &blocks[i];
+        take[i] = b->state != BLK_FREE && ((b->state == BLK_USED && b->used + 8 > block_clock) || (b->key == miss.key && b->blk > miss.blk && b->blk <= miss.blk + AHEAD));
+        n += take[i];
+    }
+    SNAP(n);
+    for (int i = 0; n > 0; i++) {
+        if (!rn_born_load && !take[i]) continue;
+        Block v = {0}, *b = rn_born_load ? block_slot(0) : &blocks[i];
+        if (!rn_born_load) v = *b;
+        SNAP(v.key); SNAP(v.blk); SNAP(v.len);
+        uint8_t *p = snap_blob(b->p, v.len);
+        if (rn_born_load) {
+            if (!p) break;
+            p = realloc(p, BLOCK);            // a slot's room is always a whole block
+            if (!p) break;
+            b->p = p; b->key = v.key; b->blk = v.blk; b->len = v.len; b->used = ++block_clock;
+            block_state(b, BLK_USED);
+        }
+        n--;
+    }
+    pthread_mutex_unlock(&blk_mu);
+}
 static void level_prefetch_start(void) {
+    if (getenv("RN_BORN")) return;    // a woken world is past every boot and level read (host/moment.c)
     pk_start(0, "boot", 1, 0, 0);     // the boot pack, then the level's (before threads_init: no GIL yet)
     const char *e = getenv("RN_LEVELHINT");
     if (!e || !*e) return;
@@ -1615,7 +2264,15 @@ void files_level_from_save(int slot, const char *path) {
     (void)slot; (void)path;
 #endif
 }
+static int64_t gf_read1(int id, uint64_t off, uint8_t *dst, uint32_t n);
 int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
+    int bp = bp_in(BP_FILE);
+    int64_t r = gf_read1(id, off, dst, n);
+    if (bp >= 0) rn_bp[BP_NFILE]++;
+    bp_out(bp);
+    return r;
+}
+static int64_t gf_read1(int id, uint64_t off, uint8_t *dst, uint32_t n) {
 #ifdef __EMSCRIPTEN__
     // Cached archive reads also separate long stretches of level initialization.
     d3d_load_checkpoint();
@@ -1640,6 +2297,7 @@ int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
             if (got) { done += got; continue; }
             if (end - at < want) want = (uint32_t)(end - at);
         }
+        if (aud_read(g, at, dst + done, want)) { done += want; continue; }
         if (want >= BLOCK) {        // large reads go straight to the destination, up to the first block a helper brought or is bringing
             uint64_t key = path_key(real), b = at / BLOCK, e = (at + want - 1) / BLOCK, k = b;
             pthread_mutex_lock(&blk_mu);
@@ -1755,6 +2413,21 @@ int gf_create(const char *gpath, int disp, int *existed) {
         g->size = size;
     } else g->dirty = 1;                                      // created or truncated: exists from now on
     // A file that existed keeps its old bytes on the server until the game closes the new one: a save is never half-empty.
+    // The game deletes a save before it rewrites it: then the DELETE still waits (gf_delete), and the file only enters the
+    // table here; the PUT at close replaces the old bytes.
+#ifdef __EMSCRIPTEN__
+    if (g->dirty && r != 0 && del_take(real + 5)) {
+        SaveEnt *e = save_add(real + 5, 0);
+        if (!e || e->dir) {                                   // out of memory: no handle, and the DELETE goes out as before
+            save_send(real + 5, NULL, 0, 0, 1);
+            free(g->data); g->data = NULL; g->used = g->refs = g->save = 0;
+            return -1;
+        }
+        free(e->data);
+        e->data = NULL;
+        e->size = 0;
+    } else
+#endif
     if (g->dirty && r != 0) gf_flush(k);
     snprintf(last_open, sizeof last_open, "%s", gpath);
     return k;
@@ -1853,7 +2526,9 @@ int gf_delete(const char *gpath) {
 #ifdef __EMSCRIPTEN__
     SaveEnt *e = save_get(real + 5);
     if (!e) return -1;
-    save_send(e->rel, NULL, 0, 0, 1);
+    if (!e->dir && ndel_wait < (int)(sizeof del_wait / sizeof del_wait[0]) && strlen(e->rel) < sizeof del_wait[0])
+        snprintf(del_wait[ndel_wait++], sizeof del_wait[0], "%s", e->rel);   // sent by the next save request or Present
+    else save_send(e->rel, NULL, 0, 0, 1);
     free(e->data);
     *e = saves[--nsaves];
     return 0;
@@ -1981,4 +2656,30 @@ int layer_store(const char *name, const uint8_t *src, int n) {
     int r = gf_write(id, 0, src, (uint32_t)n) == n ? 0 : -1;
     gf_close(id);
     return r;
+}
+#ifdef __EMSCRIPTEN__
+#else
+void files_reclaim_mem(void) {}
+#endif
+// host/moment.c: the open files by name. One the game was writing is not carried: the caller tries again later.
+int files_born(Ctx *c) {
+    (void)c;
+#ifdef __EMSCRIPTEN__
+    blocks_born();
+#endif
+    SNAP(cwd); SNAP(last_open);
+    int n = 0;
+    for (int k = 0; k < MAXF; k++) n += files[k].used;
+    SNAP(n);
+    for (int k = 0, j = 0; j < n; j++, k++) {
+        while (!rn_born_load && !files[k].used) k++;
+        SNAP(k);
+        GFile *g = &files[k];
+        if (!rn_born_load && (g->save || g->f)) return 1;
+        snap(g, sizeof *g);
+        g->data = snap_blob(g->data, (size_t)g->size);
+        void *lit = snap_blob((void *)g->literal, (size_t)g->size);
+        if (rn_born_load) g->literal = lit;
+    }
+    return 0;
 }

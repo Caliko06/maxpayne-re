@@ -24,21 +24,6 @@ const GM_PENDING = 0xb4;            // game mode: pending action read by 0x45196
 const GM_LEVEL = 0xcc;              // std::string (MSVC6): chars at +4, length at +8; set at the end of 0x44fda0, cleared by 0x44fba0
 const GM_READY = [0x1074, 0x1080];  // both non-zero once the level is up (0x1080: player wrapper, 0x451e50)
 
-// A short note over the game (a mark, a download, a save or the telemetry refused). Outside startTelemetry: ?telemetry=0
-// must not hide a failed save.
-const pageNote = (() => {
-  let note = null, timer = 0;
-  return (text, ms) => {
-    if (!note) {
-      note = document.createElement('div');
-      note.className = 'mp-notice'; note.style.top = '12px'; note.style.bottom = 'auto'; note.style.display = 'none'; note.setAttribute('role', 'status');
-      document.body.appendChild(note);
-    }
-    note.textContent = text; note.style.display = 'block';
-    clearTimeout(timer); timer = setTimeout(() => note.style.display = 'none', ms);
-  };
-})();
-
 function startTelemetry(M, t0, log, logLines) {
   // Only tools/serve.py on this Mac takes POST /telemetry; on a static host (maxpayne.cc, R2) every post answers 401.
   const want = new URLSearchParams(location.search).get('telemetry');
@@ -62,7 +47,7 @@ function startTelemetry(M, t0, log, logLines) {
   let dv = null;
   const view = () => (dv && dv.buffer === M.HEAPU8.buffer) ? dv : (dv = new DataView(M.HEAPU8.buffer));
   const gbase = () => U()[W + 10];
-  const guestLimit = (M.ENV?.RN_GUEST_MB ? +M.ENV.RN_GUEST_MB * 1048576 : 0x50000000);
+  const guestLimit = M.ENV?.RN_GROW ? +M.ENV.RN_GROW * 1048576 : (M.ENV?.RN_GUEST_MB ? +M.ENV.RN_GUEST_MB * 1048576 : 0x50000000);
   const ok = a => a >= 0x10000 && a < guestLimit;                 // host.h GUEST_MEM on the web
   const g32 = a => { const b = gbase(); return b && ok(a) ? view().getUint32(b + a, true) : 0; };
   const gsAddr = M._rn_gamestate_addr ? M._rn_gamestate_addr() >>> 2 : 0;
@@ -166,19 +151,20 @@ function startTelemetry(M, t0, log, logLines) {
   } catch {}
   // Display pacing: web/gpu.js RN_PACE counts the frames that reached the canvas. Per animation frame: none = the screen
   // showed the previous frame again (a repeat); n > 1 = n - 1 frames never shown. Every 5 s: event 'vsync'.
-  let vt = 0, vShown = 0, vDropped = 0, vTicks = 0, vRep = 0, vDrop = 0, vSum = 0, vMax = 0;
+  let vt = 0, vShown = 0, vDropped = 0, vWorkerRep = 0, vTicks = 0, vRep = 0, vDrop = 0, vSum = 0, vMax = 0;
   const vtick = now => {
     const P = globalThis.RN_PACE || { shown: 0, dropped: 0 }, n = P.shown - vShown;
     if (vt) {
       const dt = now - vt; vTicks++; vSum += dt; vMax = Math.max(vMax, dt);
-      if (n === 0) vRep++; else vDrop += n - 1;
+      if (P.worker) { vRep += (P.repeats || 0) - vWorkerRep; }
+      else { if (n === 0) vRep++; else vDrop += n - 1; }
       vDrop += P.dropped - vDropped;
       if (vSum >= 5000) {
         event('vsync', { hz: r1(1000 * vTicks / vSum), ticks: vTicks, rep: vRep, drop: vDrop, maxMs: r1(vMax) });
         vTicks = vRep = vDrop = vSum = vMax = 0;
       }
     }
-    vt = now; vShown = P.shown; vDropped = P.dropped;
+    vt = now; vShown = P.shown; vDropped = P.dropped; vWorkerRep = P.repeats || 0;
     requestAnimationFrame(vtick);
   };
   requestAnimationFrame(vtick);

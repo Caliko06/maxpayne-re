@@ -125,6 +125,32 @@ typedef struct { uint32_t seq, done, sent, failed, cancel; char line[4096]; } Ju
 static JumpBox box;
 uint32_t rn_jump_box(void) { return (uint32_t)(uintptr_t)&box; }
 
+// Jump to Chapter, Solo (host/cheats.c): the game's own New Game item, menu.txt:112-118 (x_data d349), with gm_init(<chapter>) and
+// without gm_setgamelevel, so the chapter keeps the difficulty in play. X_MenuItem::select 0x637100 sends an item's [Message] lines
+// through X_MessageQueue::send 0x51b6a0 right after onItemSelect 0x42a500 (our hook); send_line ends in that same send. The resets
+// go out now, in the item's own frame. gm_init, the mode switch and the loadout go through the mailbox: its gates hold '@inv' until
+// the new level is up, so a line meant for the new level never lands on the old one. A batch still running is dropped first.
+void jump_chapter(Ctx *c, const char *level, const char *inv) {
+    static const char *const reset[] = {
+        "maxpayne_graphicnovelmode->mpgnm_removeallnotes();",
+        "maxpayne_gamemode->gm_ResetShootDodgeBulletTimeCounters();",
+        "maxpayne_gamemode->gm_resetlevelitems();",
+        "maxpayne_gamemode->gm_resetperformancemeasurements();",
+    };
+    int sent = 0;
+    for (size_t i = 0; i < sizeof reset / sizeof *reset; i++) sent += send_line(c, reset[i]) != 0;
+    if (jump.next && *jump.next) {
+        rn_log("RN_JUMP: batch %u dropped for a chapter jump", jump.cur);
+        jump.next += strlen(jump.next);
+        jump.need_drop = 0; jump.skip_modeswitch = 0;
+        if (jump.cur) __atomic_store_n(&box.done, jump.cur, __ATOMIC_RELEASE);
+    }
+    snprintf(box.line, sizeof box.line, "maxpayne_gamemode->gm_init(%s);|x_modeswitch->s_modeswitch(game);%s%s",
+             level, inv && *inv ? "|!@inv:" : "", inv && *inv ? inv : "");
+    __atomic_store_n(&box.seq, __atomic_load_n(&box.seq, __ATOMIC_ACQUIRE) + 1u, __ATOMIC_RELEASE);
+    rn_log("RN_JUMP: chapter %s: %d/4 New Game resets sent, loadout %s", level, sent, inv && *inv ? "queued" : "none");
+}
+
 // GameMode = [ModeSwitch + 0x80]: its pending request GM+0xb4 and player wrapper GM+0x1080 (0x451e50).
 static uint32_t gm_field(Ctx *c, uint32_t off) {
     uint32_t ms = rd(c, 0x8a6338 + 0xc8), gm = ms ? rd(c, ms + 0x80) : 0;
@@ -189,7 +215,7 @@ void jump_poll(Ctx *c) {
     int init = strcasestr(line, "gm_init(") != NULL;
     int mode_game = strcasestr(line, "s_modeswitch(game)") != NULL || strcasestr(line, "s_modeswitch( game )") != NULL;
     int load = strcasestr(line, "s_loadgame(") != NULL || strcasestr(line, "s_loadlastsavedgame(") != NULL;
-    int sys = init || load || strcasestr(line, "s_modeswitch(");
+    int sys = init || load || strcasestr(line, "s_modeswitch(") || strcasestr(line, "gm_setgamelevel(");   // the menu's New Game sends all three
     if ((jump.skip_modeswitch || mode == 2) && mode_game) {
         // gm_init() from live Game (mode==3), or an opening Graphic Novel (mode==2) already entered from Pause Menu,
         // already switched out of Menu; a trailing s_modeswitch(game) would deadlock waiting for mode==1 || mode==3.

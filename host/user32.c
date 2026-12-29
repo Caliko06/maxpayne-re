@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <strings.h>
 #include "host.h"
+#include "moment.h"
 
 #define DESK_W rn_screen_w
 #define DESK_H rn_screen_h
@@ -843,3 +844,13 @@ const Api user32_apis[] = {
     U(wvsprintfA, 3), {"user32.dll", "wsprintfA", -1, wsprintfA_},
 };
 const int user32_api_count = sizeof user32_apis / sizeof user32_apis[0];
+// host/moment.c: the desktop as the game left it, with an empty message queue.
+int user32_born(Ctx *c) {
+    (void)c;
+    int cls[64];
+    for (int k = 0; k < 64; k++) cls[k] = windows[k].cls ? (int)(windows[k].cls - classes) : -1;
+    SNAP(classes); SNAP(nclasses); SNAP(windows); SNAP(nwindows); SNAP(cls);
+    for (int k = 0; k < 64; k++) windows[k].cls = cls[k] < 0 ? NULL : &classes[cls[k]];
+    SNAP(focus); SNAP(active); SNAP(gui_tid); SNAP(cursor_x); SNAP(cursor_y); SNAP(hooks); SNAP(hook_seq); SNAP(seq); SNAP(props); SNAP(capture);
+    return 0;
+}

@@ -29,6 +29,12 @@ typedef struct {
     uint16_t tex_used;          // ps: t registers declared by tex/texcoord
     uint8_t defd[256];          // def: constants the shader defines (they win over the device's)
     float defs[256][4];
+    // Specialization flags:
+    //   alpha_test (ps): 0 off/ALWAYS, 1..7 specialized D3DCMPFUNC, 9 dynamic u.af.x (programmable PS)
+    //   fog_on (ps):     0 off, 1 unconditional FFP fog, 2 dynamic u.af.y (programmable PS)
+    //   vo_t4 (vs/ps):   bit k = 1 -> t<k> is vec4f (projected/texcoord/texkill/prog), 0 -> vec2f
+    //   vo_fog (vs):     1 forces @location(2+GPU_STAGES) fog even if VS never writes oFog
+    uint8_t alpha_test, fog_on, vo_t4, vo_fog;
 } Sm1;
 
 // 0 = decoded; else *err says why (an unknown opcode or token).
@@ -40,7 +46,7 @@ void sm1_disasm(const Sm1 *s, void (*out)(const char *line));
 // Returns a malloc'd string.
 //   group 0 binding 0: uniform U (host/gpu.h GpuU), both stages.
 //   group 1 binding 2k / 2k+1: sampler / texture_2d of stage k (ps).
-//   vs input v<n> at @location(n); varyings: 0 oD0, 1 oD1, 2+k oTk, 10 oFog.
+//   vs input v<n> at @location(n); varyings: 0 oD0, 1 oD1, 2+k oTk (k < GPU_STAGES), 2+GPU_STAGES oFog.
 char *sm1_wgsl(const Sm1 *s);
 
 // Interpreter. A vertex: 16 inputs in, outputs out (oPos, oD0, oD1, oT0..7, oFog). A pixel: the

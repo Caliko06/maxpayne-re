@@ -30,6 +30,10 @@ IMAGES = [
 ]
 PLUGINS = {"e2_d3d8_driver_mfc.dll"}
 HEAP_LO = 0x11000000      # host/host.h: the guest heap starts above the last image
+if os.path.exists("census/pack.json"):      # only inside build/pack/ (tools/recomp/pack.py): the DLLs right after the exe
+    _pack = json.load(open("census/pack.json"))
+    HEAP_LO = _pack["heap_lo"]
+    IMAGES = [(f, next((b + d for lo, _, d in _pack["ranges"] if lo == b), b)) for f, b in IMAGES]
 
 
 def rebase(path, base):
@@ -60,7 +64,7 @@ def load(game):
         pe = pefile.PE(data=bytes(raw))
         pe.__raw = raw
         name = os.path.basename(rel).lower()
-        assert base + pe.OPTIONAL_HEADER.SizeOfImage <= (HEAP_LO if base >= 0x10000000 else 0x10000000), name
+        assert base + pe.OPTIONAL_HEADER.SizeOfImage <= (HEAP_LO if base != 0x400000 else min(b for _, b in IMAGES[1:])), name
         out[name] = (rel, base, pe)
     return out
 

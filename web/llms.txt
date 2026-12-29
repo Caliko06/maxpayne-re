@@ -1,0 +1,24 @@
+# MaxPayne.cc — Max Payne (2001) in the Browser
+
+> Max Payne (PC v1.05, 2001, Remedy Entertainment) statically recompiled from 10 x86 PE binaries (68,234 functions) to WebAssembly and WebGPU by Angel Miranda (Caliko06 / Miranda), Reverse Engineer & Systems Engineer (https://angelmiranda.dev/). No emulator.
+
+## Verified Technical Numbers
+- **68,234 x86 functions lifted** across 10 PE32 binaries (`MaxPayne.exe` + 5 MAX-FX engine DLLs + 4 VC++ 6.0 runtime DLLs), 0 failed.
+- **14.5 MB Brotli-11 WebAssembly** (`maxpayne.wasm.br`), 12,936 LoC custom C host (Win32, Direct3D 8, DirectInput 8, DirectSound 8).
+- **7,940 cases verified against Unicorn x86 CPU oracle**, 0 crashes.
+- **D3D8 Shader Model 1.x -> WebGPU WGSL** + Hor+ widescreen + 24 s cold phone load (down from 75.3 s).
+
+## Pages
+- [Play Max Payne](https://maxpayne.cc/)
+- [How it works](https://maxpayne.cc/how-it-works.html) ([Markdown](https://maxpayne.cc/how-it-works.md))
+- [FAQ](https://maxpayne.cc/faq.html) ([Markdown](https://maxpayne.cc/faq.md))
+- [Player guide](https://maxpayne.cc/guide.html)
+
+## Author & Related Static Recompilations
+- [Angel Miranda (Caliko06 / Miranda) Portfolio](https://angelmiranda.dev/)
+- [Max Payne technical writeup](https://angelmiranda.dev/updates/max-payne-in-the-browser/)
+- [Source code](https://github.com/Caliko06/maxpayne-re)
+- [Mafia II in the browser](https://mafia2.cc/)
+- [Max Payne 2 in the browser](https://maxpayne2.cc/)
+- [Need for Speed: Underground in the browser](https://nfsu.cc/)
+- [F1 Championship Edition (PS3) in the browser](https://f1champs.cc/)

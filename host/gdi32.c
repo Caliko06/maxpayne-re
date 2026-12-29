@@ -2,6 +2,7 @@
 // rn_screen_w x rn_screen_h, 32 bits per pixel, 96 DPI, Windows XP classic colours.
 // Handles: DCs 0x50000 + slot, system colour brushes 0x60000 + index.
 #include "host.h"
+#include "moment.h"
 
 #define DC_BASE 0x50000u
 #define NDC 64
@@ -60,3 +61,4 @@ const Api gdi32_apis[] = {
     GD(GetDeviceCaps, 2),
 };
 const int gdi32_api_count = sizeof gdi32_apis / sizeof gdi32_apis[0];
+int gdi32_born(Ctx *c) { (void)c; SNAP(dcs); return 0; }

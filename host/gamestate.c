@@ -75,6 +75,7 @@ typedef struct {
     float fire_mult;            // 366 [C+0x2b8]
     uint32_t cam_room;          // 367 active camera's room object [[GM+0x1074]+0x60] (rea/map/player.md): the frame of the view
                                 //     matrix host/coop.c publishes (web/hint.js maps a trigger from its room into this one)
+    uint32_t difficulty;        // 368 game mode chosen in New Game, [[GM+0x9f]+0xf9]: 1 normal, 2 nightmare, 3 hell, 4 timedmode (web/resume.js)
 } GameState;
 // One node of the AI movement network (rea/map/ai.md, navigation): what the driver path-finds over, as 0x438820 does.
 typedef struct { int32_t id; int32_t kind; uint32_t room; float pos[3]; int32_t nb[4]; } NavNode;
@@ -428,6 +429,8 @@ void gamestate_frame(Ctx *c) {
     }
     if (ok(c, gm, 0x1300)) {
         gs.pending = rd(c, gm + 0xb4);
+        uint32_t dif = rd(c, gm + 0x9f);
+        if (ok(c, dif, 0x100)) gs.difficulty = rd(c, dif + 0xf9);
         uint32_t nx = rd(c, gm + 0xe0);             // GM_Init handler 0x4555f0/0x455890: name of the level asked for
         if (gs.pending == 1 && ok(c, nx, 32)) copy_str(c, gs.next_level, nx, (uint32_t)strnlen((char *)c->mem + nx, 31));
         static char asked[32];      // host/files.c: the level's pack starts once per request

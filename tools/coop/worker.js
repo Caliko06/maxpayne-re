@@ -2,12 +2,16 @@
 // Exact protocol parity with tools/coop_relay.mjs (verified mechanically by tools/check_coop.mjs).
 // Routes (under existing maxpayne.cc/ws/*):
 //   GET  /health       -> { ok: true }
-//   GET  /ws/lobbies   -> { ok: true, lobbies: [...] } (public 1/2 rooms from singleton CoopDirectory DO)
+//   GET  /ws/lobbies   -> { ok: true, lobbies: [...], online } (public 1/2 rooms from singleton CoopDirectory DO)
+//                        ?p=<random page id> marks that page as online; online = pages seen in the last 150 s
 //   WS   /ws/<room>    -> CoopRoom DO (two-player room, hibernation-safe)
 const HEARTBEAT_ALARM_MS = 15000;
 const STALE_SOCKET_MS = 30000;
 const LOBBY_TTL_MS = 45000;
 const LOBBY_CACHE_MS = 2500;
+const ONLINE_TTL_MS = 150000; // a visible page beats every 60 s (web/coop.js)
+const ONLINE_FLUSH_MS = 5000;
+const MAX_ONLINE = 5000;
 const MAX_CTRL_TEXT = 512;
 const MAX_RTC_TEXT = 20480;
 const MAX_SDP = 16384;
@@ -20,7 +24,7 @@ const JSON_HDRS = {
   'cross-origin-resource-policy': 'cross-origin',
 };
 
-const DEFAULT_LOBBY = () => ({ isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false });
+const DEFAULT_LOBBY = () => ({ isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false, quick: false });
 
 export default {
   async fetch(req, env) {
@@ -42,6 +46,25 @@ export class CoopDirectory {
     this.ctx = ctx;
     this._cache = null;
     this._cacheAt = -Infinity;
+    this._seen = null; // page id -> last beat; one storage key holds it across a hibernation
+    this._flush = 0;
+  }
+
+  async presence(id, now) {
+    if (!this._seen) {
+      const saved = await this.ctx.storage.get('online');
+      this._seen ||= new Map(Array.isArray(saved) ? saved : []); // another request may have loaded it during the await
+    }
+    for (const [k, at] of this._seen) if (now - at > ONLINE_TTL_MS) this._seen.delete(k);
+    if (/^[\w-]{8,32}$/.test(id) && (this._seen.has(id) || this._seen.size < MAX_ONLINE)) {
+      this._seen.set(id, now);
+      // One write per 5 s however many pages beat; the pending timer also keeps the object awake until it is written.
+      this._flush ||= setTimeout(() => {
+        this._flush = 0;
+        this.ctx.storage.put('online', [...this._seen]).catch?.(() => {});
+      }, ONLINE_FLUSH_MS);
+    }
+    return this._seen.size;
   }
 
   async fetch(req) {
@@ -59,12 +82,14 @@ export class CoopDirectory {
         shareCheats: !!o.shareCheats,
         peers: Number.isInteger(o.peers) ? o.peers : 1,
         inGame: !!o.inGame,
+        quick: !!o.quick,
         updatedAt: now,
       };
       const seq = Number.isInteger(o.seq) ? o.seq : 0;
       const key = 'room:' + entry.room;
       const prev = await this.ctx.storage.get(key);
       if (prev && typeof prev.seq === 'number' && seq && seq < prev.seq) return Response.json({ ok: true, stale: true }, { headers: JSON_HDRS });
+      entry.since = prev && !prev.removed && prev.since ? prev.since : now; // how long this room has been waiting
       entry.seq = seq || ((prev?.seq || 0) + 1);
       await this.ctx.storage.put(key, entry);
       this._cache = null;
@@ -87,8 +112,9 @@ export class CoopDirectory {
       return Response.json({ ok: true }, { headers: JSON_HDRS });
     }
     if (req.method === 'GET') {
+      const online = await this.presence(url.searchParams.get('p') || '', now);
       if (this._cache && now >= this._cacheAt && now - this._cacheAt < LOBBY_CACHE_MS) {
-        return Response.json(this._cache, { headers: JSON_HDRS });
+        return Response.json({ ...this._cache, online }, { headers: JSON_HDRS });
       }
       const entries = await this.ctx.storage.list({ prefix: 'room:' });
       const lobbies = [];
@@ -108,7 +134,7 @@ export class CoopDirectory {
       const body = { ok: true, lobbies: lobbies.slice(0, 24) };
       this._cache = body;
       this._cacheAt = now;
-      return Response.json(body, { headers: JSON_HDRS });
+      return Response.json({ ...body, online }, { headers: JSON_HDRS });
     }
     return new Response('method not allowed', { status: 405 });
   }
@@ -159,6 +185,7 @@ export class CoopRoom {
             shareCheats: lobby.shareCheats,
             peers: live.length,
             inGame: !!level,
+            quick: !!lobby.quick,
           }),
         });
       } else {
@@ -311,6 +338,7 @@ export class CoopRoom {
           if (m.role !== 'host') return;
           const lobby = await this.getLobby();
           if (typeof o.isPublic === 'boolean') lobby.isPublic = o.isPublic;
+          if (typeof o.quick === 'boolean') lobby.quick = o.quick;
           if (typeof o.afkKick === 'boolean') lobby.afkKick = o.afkKick;
           if (typeof o.shareCheats === 'boolean') lobby.shareCheats = o.shareCheats;
           if (Number.isInteger(o.hostCheats) && o.hostCheats >= 0 && o.hostCheats <= 31) lobby.hostCheats = o.hostCheats;

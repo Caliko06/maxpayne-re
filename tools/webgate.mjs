@@ -38,6 +38,29 @@ export function launchGate(url, { touch = envTouch, ignoreHTTPSErrors = false, p
 // error or rejection, a save that did not write (web/index.html rnSaveFailed), a render pipeline the GPU refused (its draws are
 // skipped), a pthread past the preloaded pool (web/index.html rnPool witness). None appeared in the 25-level sweep of 2026-12-06.
 export const gateStop = /^(?!ignored )(?:STOP|.*Aborted\(|.*RuntimeError|JS (?:error|rejection): |save |threads: pool exceeded|gpu\.js: pipeline refused)/;   // 'ignored ...': another page's error (web/index.html foreign())
+
+// Why the middle of the page is no game picture ('' = it is one): one flat colour, or nearly all white. No log line says so: on
+// 2026-12-15 a wrong pow() made every frame white and sweeps passed. The middle only: touch buttons sit at the edges.
+// Three samples, because a fade or a muzzle flash is flat for a moment.
+export async function blankPicture(page) {
+  let why = '';
+  for (let k = 0; k < 3; k++) {
+    if (k) await new Promise(r => setTimeout(r, 400));
+    const png = (await page.screenshot({ timeout: 2500 })).toString('base64');
+    why = await page.evaluate(async png => {
+      const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+      const im = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      const x = new OffscreenCanvas(96, 54).getContext('2d');
+      x.drawImage(im, im.width / 4, im.height / 4, im.width / 2, im.height / 2, 0, 0, 96, 54);
+      const d = x.getImageData(0, 0, 96, 54).data, l = [];
+      for (let i = 0; i < d.length; i += 4) l.push((d[i] + d[i + 1] + d[i + 2]) / 3);
+      const m = l.toSorted((a, b) => a - b)[l.length >> 1], flat = l.filter(v => Math.abs(v - m) <= 4).length / l.length;
+      return m >= 235 || flat > 0.99 ? `blank picture: ${Math.round(flat * 100)}% of the middle at brightness ${Math.round(m)}` : '';
+    }, png);
+    if (!why) break;
+  }
+  return why;
+}
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
 
 async function main() {
@@ -93,6 +116,8 @@ async function main() {
     await new Promise(r => setTimeout(r, 100));
   }
   await new Promise(r => setTimeout(r, 1500));       // the log lines after the STOP
+  // The page's own verdict, what the player sees: its line() and gateStop are different regexes (6bbf071 passed this gate).
+  if (await page.evaluate(() => document.getElementById('status')?.className === 'stop')) { stop = true; console.log('webgate: the page shows stopped'); }
   await page.screenshot({ path: shot });
   console.log(`webgate: ${stop ? 'stopped' : 'timeout'} after ${((Date.now() - t0) / 1000).toFixed(1)} s, screenshot ${shot}`);
   await browser.close();

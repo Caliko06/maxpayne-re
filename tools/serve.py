@@ -32,6 +32,7 @@ if not os.path.isfile(os.path.join(ROOT, "web", "index.html")):
 # The OWNER's saves (port 5181) live in save/; every test port gets its own save-<port>/, so a slice run never rewrites them.
 SAVE = os.path.join(os.path.dirname(GAME), "save" if PORT == 5181 else f"save-{PORT}")
 SWEEP = os.environ.get("RN_SWEEP_DIR")
+NO_COI = os.environ.get("RN_NOCOI") == "1"
 if SWEEP and not (5190 <= PORT < 5200 or 5300 <= PORT < 5400):   # test ports only, never the OWNER's 5181
     raise ValueError("sweep requires port 5190–5199 or 5300–5399")
 # Extra game files served alongside the read-only install (currently empty: menu.txt is synthesized virtually in host/files.c
@@ -106,7 +107,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             import urllib.request
             try:
                 port = int(os.environ.get("RN_COOP_RELAY_PORT", "5189"))
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/ws/lobbies", timeout=3) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{self.path}", timeout=3) as resp:
                     body = resp.read()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -263,7 +264,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if funnel and len(raw) > 2048:
             self.send_error(413)
             return
-        if funnel and j.get("ev") not in ("open", "run", "stop", "left"):
+        if funnel and j.get("ev") not in ("open", "run", "stop", "left", "tap", "perf", "perf2"):
             self.send_error(400)
             return
         j["ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -513,9 +514,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return os.path.join(ROOT, "web", os.path.normpath(path).lstrip("/."))
 
     def end_headers(self):
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if not NO_COI:
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cache-Control", getattr(self, "_cache", None) or "no-store")
         super().end_headers()
 

@@ -10,7 +10,7 @@ Native oracle line (RN_GHOST=n): pos, vel, lower state id C+0x35b, animation id 
 
 Detail maps written 11-04 (becarios, Ghidra corpus, each claim with address; second key still owed where marked):
 move_oracle.md (per-frame movement fields), look_move.md (look + movement code), bullettime.md (two clocks, speed slots),
-weapons_runtime.md (SHOOT -> projectile -> hit -> health chain), weapon_fx.md/.tsv (sounds and effects per weapon and material),
+weapons_runtime.md (SHOOT -> projectile -> hit -> health chain), weapon_fx.tsv (sounds and effects per weapon and material),
 enemies.md/.tsv (Part I types), ai_open.md (AI open items), char_render.md (LOD, skins, attachments, skinned draw),
 sound_virtual.md (when a requested sound never plays).
 
@@ -52,7 +52,7 @@ sound_virtual.md (when a requested sound never plays).
   (round consumed 0x757f50, ws+0x1cb clip) -> P_CreateProjectile 0x758790 -> 0x65ae10 spawn (spread = rand*Accuracy/2500)
   -> sweep 0x70a0d0 -> character hit 0x7097d0 -> health C+0x2b3 written by 0x6d71a0. Hook for "hit X for N": 0x695b10.
 - Port status: MATCHES native (same run, beretta): id 3, reserve 42 -> 24 on both, reloads at the same points, en17 hp
-  12 -> 3.2 native / 2.0 web (spread is rand), 2 kills native / 1 web in 600 ticks of '@f' fire. weapon_reads.md: the
+  12 -> 3.2 native / 2.0 web (spread is rand), 2 kills native / 1 web in 600 ticks of '@f' fire. The
   pickup only fills the bag; a weapon is equipped by its slot key ('@k:2:10' for pistols), else reads show EMPTY (0/1/100).
 - Earlier note: data side done; runtime side (clip/reserve/damage readings) empty. Open: reload times (kf2), AI fire rate,
   muzzle particle parser, melee, explosion second block (weapons.md section 4).

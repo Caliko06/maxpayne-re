@@ -173,7 +173,14 @@ await page.evaluate(() => {
   const M = window.RN_M;
   const NAMES = ['version', 'seq', 'frame', 'mode', 'flags', 'pending'];
   const str = (u8, at) => { let s = ''; for (let k = 0; k < 32 && u8[at + k]; k++) s += String.fromCharCode(u8[at + k]); return s; };
+  // Time between two pictures on the screen, by the page's own clock (the same on every build): how many waits over 25 and 50 ms, and the longest since the last row.
+  const gap = { n: 0, at: performance.now(), g25: 0, g50: 0, max: 0 };
+  // With ?capture=1 every picture tells its own time, taken by the thread that drew it. The page's reading of a counter beats against the screen and
+  // counted waits that were not there (2026-12-25: 15 to 23 per 1000 where the drawing thread had 2).
+  let own = 0; Object.defineProperty(globalThis, 'RN_SCREEN_FRAME', { configurable: true, set(f) { const d = f.t - own; if (own) { if (d > 25) gap.g25++; if (d > 50) gap.g50++; gap.max = Math.max(gap.max, d); } own = f.t; } });
+  setInterval(() => { const n = globalThis.RN_PACE?.shown | 0, t = performance.now(); if (n === gap.n || own) return; const d = t - gap.at; gap.n = n; gap.at = t; if (d > 25) gap.g25++; if (d > 50) gap.g50++; gap.max = Math.max(gap.max, d); }, 2);
   window.GHOST = {
+    gap,
     read() {
       const b = M._rn_gamestate_addr() >>> 2, u = M.HEAPU32, f = new Float32Array(u.buffer), i = new Int32Array(u.buffer);
       for (let tries = 0; tries < 8; tries++) {
@@ -189,7 +196,7 @@ await page.evaluate(() => {
         for (let k = 0; k < Math.min(o.enemies, 48); k++) { const e = b + 48 + 6 * k;
           o.en.push({ pos: [f[e], f[e + 1], f[e + 2]], health: f[e + 3], flags: u[e + 4], room: u[e + 5], name: str(u8, u[b + 352] + 64 * k) }); }
         o.room = u[b + 336]; o.nav_done = u[b + 338]; o.pitch = f[b + 344];
-        o.speed = f[b + 354]; o.fov = f[b + 363]; // existing gamestate ABI: speed and scripted FOV multiplier
+        o.speed = f[b + 354]; o.fov = f[b + 363]; const P = globalThis.RN_PACE || {}; o.shown = P.shown | 0; o.g25 = gap.g25; o.g50 = gap.g50; o.gmax = gap.max; // existing gamestate ABI: speed and scripted FOV multiplier
         if (Atomics.load(u, b + 1) === s0) return o;
       }
       return null;
@@ -232,12 +239,14 @@ await page.evaluate(() => {
         items.push({ room: u[e], pos: [f[e + 1], f[e + 2], f[e + 3]], r: f[e + 4], weapon: i[e + 5], active: u8[(e + 6) * 4], name }); }
       return { radius: f[b + 343], list: out, items };
     },
-    move(dx, dy) { const h = M.HEAP32, b = this.ring(); if (dx) Atomics.add(h, b + 2, dx | 0); if (dy) Atomics.add(h, b + 3, dy | 0); },
+    move(dx, dy) { const h = M.HEAP32, b = this.ring(); if (dx) Atomics.add(h, b + 2, dx | 0); if (dy) Atomics.add(h, b + 3, dy | 0); const L = globalThis.MP_LOOK; if (L) { Atomics.add(L, 0, dx | 0); Atomics.add(L, 1, dy | 0); } },
   };
 });
 const read = () => page.evaluate(() => window.GHOST.read());
-const key = (dik, down) => page.evaluate(([d, k]) => window.GHOST.key(d, k), [dik, down]);
-const button = (n, down) => page.evaluate(([b, d]) => window.GHOST.button(b, d), [n, down]);
+// --hands 1: keys and mouse buttons are the browser's own events (web/input.js), as a player's; mouse turns stay in the ring (no edge of the window there).
+const CODE = { 0xd0: 'ArrowDown', 0x1f: 'KeyS', 0x11: 'KeyW', 0x1e: 'KeyA', 0x20: 'KeyD', 0x39: 'Space', 0x1c: 'Enter', 0x01: 'Escape', 0x12: 'KeyE', 0x13: 'KeyR', 0x0f: 'Tab', 0x2a: 'ShiftLeft', 0x2e: 'KeyC' };
+const key = (dik, down) => +opt.hands && CODE[dik] ? page.keyboard[down ? 'down' : 'up'](CODE[dik]) : page.evaluate(([d, k]) => window.GHOST.key(d, k), [dik, down]);
+const button = (n, down) => +opt.hands ? page.mouse[down ? 'down' : 'up']({ button: ['left', 'right', 'middle'][n] }) : page.evaluate(([b, d]) => window.GHOST.button(b, d), [n, down]);
 const move = (dx, dy) => page.evaluate(([x, y]) => window.GHOST.move(x, y), [dx, dy]);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DIK = { DOWN: 0xd0, S: 0x1f, W: 0x11, A: 0x1e, D: 0x20, SPACE: 0x39, ENTER: 0x1c, ESC: 0x01, E: 0x12, R: 0x13, TAB: 0x0f, LSHIFT: 0x2a, CTRL: 0x2e };
@@ -245,7 +254,7 @@ async function tap(d, ms = 120) { await key(d, true); await sleep(ms); await key
 const MODES = ['none', 'menu', 'novel', 'game', 'stats', 'hud', 'console', 'other'];
 
 const tsv = fs.openSync(path.join(opt.out, 'state.tsv'), 'w');
-fs.writeSync(tsv, 't\tframe\tmode\tflags\tpending\tlevel\tnext\tx\ty\tz\thealth\tweapon\tclip\treserve\tpainkillers\tbt\talive\tenemies\tcontrol\n');
+fs.writeSync(tsv, 't\tframe\tmode\tflags\tpending\tlevel\tnext\tx\ty\tz\thealth\tweapon\tclip\treserve\tpainkillers\tbt\talive\tenemies\tcontrol\tshown\tg25\tg50\tgmax\n');
 // opts: what makes a run a proof (no pre/tp/god, a clean save dir) readable from the report alone.
 const saveDir = path.join(path.dirname(opt.game), `save-${opt.port}`);
 const savesAtStart = fs.existsSync(saveDir) ? fs.readdirSync(saveDir, { recursive: true }).filter(f => /\.mps$/i.test(String(f))).length : 0;
@@ -257,7 +266,7 @@ async function shot(tag) { const jpg = opt.shots === 'jpg', p = path.join(opt.ou
   await page.screenshot(jpg ? { path: p, type: 'jpeg', quality: 60 } : { path: p }); return p; }
 function row(s) {
   fs.writeSync(tsv, [((Date.now() - T0) / 1000).toFixed(1), s.frame, MODES[s.mode], s.flags, s.pending, s.level, s.next,
-    ...s.pos.map(v => v.toFixed(2)), s.health.toFixed(1), s.weapon, s.clip, s.reserve, s.painkillers, s.bt.toFixed(2), s.alive, s.enemies, s.control].join('\t') + '\n');
+    ...s.pos.map(v => v.toFixed(2)), s.health.toFixed(1), s.weapon, s.clip, s.reserve, s.painkillers, s.bt.toFixed(2), s.alive, s.enemies, s.control, s.shown, s.g25, s.g50, s.gmax.toFixed(1)].join('\t') + '\n');
 }
 async function phase(name, s) {
   report.phases.push({ t: +((Date.now() - T0) / 1000).toFixed(1), name, mode: MODES[s?.mode ?? 0], level: s?.level ?? '' });
@@ -266,15 +275,18 @@ async function phase(name, s) {
 }
 
 // One tick: read, log on change (and every second), detect level changes and deaths.
-let lastRow = 0;
+let novelAt = 0, lastRow = 0, lastShot = Date.now();   // --shotevery S: also a picture every S seconds
 async function tick() {
   const s = await read();
   if (!s) return last;
   const now = Date.now();
-  if (!last || s.mode !== last.mode || s.level !== last.level || s.pending !== last.pending || now - lastRow > 1000) { row(s); lastRow = now; }
+  if (!last || s.mode !== last.mode || s.level !== last.level || s.pending !== last.pending || now - lastRow > 1000) { row(s); lastRow = now; page.evaluate(() => { GHOST.gap.max = 0; }).catch(() => {}); }
   if (last && s.level !== last.level && s.level) { report.levels.push(s.level); await phase(`level ${s.level}`, s); }
   if (last && s.mode !== last.mode) await phase(`mode ${MODES[s.mode]}`, s);
   if (last && (s.flags & 4) && !(last.flags & 4)) { report.deaths++; say(`death at ${s.pos.map(v => v.toFixed(1))}`); await shot('death'); }
+  // --skip 1: Esc through a comic after 1.5 s of it, as an impatient player.
+  if (+opt.skip && s.mode === 2 && ((s.flags >> 8) & 15) === 1) { novelAt ||= now; if (now - novelAt > 1500) { novelAt = now; await tap(DIK.ESC, 60); } } else novelAt = 0;
+  if (+opt.shotevery && now - lastShot >= +opt.shotevery * 1000) { lastShot = now; await shot(`t${String(Math.round((now - T0) / 1000)).padStart(4, '0')}`).catch(() => {}); }
   last = s;
   return s;
 }

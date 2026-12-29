@@ -5,7 +5,7 @@
 // BENCH_CHECK_ONLY=1 runs only that check; BENCH_STALE_OK=1 skips it.
 // Reproducible 4-flow multiplayer click-to-play latency benchmark (runs on Air M5 from ~/mp/repo).
 // Measures real two-browser flows against build/public-cdn (r2sim_pk.py) with NOPACK=1:
-//   1. LAN in-page JOIN (Menu -> real #coop-lobby [JOIN] click -> control next to walking Host)
+//   1. LAN in-page JOIN (Menu -> real click in the native Open Games page -> control next to walking Host)
 //   2. Rapid Leave + Immediate Rejoin (<300ms, testing JumpBox cancel + 3s host micro-cache + warm cache)
 //   3. 20 Mbit/s + 40ms realistic Menu-to-Lobby JOIN (cold profile, 12s menu browse w/ speculative pre-warm -> [JOIN])
 //   4. Cold Invite Link (?coop=CODE -> joinGate -> control next to Host, LAN)
@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pick, toPage } from './native_menu.mjs';
 const { launchGate } = await import(pathToFileURL(resolve(process.cwd(), 'tools/webgate.mjs')).href);
 const { startRelay } = await import(pathToFileURL(resolve(process.cwd(), 'tools/coop_relay.mjs')).href);
 
@@ -128,14 +129,14 @@ try {
   H = await openTab('host', HP, `coop=${ROOM}&coop_role=host&level=${LEVEL}&nomovies=1&coop_ws=${ws}`);
   const ctlH = await until(async () => { const s = await ffRead(H); return inCtl(s) && s.level === LEVEL && s; }, 180000);
   if (!ctlH) throw new Error('Host never reached control');
-  // Make room public so #coop-lobby lists it
+  // Make room public so Open Games lists it
   await H.page.evaluate(() => {
     const c = window.__mpCoop;
     if (c && !c.isPublic) { c.isPublic = true; }
     // Ensure public lobby broadcast via toggle or openRoom? Keep room: host is already in ROOM; toggle public via menu bridge if private
   });
   // Actually openRoom is public by default; ?coop= sets isPublic=false unless toggled. Let's open via MenuBridge toggle or leave as direct code + public via relay?
-  // Toggle Public ON cleanly on Host so #coop-lobby sees ROOM:
+  // Toggle Public ON cleanly on Host so Open Games lists ROOM:
   await H.page.evaluate(() => {
     const m = window.RN_M;
     const mb = m?._rn_menu_bridge?.() >>> 0;
@@ -168,18 +169,18 @@ try {
   walking = true;
   const walker = (async () => { while (walking) await walkStep(); })();
 
-  // ---- FLOW 1: LAN In-Page JOIN (Menu -> real #coop-lobby [JOIN] click -> control next to Host) ----
+  // ---- FLOW 1: LAN In-Page JOIN (Menu -> real click in the native Open Games page -> control next to Host) ----
   log('=== FLOW 1: LAN In-Page JOIN ===');
   NET.b = 0; NET.req = 0;
   mark('j1open'); J1 = await openTab('lan_join', process.env.ONLINE ? JP_THR : HP, `nomovies=1&coop_ws=${ws}`);
   await until(async () => (await ffRead(J1))?.mode === 1, 90000);
   const menuS1 = +((Date.now() - J1.t0) / 1000).toFixed(2), menuMB1 = +(NET.b / 1048576).toFixed(2);
   await J1.page.evaluate(() => { window.__sentinel = 'ALIVE'; });
-  const joinSel = `#coop-lobby .cl-join[data-room="${ROOM}"]`;
-  await until(() => J1.page.locator(joinSel).isVisible().catch(() => false), 15000);
+  await toPage(J1.page, 20); await toPage(J1.page, 21);      // Co-op, Open Games
+  await until(() => J1.page.evaluate(r => window.__mpCoop.lobbies[0]?.room === r, ROOM), 15000);
   await sleep(1500);
   mark('j1click'); const tClick1 = Date.now(), navs1 = J1.navs, net1 = NET.b;
-  await J1.page.click(joinSel);
+  await pick(J1.page, 110);
   const ctl1 = await until(async () => {
     const s = await ffRead(J1), c = await coopRead(J1);
     return inCtl(s) && s.level === LEVEL && c?.link === 'active' && s;

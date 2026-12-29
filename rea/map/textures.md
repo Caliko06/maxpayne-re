@@ -49,3 +49,15 @@ Cross-check: 29 random images re-parsed with djpeg -verbose, 29/29 same w, h, co
 - x_level1..3.ras, x_english.ras, x_data.ras (next to data/, not under it) and the 16 .pcx + 9 .tga under
   data/. UNKNOWN whether they add more large textures.
 - What a level uploads live: rea/map/render.md:28 counts 343 textures, fmt 21/22, max 4096x1024 in one run.
+
+## Levels: materials, rooms, lights (2026-12-26/27; the code that used them is on branch lab/noir, not shipped)
+- FACT: materials by category: X_LevelDBMaterialContainer::read 0x5dd930, category 0x5cd6d0, material 0x5dc800. createMap 0x5dc360 drops the category.
+- FACT: a .ldb read to its last byte, 26 of 26 levels (lab/noir tools/lights.py): `1c n` vertices (tag 16), later `1c n` polygons (first vertex, count, index,
+  mesh, normal, point), ..., static point lights, then rooms: key, meshes, 8 name lists, light ids, name, float, 4 ints (X_LevelDBRoom::read 0x5e4550).
+- FACT: static wall buffers hold the file's vertices bit for bit (357 of 360 tried), and one buffer is of one room (329 of 329).
+- FACT: X_LevelDBStaticPointLight::read 0x5f95e0: level object, RGBA 0-255 +0x94, radius +0xa4, intensity +0xa8. 2068 in the game, 99.8% inside their own
+  room's box (41.7% inside another's). Each room has its own axes; X_LevelRuntimeExit::toDestinationFrame 0x646020 goes from one to the next.
+- INFERENCE (agy worker, code read, not run): muzzle flash, fire and explosion lights are P_PointLight of PS_RTParticleEmitter +0x29 (0x77cf30, 0x77d0f0);
+  all go through prepareScenePointLight, e2_d3d8 0x1040b990 -> SetLight. Falloff 1/(c0 + c1 d/R + c2 (d/R)^2), e2mfc 0x10111310; level lights 0.01, 0, 20.
+- Killed: light above 1.0 lost to the 8-bit target (0 of 33 pixel shaders multiply by 2, at most 0.12% of pixels reach 255). A post-process look
+  (grade, relief from colour): the owner rejected it as fake HDR.

@@ -4,6 +4,7 @@ The lifter, the difftest and the loader (build/gen/table.c -> host/main.c) all s
 Each entry checks the original bytes first; a mismatch stops the build. Addresses are guest addresses
 (census/images.json: the rebased DLL bases).
 """
+import os
 
 PATCHES = [
     # BRIDGE: the startup dialog's capture of the selected mode's 32-bit texture support, exe 0x408020 -> 0x404590
@@ -44,6 +45,23 @@ PATCHES += [
 # (CPU profile 2026-12-07). The exe primes it once at startup (0x40a4c0) and drops the return value.
 PATCHES += [
     {"addr": 0x1002b048, "old": "000000000000e03f", "new": "7b14ae47e17a843f", "when": lambda: True},   # 0.5 -> 0.01 (double)
+]
+
+# Dead R_Profile SEH frames (rlmfc.dll 0x10019ff0 ctor / 0x1001a080 dtor): both construct an MSVC SEH frame (fs:[0])
+# before checking byte [0x1003e214] (always 0 unless -profile is passed) and returning immediately (ctor: mov eax, ecx; ret 4;
+# dtor: ret). Kills 162+ dead SEH frames per frame. Opt out with RN_GUEST_PROFILE=1.
+PATCHES += [
+    {"addr": 0x10019ff0, "old": "6aff68988f0210", "new": "8bc1c204009090", "when": lambda: os.environ.get("RN_GUEST_PROFILE") in (None, "", "0")},
+    {"addr": 0x1001a080, "old": "55", "new": "c3", "when": lambda: os.environ.get("RN_GUEST_PROFILE") in (None, "", "0")},
+]
+
+# HW-T&L Indexed Skinning Paradox (e2_d3d8_driver_mfc.dll 0x10414da6 inside FUN_10414ca0):
+# When P_D3DSkinMesh::process (0x1041b290) passes *useD3DSkinning=1, FUN_10414ca0 checks caps->hwTnL (byte [caps+5]) and
+# zeroes *useD3DSkinning (`c6 45 00 00` = `mov byte ptr [ebp], 0`), forcing x87 CPU skinning (0x1041b690) + dynamic VB upload
+# every frame. NOPing 0x10414da6 keeps *useD3DSkinning=1 so P_D3DSkinMesh uploads ONE static FVF_XYZB*|LASTBETA_UBYTE4 VB
+# and draws via D3DRS_INDEXEDVERTEXBLENDENABLE + D3DTS_WORLDMATRIX(0..N-1) (host/d3d8.c + host/ffp.c). Opt out with RN_HW_SKIN=0.
+PATCHES += [
+    {"addr": 0x10414da6, "old": "c6450000", "new": "90909090", "when": lambda: os.environ.get("RN_HW_SKIN") not in ("0",)},
 ]
 
 
@@ -92,6 +110,17 @@ HOST_FUNCS = {
     # exe X_LevelDBImportMaterial import: upload and free each map right after it is decoded, not after all of them
     # (peak guest heap 1.25 GB in part0_level1 with the install's 4096x2048 maps). Changes the order of the uploads only.
     0x5dc360: "rn_ldb_import",
+    # First-frame phase counters (host/host.h BP_*): time inside G_Image load-by-name and P_Map::buildDeviceTexture, bodies unchanged.
+    0x10202800: "rn_bp_image",
+    0x10120370: "rn_bp_build",
+    # JPEG textures as coefficients (host/jtex.c, RN_JTEX=1 only; 0 and the lifted body otherwise): G_Image::loadBuffer, its copy constructor,
+    # the driver's texture fill 0x1042e7c0 (lifted entry: its thunk 0x104014d8).
+    0x10202db0: "rn_jtex_load",
+    0x10202c60: "rn_jtex_copy",
+    0x104014d8: "rn_jtex_fill",
+    # exe collider query: all collidable objects of the rooms in reach, sorted along the movement (std::sort of 56-byte records), several
+    # times per character and frame. host/fast.c sorts keys and writes each record once.
+    0x649300: "rn_near_objects",
     # e2mfc P_Map::destruct -> releaseDeviceTexture 0x101209a0 -> driver readback 0x1042db00: a GPU_READ + pixel convert into an
     # image destruct frees next (41-59 ms on comic -> game). Skipped for that caller only (host/fast.c rn_map_readback).
     # The vtable slot holds the incremental-link thunk 0x10401b59 (jmp 0x1042db00), the lifted entry that holds the body.
@@ -112,6 +141,21 @@ HOST_FUNCS = {
     # exe X_Character::collectContacts character-collider dispatch (Ghidra + objdump), thiscall, ret 0x10:
     # skip only the P1/P2 manifold contact; without it the later contact solver pushes the heroes apart.
     0x695490: "coop_hero_contact",
+    # exe R_Matrix4x3::operator* (__fastcall ecx=dst, edx=lhs, [esp+4]=rhs, ret 4; capstone 0x4f84f0..0x4f8854):
+    # replaces SEH + 10 ctor calls + redundant copies + software x87 with exact native C (RN_FASTCHECK compares).
+    0x4f84f0: "rn_mat4x3_mul",
+    # Wave-2 RE hooks (pefile + capstone verified against build/img/):
+    # e2_d3d8_driver_mfc.dll D3DXFilterTexture (called from 0x1042ea6a; stdcall ret 0x10): native 2x2 SWAR box-filter mipgen
+    # in host/d3d8.c (skips ~2,650 guest mip LockRect/UnlockRect + lifted x87 float loops during level load).
+    0x10433ec5: "rn_d3dx_filter_texture",
+    # sndmfc.dll dirty-all sound loop (called from S_Listener update 0x103034a0; thiscall plain ret): skips walking all
+    # active sounds when the listener's 48B orientation + 12B position ([ecx+0x111..+0x14d]) did not change.
+    0x10303fc0: "rn_snd_dirty_all",
+    # grphmfc.dll G_Color::G_Color(const G_FColor&) (thiscall ret 4): replaces 4x fnstcw/fldcw truncation with native C.
+    0x10201410: "rn_g_color_from_fcolor",
+    # exe X_Character::updateShadows (__thiscall ecx=X_Character*, 0 stack args, ret; capstone 0x68ba90..0x68c536):
+    # skips rebuilding the 6-plane Sutherland-Hodgman shadow mesh (0x6dacc0) when a character moved < 1 mm with unchanged pose/room.
+    0x68ba90: "rn_update_shadows",
 }
 
 
@@ -128,9 +172,18 @@ LIFT_SEEDS = {"e2_d3d8_driver_mfc.dll": (0x1043c6d2, 0x1043d0a3, 0x10444939),
 
 # Host hooks that run before the instruction at an address, registers saved and reloaded around them. host/widescreen.c.
 MID_HOOKS = {
+    0x40c020: "moment_top",             # one turn of the game's own loop (0x40bcf6: do frame while al): host/moment.c
     0x10114da5: "rn_ws_camera",         # e2mfc P_Camera::validate: wider tangents for the screen
     0x67a12d: "rn_ws_portal_first",     # getFirstSceneToRender: portal frustum as wide as the view
     0x67aeba: "rn_ws_portal_next",      # getSceneToRender: the same
+    0x67a428: "rn_band_first",          # host/band.c (?mid=1): the first scene of the portal pass, cull for a band of turns
+    0x678ae0: "rn_band_facing",         # ... a portal faces the camera?
+    0x678f5c: "rn_band_edge",           # ... its polygon against one edge of the opening before
+    0x6793ae: "rn_band_plane",          # ... and against that opening's plane
+    0x67975d: "rn_band_add",            # ... a scene is added
+    0x67afa2: "rn_band_view",           # getSceneToRender: the scene's rectangle
+    0x67b1df: "rn_band_cull",           # ... the planes its objects are culled with
+    0x10116574: "rn_band_prepare",      # e2mfc P_Camera::prepare, its end: the same planes when the renderer asks again
     0x10108594: "rn_ws_sprite",         # e2mfc P_Sprite::executeAlways: fades cover the wide screen
     # X_Character::setHealth entry/commit. Every successful character HP write passes 0x69625b;
     # the entry captures the requested (pre-clamp) HP so co-op can replicate lethal damage too.

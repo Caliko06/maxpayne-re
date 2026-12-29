@@ -22,7 +22,15 @@ typedef struct Ctx {
     uint64_t mm[8];             // MMX registers. Kept apart from st: the game's MMX code ends with emms before any x87
     uint32_t uw;                // this thread has raised an exception: a call site may see a foreign return address
     uint32_t skipped;           // 1: the last guest call did not return to its host frame (see guest_call)
+    _Alignas(16) uint8_t xmm[8][16]; // XMM0..7 at offset 256 (x2w_rs obj.rs OFF_XMM)
 } Ctx;
+
+// Dispatch table slot for direct x86->wasm (x2w_rs) and lifted C entries (host/dispatch.c).
+typedef struct { uint32_t addr, arg; void (*fn)(Ctx *); } RnCallSlot;
+static inline void rn_enter(Ctx *c, const RnCallSlot *s) {
+    if (s->arg) ((void (*)(Ctx *, uint32_t))s->fn)(c, s->arg);
+    else s->fn(c);
+}
 
 // Guest pages below 64 KB are never mapped: a null pointer read is a loud fault.
 #define LOW 0x10000u
@@ -355,6 +363,18 @@ static inline uint64_t packssdw(uint64_t a, uint64_t b) { return pack(a, b, 32, 
 #define CHK(a, n, at) do { if ((uint32_t)((a) - LOW) > rn_sz - (n) || REF_GAP(a, n)) { c->halt_at = (at); c->why = "memory fault"; goto trap; } } while (0)
 static inline uint32_t ld_m(const uint8_t *m, uint32_t a, int n) { uint32_t v = 0; memcpy(&v, m + a, n); return v; }
 static inline void st_m(uint8_t *m, uint32_t a, uint32_t v, int n) { memcpy(m + a, &v, n); }
+static inline float ldf_m(const uint8_t *m, uint32_t a) { float v; memcpy(&v, m + a, 4); return v; }
+static inline double ldd_m(const uint8_t *m, uint32_t a) { double v; memcpy(&v, m + a, 8); return v; }
+static inline void stf_m(uint8_t *m, uint32_t a, float v) { memcpy(m + a, &v, 4); }
+static inline void std_m(uint8_t *m, uint32_t a, double v) { memcpy(m + a, &v, 8); }
+static inline uint64_t ld64_m(const uint8_t *m, uint32_t a) { uint64_t v; memcpy(&v, m + a, 8); return v; }
+static inline void st64_m(uint8_t *m, uint32_t a, uint64_t v) { memcpy(m + a, &v, 8); }
 #define ld(ctx, a, n) ld_m(rn_m, (a), (n))
 #define st(ctx, a, v, n) st_m(rn_m, (a), (v), (n))
+#define ldf(ctx, a) ldf_m(rn_m, (a))
+#define ldd(ctx, a) ldd_m(rn_m, (a))
+#define stf(ctx, a, v) stf_m(rn_m, (a), (v))
+#define std_(ctx, a, v) std_m(rn_m, (a), (v))
+#define ld64(ctx, a) ld64_m(rn_m, (a))
+#define st64(ctx, a, v) st64_m(rn_m, (a), (v))
 #endif

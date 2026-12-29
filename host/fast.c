@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #include "rt.h"
 #include "host.h"
+#include "jtex.h"
 
 void f_1043a907(Ctx *c);
 void f_10210920(Ctx *c);
@@ -25,6 +26,9 @@ void f_10016730(Ctx *c);
 void f_10209780(Ctx *c);
 void f_10025500(Ctx *c);
 void f_5dc360(Ctx *c);
+void f_10202800(Ctx *c);
+void f_10120370(Ctx *c);
+void f_4f84f0(Ctx *c);
 
 static inline void guest_ret(Ctx *c, uint32_t pop) { c->ret = ld(c, c->r[ESP], 4); c->r[ESP] += 4 + pop; }
 // Sizes in 64 bits: a guest width or row count may be anything. Each stand-in returns 0 on a bad range (the original reports the
@@ -268,8 +272,12 @@ static int ij_ready(void) {
         void rn_threads_live(int d, const char *who);     // host/threads.c (RN_THREADLOG)
         if (getenv("RN_NOASYNC") || getenv("RN_FASTCHECK")) ij_state = -1;
         else {
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, 256 << 10);
             rn_threads_live(1, "ij_helper");
-            ij_state = pthread_create(&t, NULL, ij_helper, NULL) ? -1 : 1;
+            ij_state = pthread_create(&t, &a, ij_helper, NULL) ? -1 : 1;
+            pthread_attr_destroy(&a);
             if (ij_state > 0) pthread_detach(t); else rn_threads_live(-1, "ij_helper");
         }
     }
@@ -948,6 +956,13 @@ int rn_grey_alpha(Ctx *c) {
     if (!guest_ok(c, sp, 20)) return 0;
     uint32_t dst = ld(c, sp + 4, 4), src = ld(c, sp + 8, 4), w = ld(c, sp + 12, 4), h = ld(c, sp + 16, 4);
     uint32_t n = w * h;         // 0x10120e27 imul edi, [ebp+0x14]: low 32 bits, `jbe` leaves for 0
+    if (n && jtex_alpha(c, dst, src, w, h)) {   // eax, ecx, edx as below; the last alpha byte in eax is dead (0x10120370 reloads it)
+        c->r[EAX] = 255; c->r[ECX] = (w & 0xffff0000u) | (c->fcw & 0xffffu); c->r[EDX] = src + 4 * n;
+        c->cf = c->sf = c->of = c->af = 0; c->zf = c->pf = 1;
+        guest_ret(c, 0x10);
+        return 1;
+    }
+    jtex_real(c, dst); jtex_real(c, src);
     if (!n || !guest_x87_ok(c)) return 0;
     uint64_t bytes = 4ull * n;
     if (!guest_ok(c, dst, bytes) || !guest_ok(c, src, bytes) || overlap(dst, bytes, src, bytes)) return 0;
@@ -996,6 +1011,7 @@ int rn_bilinear_scale(Ctx *c) {
     if (inside) return 0;
     uint32_t sp = c->r[ESP];
     if (!guest_ok(c, sp, 28)) return 0;
+    jtex_real(c, ld(c, sp + 8, 4));
     if (!ld(c, 0x10165c20u, 1) || !(ld(c, 0x101657acu, 1) & 1)) return 0;
     uint32_t dst = ld(c, sp + 4, 4), src = ld(c, sp + 8, 4);
     int32_t dw = (int32_t)ld(c, sp + 12, 4), dh = (int32_t)ld(c, sp + 16, 4), sw = (int32_t)ld(c, sp + 20, 4), sh = (int32_t)ld(c, sp + 24, 4);
@@ -1173,7 +1189,11 @@ int rn_ldb_import(Ctx *c) {
     uint32_t self = c->r[ECX], sp = c->r[ESP];
     if (!guest_ok(c, sp, 16) || !guest_ok(c, self, 0x31)) return 0;
     uint32_t ra = ld(c, sp, 4);
+    int bp = bp_in(BP_JPEG);
+    jtex_scope(1);
     inside = 1; f_5dc360(c); inside = 0;
+    jtex_scope(-1);
+    bp_out(bp);
     if (c->halt || c->ret != ra || c->r[ESP] != sp + 16) return 1;      // it threw: the unwind goes on
     uint32_t map = ld(c, self + 0x2d, 4);
     if (ld(c, self + 0x2c, 1) != 1 || !guest_ok(c, map, 12) || ld(c, map + 8, 4) != 1) return 1;     // 0x5dc6f6: state 1, not validated
@@ -1185,6 +1205,13 @@ int rn_ldb_import(Ctx *c) {
     c->ret = ra;
     return 1;
 }
+
+// First-frame phases (host.h BP_*): G_Image::construct_path 0x10202800 is a load and decode by name, P_Map::buildDeviceTexture
+// 0x10120370 everything from decoded pixels to the locked device texture (scale, grey to alpha, convert, mips). Lifted bodies as they are.
+#define BP_WRAP(NAME, FN, B, S) int NAME(Ctx *c) { static int inside; if (inside || c != g_ctx) return 0; \
+    int bp = bp_in(B); jtex_scope(S); inside = 1; FN(c); inside = 0; jtex_scope(-(S)); bp_out(bp); return 1; }
+BP_WRAP(rn_bp_image, f_10202800, BP_JPEG, 0)
+BP_WRAP(rn_bp_build, f_10120370, BP_TEXCPU, 1)
 
 // msvcrt longjmp 0x1081e40e: restores esp and jumps to the setjmp return (0x1081e476..0x1081e47c). With no SEH frame to unwind it never
 // reaches RtlUnwind, so c->uw stays 0 and the first stale lifted call site would trap. It leaves the lifted frames like a catch
@@ -1209,3 +1236,344 @@ int rn_map_readback(Ctx *c) {
     guest_ret(c, 0x1c);
     return 1;
 }
+
+// MaxPayne.exe 0x004f84f0: non-inlined R_Matrix4x3::operator* (__fastcall: ecx = dst, edx = lhs, [esp+4] = rhs, ret 4).
+// Capstone verified 0x4f84f0..0x4f8854: the original sets up an MSVC SEH frame, invokes 0x4243e0 x10 + 0x402a00 x4 +
+// 0x43dfc0 x2, copies lhs into a stack temp, multiplies 3x3 rows + row-3 translation (rounded to float before adding rhs[9..11]),
+// copies to dst, and returns dst in eax. 0x43dfc0 initializes static identity guarded by byte [0x8b82d0] & 1, so we fall back
+// until that guard bit is set. Bit-exact in both x87 pc=0 (24-bit float) and pc=2/3 (53-bit double); RN_FASTCHECK compares.
+#define MAT4X3_BODY(NAME, T)                                                                            \
+static void NAME(const float a[12], const float b[12], float out[12]) {                                 \
+    for (int r = 0; r < 3; r++) {                                                                       \
+        const float *row = a + 3 * r;                                                                   \
+        out[3 * r + 0] = (float)(((T)row[0] * (T)b[0] + (T)row[1] * (T)b[3]) + (T)row[2] * (T)b[6]);   \
+        out[3 * r + 1] = (float)(((T)row[0] * (T)b[1] + (T)row[1] * (T)b[4]) + (T)row[2] * (T)b[7]);   \
+        out[3 * r + 2] = (float)(((T)row[0] * (T)b[2] + (T)row[1] * (T)b[5]) + (T)row[2] * (T)b[8]);   \
+    }                                                                                                   \
+    float t0 = (float)(((T)a[9] * (T)b[0] + (T)a[10] * (T)b[3]) + (T)a[11] * (T)b[6]);                 \
+    float t1 = (float)(((T)a[9] * (T)b[1] + (T)a[10] * (T)b[4]) + (T)a[11] * (T)b[7]);                 \
+    float t2 = (float)(((T)a[9] * (T)b[2] + (T)a[10] * (T)b[5]) + (T)a[11] * (T)b[8]);                 \
+    out[9]  = (float)((T)t0 + (T)b[9]);                                                                 \
+    out[10] = (float)((T)t1 + (T)b[10]);                                                                \
+    out[11] = (float)((T)t2 + (T)b[11]);                                                                \
+}
+MAT4X3_BODY(mat4x3_24, float)
+MAT4X3_BODY(mat4x3_53, double)
+int rn_mat4x3_mul(Ctx *c) {
+    static int check = -1, inside;
+    if (check < 0) check = getenv("RN_FASTCHECK") != NULL;
+    if (inside) return 0;
+    uint32_t sp = c->r[ESP], dst = c->r[ECX], lhs = c->r[EDX];
+    if (!guest_ok(c, sp, 8) || !(ld(c, 0x8b82d0u, 1) & 1)) return 0;
+    uint32_t rhs = ld(c, sp + 4, 4);
+    if (!guest_ok(c, dst, 48) || !guest_ok(c, lhs, 48) || !guest_ok(c, rhs, 48)) return 0;
+    if (ref_gap(dst, 48) || ref_gap(lhs, 48) || ref_gap(rhs, 48)) return 0;
+    int pc = (c->fcw >> 8) & 3, rc = (c->fcw >> 10) & 3;
+    if (rc || pc == 1) return 0;
+    float a[12], b[12], out[12];
+    memcpy(a, c->mem + lhs, 48);
+    memcpy(b, c->mem + rhs, 48);
+    if (pc == 0) mat4x3_24(a, b, out);
+    else mat4x3_53(a, b, out);
+    if (check) {
+        static unsigned calls, bad;
+        inside = 1; f_4f84f0(c); inside = 0;
+        int diff = memcmp(out, c->mem + dst, 48) != 0 || c->r[EAX] != dst;
+        calls++; bad += diff;
+        if ((diff && bad < 20) || calls % 100000 == 1)
+            rn_log("fastcheck mat4x3_mul: %u calls, %u differ (pc %d)", calls, bad, pc);
+        return 1;
+    }
+    memcpy(c->mem + dst, out, 48);
+    c->r[EAX] = dst;
+    guest_ret(c, 4);
+    return 1;
+}
+
+// ---- Wave-2 binary RE hooks (verified with pefile + capstone against build/img/) ------------------------------------------------
+
+// e2_d3d8_driver_mfc.dll D3DXFilterTexture 0x10433ec5 (called from 0x1042ea6a; stdcall ret 0x10: pTexture, pPalette, SrcLevel, MipFilter).
+// Replaces guest CPU box-filter mipgen (~2,650 LockRect/UnlockRect + lifted x87 float loops) with native 2x2 SWAR box filter in host/d3d8.c.
+int rn_d3dx_filter_texture(Ctx *c) {
+    uint32_t sp = c->r[ESP];
+    if (!guest_ok(c, sp, 20)) return 0;
+    uint32_t tex = ld(c, sp + 4, 4), pal = ld(c, sp + 8, 4), src_lvl = ld(c, sp + 12, 4), flt = ld(c, sp + 16, 4);
+    if (pal) return 0;
+    if (!d3d8_filter_texture(c, tex, src_lvl, flt)) return 0;
+    c->r[EAX] = 0;  // D3D_OK
+    guest_ret(c, 0x10);
+    return 1;
+}
+
+// sndmfc.dll 0x10303fc0 (called from S_Listener update 0x103034a0; thiscall ecx = listener, plain ret):
+// Walks all active sounds and sets [snd + 0x13d] = 1 (dirty). When called from 0x103034a0 with the exact same listener
+// orientation ([ecx+0x111..+0x140], 48B) and position ([ecx+0x141..+0x14c], 12B) as the previous update, skip the storm.
+int rn_snd_dirty_all(Ctx *c) {
+    uint32_t sp = c->r[ESP], self = c->r[ECX];
+    if (!guest_ok(c, sp, 4) || ld(c, sp, 4) != 0x103034a5u || !guest_ok(c, self + 0x111u, 60)) return 0;
+    static uint32_t prev_self;
+    static uint8_t prev_pose[60];
+    static int have_pose;
+    const uint8_t *cur_pose = c->mem + self + 0x111u;
+    if (have_pose && prev_self == self && memcmp(prev_pose, cur_pose, 60) == 0) {
+        guest_ret(c, 0);
+        return 1;
+    }
+    prev_self = self;
+    memcpy(prev_pose, cur_pose, 60);
+    have_pose = 1;
+    return 0;   // listener moved/rotated: run lifted 0x10303fc0 to mark active sounds dirty
+}
+
+// grphmfc.dll 0x10201410 (G_Color::G_Color(const G_FColor&); thiscall ecx = dst G_Color*, [esp+4] = src float[4], ret 4 at 0x10201566).
+// Original runs 4x (fnstcw / fldcw 0xc00 / fld / fistp / fldcw restore), storing trunc(R,G,B,A) bytes as [B, G, R, A] (offsets 2,1,0,3).
+int rn_g_color_from_fcolor(Ctx *c) {
+    uint32_t sp = c->r[ESP], dst = c->r[ECX];
+    if (!guest_ok(c, sp, 8)) return 0;
+    uint32_t src = ld(c, sp + 4, 4);
+    if (!guest_ok(c, dst, 4) || !guest_ok(c, src, 16) || !guest_x87_ok(c)) return 0;
+    float f[4];
+    memcpy(f, c->mem + src, 16);
+    int32_t iv[4];
+    for (int k = 0; k < 4; k++) if (!fist32((double)f[k], 0, &iv[k])) return 0;
+    uint8_t *d = c->mem + dst;
+    d[2] = (uint8_t)iv[0];  // R -> [edx+2] (0x1020146a)
+    d[1] = (uint8_t)iv[1];  // G -> [edx+1] (0x102014bb)
+    d[0] = (uint8_t)iv[2];  // B -> [edx+0] (0x1020150c)
+    d[3] = (uint8_t)iv[3];  // A -> [edx+3] (0x1020155d)
+    c->r[EAX] = dst;
+    c->r[EDX] = dst;
+    guest_ret(c, 4);
+    return 1;
+}
+
+// MaxPayne.exe 0x5adb50 (vec3::operator-=; thiscall ecx = this float[3], [esp+4] = rhs float[3], ret 4 at 0x5adb7c).
+// Exact IEEE-754 single-precision subtraction for all 3 components; returns this in eax, leaves edx = rhs.
+int rn_vec3_sub(Ctx *c) {
+    uint32_t sp = c->r[ESP], dst = c->r[ECX];
+    if (!guest_ok(c, sp, 8)) return 0;
+    uint32_t rhs = ld(c, sp + 4, 4);
+    int rc = (c->fcw >> 10) & 3;
+    if (rc || !guest_ok(c, dst, 12) || !guest_ok(c, rhs, 12)) return 0;
+    float a[3], b[3], o[3];
+    memcpy(a, c->mem + dst, 12);
+    memcpy(b, c->mem + rhs, 12);
+    o[0] = a[0] - b[0]; o[1] = a[1] - b[1]; o[2] = a[2] - b[2];
+    memcpy(c->mem + dst, o, 12);
+    c->r[EAX] = dst;
+    c->r[EDX] = rhs;
+    guest_ret(c, 4);
+    return 1;
+}
+
+// MaxPayne.exe 0x449460 (vec3_dot; fastcall ecx = a float[3], edx = b float[3], plain ret at 0x449474, result pushed to x87 ST(0)).
+// Evaluation order matches 0x449460..0x449472 exactly: ((a[2]*b[2]) + (a[1]*b[1])) + (a[0]*b[0]).
+int rn_vec3_dot(Ctx *c) {
+    uint32_t sp = c->r[ESP], pa = c->r[ECX], pb = c->r[EDX];
+    if (!guest_ok(c, sp, 4) || !guest_ok(c, pa, 12) || !guest_ok(c, pb, 12) || !guest_x87_ok(c)) return 0;
+    float a[3], b[3];
+    memcpy(a, c->mem + pa, 12);
+    memcpy(b, c->mem + pb, 12);
+    int pc0 = ((c->fcw >> 8) & 3) == 0;
+    double z = xr(pc0, (double)a[2] * (double)b[2]);
+    double y = xr(pc0, (double)a[1] * (double)b[1]);
+    double x = xr(pc0, (double)a[0] * (double)b[0]);
+    double res = xr(pc0, xr(pc0, z + y) + x);
+    fpush(c, res);
+    guest_ret(c, 0);
+    return 1;
+}
+
+// MaxPayne.exe 0x0068ba90: X_Character::updateShadows (__thiscall ecx = X_Character*, 0 stack args, ret).
+// Capstone verified 0x68ba90..0x68c536: builds 1 (mode 1) or 2 (mode 2) projected shadow meshes via 0x6dacc0 (6-plane
+// Sutherland-Hodgman clipping). Skips full rebuild when character moved < 1 mm (dx^2+dy^2+dz^2 < 1e-6 m^2), rotation delta
+// < 1e-3, height/crouch/room/mode/orient unchanged, and active shadow objects still populated; periodic refresh catches
+// dynamic lights and idle bone sway. Opt out with RN_SHADOW_DIRTY=0.
+typedef struct {
+    uint32_t ch, mode, room, s0, s1, age;
+    uint8_t orient, valid;
+    float m[12], h1, h2;
+} ShadowDirtyEnt;
+static ShadowDirtyEnt shadow_cache[256];
+static uint64_t shadow_skip_clean, shadow_skip_hidden, shadow_rebuilt;
+
+void rn_shadow_report(void) {
+    uint64_t tot = shadow_skip_clean + shadow_skip_hidden + shadow_rebuilt;
+    rn_log("SHADOW_DIRTY: skipped=%llu (stationary=%llu inactive=%llu) rebuilt=%llu / %llu (%.1f%% skipped)",
+           (unsigned long long)(shadow_skip_clean + shadow_skip_hidden),
+           (unsigned long long)shadow_skip_clean, (unsigned long long)shadow_skip_hidden,
+           (unsigned long long)shadow_rebuilt, (unsigned long long)tot,
+           tot ? 100.0 * (shadow_skip_clean + shadow_skip_hidden) / tot : 0.0);
+}
+
+int rn_update_shadows(Ctx *c) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("RN_SHADOW_DIRTY");
+        enabled = !(e && !strcmp(e, "0"));
+    }
+    if (!enabled) { shadow_rebuilt++; return 0; }
+    uint32_t sp = c->r[ESP], ch = c->r[ECX];
+    if (!guest_ok(c, sp, 4) || !guest_ok(c, ch, 0x728)) { shadow_rebuilt++; return 0; }
+    // Wait until one-time static matrix init at 0x68bac1 (DAT_008b4ce8 & 1) has run.
+    if (!(ld(c, 0x8b4ce8u, 1) & 1)) { shadow_rebuilt++; return 0; }
+    uint8_t hidden = ld(c, ch + 0x224, 1);
+    uint32_t props = ld(c, ch + 0x718, 4);
+    uint32_t s0 = ld(c, ch + 0x720, 4), s1 = ld(c, ch + 0x724, 4);
+    uint8_t cast = (props && guest_ok(c, props, 0x78)) ? ld(c, props + 0x76, 1) : 0;
+    int s0_on = s0 && guest_ok(c, s0 + 0x1a0, 4) && ld(c, s0 + 0x1a0, 4) != 0;
+    int s1_on = s1 && guest_ok(c, s1 + 0x1a0, 4) && ld(c, s1 + 0x1a0, 4) != 0;
+    if (hidden || !cast) {
+        if (!s0_on && !s1_on) {
+            shadow_skip_hidden++;
+            guest_ret(c, 0);
+            return 1;
+        }
+        shadow_rebuilt++;
+        return 0;
+    }
+    uint32_t mode = ld(c, 0x88f7e0u, 4);
+    if (mode != 1 && mode != 2) {
+        shadow_skip_hidden++;
+        guest_ret(c, 0);
+        return 1;
+    }
+    uint8_t orient = ld(c, 0x8b5ad4u, 1);
+    uint32_t room = ld(c, ch + 0x7e, 4);        // (ch + 0x1e) + 0x60: X_DynamicObject room pointer
+    float m[12], h1, h2;
+    memcpy(m, c->mem + ch + 0x4e, 48);          // (ch + 0x1e) + 0x30: character world 4x3 matrix
+    memcpy(&h1, c->mem + props + 0x44, 4);      // 0x691640 vertical offset inputs
+    memcpy(&h2, c->mem + props + 0x48, 4);
+    uint32_t slot = ((ch >> 4) * 2654435761u) >> 24;
+    ShadowDirtyEnt *e = &shadow_cache[slot];
+    uint32_t max_age = (mode == 2) ? 15u : 30u;
+    if (e->valid && e->ch == ch && e->mode == mode && e->orient == orient &&
+        e->room == room && e->s0 == s0 && e->s1 == s1 &&
+        s0_on && (mode != 2 || s1_on) && e->age < max_age) {
+        float dx = m[9] - e->m[9], dy = m[10] - e->m[10], dz = m[11] - e->m[11];
+        if (dx * dx + dy * dy + dz * dz < 1e-6f && fabsf(h1 - e->h1) < 1e-3f && fabsf(h2 - e->h2) < 1e-3f) {
+            int rot_ok = 1;
+            for (int i = 0; i < 9; i++) {
+                if (fabsf(m[i] - e->m[i]) >= 1e-3f) { rot_ok = 0; break; }
+            }
+            if (rot_ok) {
+                e->age++;
+                shadow_skip_clean++;
+                guest_ret(c, 0);
+                return 1;
+            }
+        }
+    }
+    e->ch = ch; e->mode = mode; e->room = room; e->s0 = s0; e->s1 = s1;
+    e->orient = orient; e->valid = 1; e->age = 0;
+    memcpy(e->m, m, 48); e->h1 = h1; e->h2 = h2;
+    shadow_rebuilt++;
+    return 0;
+}
+// ---- exe 0x649300 X_LevelRuntimeObjectBase: every collidable object of the rooms in reach, nearest first along the movement -----------
+// thiscall, plain ret, eax = the vector this+0x20 (+4 begin, +8 end, +0xc capacity) of 56-byte records {object, room-relative 3x4 matrix,
+// key}. key = (object's position in this room - own position) . direction; ascending, equal keys by falling object address (0x64f980), so the order is
+// total and any sort gives the original's result. The original moves whole records through a constructor in std::sort (0x653410,
+// 0x653cd0): 21% of what eight enemies add to a frame (tools/fightprof.mjs, 2026-12-24). Here 8-byte keys are sorted, each record is
+// written once. x87 at 24 or 53 bits, same order (XR rounds each result at 24); any other control word, an unready static or a vector
+// that has to grow runs the lifted body. RN_FASTCHECK compares records, globals, eax and esp. RN_FASTNEAR=0 turns it off.
+void f_649300(Ctx *c);
+typedef struct { uint32_t obj; float m[12], key; } NearRec;
+enum { NEAR_MAX = 1024, NEAR_DIR = 0x8b3a60, NEAR_POS = 0x8b3a70, NEAR_MAT = 0x8b3a80, NEAR_INIT = 0x8b3ab0 };
+static void near_sort(uint64_t *a, uint64_t *t, uint32_t n) {   // merge sort on runs of 8
+    for (uint32_t i = 0; i < n; i += 8)
+        for (uint32_t j = i + 1, e = i + 8 < n ? i + 8 : n; j < e; j++) { uint64_t v = a[j]; uint32_t k = j; for (; k > i && a[k - 1] > v; k--) a[k] = a[k - 1]; a[k] = v; }
+    uint64_t *s = a, *d = t;
+    for (uint32_t w = 8; w < n; w *= 2) {
+        for (uint32_t i = 0; i < n; i += 2 * w) {
+            uint32_t l = i, m = i + w < n ? i + w : n, r = m, e = i + 2 * w < n ? i + 2 * w : n;
+            for (uint32_t k = i; k < e; k++) d[k] = l < m && (r >= e || s[l] <= s[r]) ? s[l++] : s[r++];
+        }
+        uint64_t *x = s; s = d; d = x;
+    }
+    if (s != a) memcpy(a, s, n * sizeof *a);
+}
+int rn_near_objects(Ctx *c) {
+    static int check = -1, off, inside;
+    static NearRec rec[NEAR_MAX], sorted[NEAR_MAX];
+    static uint64_t keys[NEAR_MAX], tmp[NEAR_MAX];
+    static uint16_t at[NEAR_MAX];
+    static unsigned calls, bad, passed, objects, why[4];
+    static uint64_t us_new, us_old;
+    uint64_t t0 = check > 0 ? now_us() : 0;
+    if (check < 0) { check = getenv("RN_FASTCHECK") != NULL; const char *e = getenv("RN_FASTNEAR"); off = !check && e && *e == '0'; }
+    if (inside || off) return 0;
+    uint32_t self = c->r[ECX], sp = c->r[ESP], n = 0;
+    if (check && (++why[3] & 8191) == 1) rn_log("fastcheck near_objects: entries %u, refused: x87 %u, static %u, unlinked %u, grow %u; fcw %x", why[3], why[0], why[1], why[2], passed, c->fcw);
+    if (!guest_ok(c, sp, 4) || !guest_ok(c, self, 0x128) || !guest_x87_ok(c)) { why[0]++; return 0; }
+    if ((ld(c, NEAR_INIT, 4) & 7) != 7) { why[1]++; return 0; }
+    const int pc0 = ((c->fcw >> 8) & 3) == 0;
+#define XR(v) xr(pc0, (v))
+#define DOT3(a, x, b, y, d, z) XR(XR(XR((double)(a) * (x)) + XR((double)(b) * (y))) + XR((double)(d) * (z)))
+    uint32_t begin = ld(c, self + 0x24, 4), end = ld(c, self + 0x28, 4), cap = ld(c, self + 0x2c, 4), dirty = 0;
+    float dir[3], pos[3], w[3] = {0};
+    if (!c->mem[self + 0x124]) { if (check) {   // unlinked object: the original only empties the vector
+        inside = 1; f_649300(c); inside = 0; why[2]++;
+        if (c->r[EAX] != self + 0x20 || c->r[ESP] != sp + 4 || ld(c, self + 0x24, 4) != begin || ld(c, self + 0x28, 4) != begin) { bad++; rn_log("fastcheck near_objects: unlinked object differs"); }
+        else if (why[2] % 32 == 1) rn_log("fastcheck near_unlinked: %u calls, %u differ", why[2], bad);
+        return 1; } st(c, self + 0x28, begin, 4); goto done; }
+    memcpy(dir, c->mem + self + 4, 12);
+    if (!(DOT3(dir[2], dir[2], dir[1], dir[1], dir[0], dir[0]) > qf(ld(c, 0x7cefb8, 4)))) memcpy(dir, c->mem + self + 0x48, 12);
+    float inv = (float)XR(1.0 / XR(sqrt(DOT3(dir[2], dir[2], dir[1], dir[1], dir[0], dir[0]))));
+    for (int k = 0; k < 3; k++) dir[k] = (float)((double)dir[k] * inv);
+    memcpy(pos, c->mem + self + 0x54, 12);
+    uint32_t rb = ld(c, self + 0x14, 4), re = ld(c, self + 0x18, 4), rooms = rb ? (re - rb) / 100u : 0, room_cap = begin ? (cap - begin) / 56u : 0;
+    if (rooms > 4096 || !guest_ok(c, rb, (uint64_t)rooms * 100)) return 0;
+    for (uint32_t r = 0; r < rooms && !dirty; r++) {
+        uint32_t e = rb + r * 100;
+        float R[12]; memcpy(R, c->mem + e + 4, 48);
+        for (uint32_t node = ld(c, ld(c, e, 4) + 0x1c, 4); node; node = ld(c, node, 4)) {
+            uint32_t o = ld(c, node + 8, 4);
+            if (c->mem[o + 0x128] || o == self || !c->mem[o + 0x125]) continue;
+            if (n >= NEAR_MAX || n >= room_cap) { dirty = 1; break; }   // the vector has to grow: the original's operator new
+            NearRec *q = &rec[n]; float M[12], p[3];
+            memcpy(M, c->mem + node + 0x10, 48); memcpy(p, c->mem + o + 0x54, 12);
+            for (int i = 0; i < 12; i += 3)
+                for (int k = 0; k < 3; k++) q->m[i + k] = (float)DOT3(M[i], R[k], M[i + 1], R[3 + k], M[i + 2], R[6 + k]);
+            for (int k = 0; k < 3; k++) q->m[9 + k] = (float)((double)q->m[9 + k] + R[9 + k]);
+            for (int k = 0; k < 3; k++) w[k] = (float)(DOT3(p[0], q->m[k], p[1], q->m[3 + k], p[2], q->m[6 + k]) + q->m[9 + k]);
+            float dv[3]; for (int k = 0; k < 3; k++) dv[k] = (float)((double)w[k] - pos[k]);
+            q->key = (float)DOT3(dv[0], dir[0], dv[1], dir[1], dv[2], dir[2]);
+            q->obj = o; c->mem[o + 0x128] = 1;
+            if (q->key != q->key) { n++; dirty = 1; break; }
+            uint32_t b; float kz = q->key + 0.0f; memcpy(&b, &kz, 4);     // -0 and +0 compare equal
+            b = b >> 31 ? ~b : b | 0x80000000u;
+            keys[n] = (uint64_t)b << 32 | (uint32_t)~o; n++;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) c->mem[rec[i].obj + 0x128] = 0;
+    if (dirty) { passed++; return 0; }
+    {   // the record of a key: its object is unique, found through a small open hash of the address (at most 1024 in 4096 slots)
+        NearRec last = n ? rec[n - 1] : (NearRec){0};
+        near_sort(keys, tmp, n);
+        static uint16_t slot[4096]; memset(slot, 0xff, sizeof slot);
+        for (uint32_t i = 0; i < n; i++) { uint32_t h = (rec[i].obj * 2654435761u) >> 20; while (slot[h] != 0xffff) h = (h + 1) & 4095; slot[h] = (uint16_t)i; }
+        for (uint32_t i = 0; i < n; i++) { uint32_t o = ~(uint32_t)keys[i], h = (o * 2654435761u) >> 20; while (rec[slot[h]].obj != o) h = (h + 1) & 4095; at[i] = slot[h]; }
+        NearRec *out = check ? sorted : (NearRec *)(void *)(c->mem + begin);
+        for (uint32_t i = 0; i < n; i++) memcpy(&out[i], &rec[at[i]], sizeof *out);
+        if (check) {
+            uint64_t t1 = now_us(); inside = 1; f_649300(c); inside = 0; us_new += t1 - t0; us_old += now_us() - t1;
+            int diff = c->r[EAX] != self + 0x20 || c->r[ESP] != sp + 4 || ld(c, self + 0x24, 4) != begin || ld(c, self + 0x28, 4) != begin + n * 56
+                    || memcmp(sorted, c->mem + begin, n * 56) || memcmp(dir, c->mem + NEAR_DIR, 12)
+                    || (n && (memcmp(last.m, c->mem + NEAR_MAT, 48) || memcmp(w, c->mem + NEAR_POS, 12)));
+            calls++; bad += diff; objects += n;
+            if ((diff && bad < 20) || calls % 128 == 1) rn_log("fastcheck near_objects: %u calls, %u differ, %u of %u entries left to the original, %u objects, us new %u old %u", calls, bad, why[3] - calls, why[3], objects, (unsigned)us_new, (unsigned)us_old);
+            return 1;
+        }
+        memcpy(c->mem + NEAR_DIR, dir, 12);
+        if (n) { memcpy(c->mem + NEAR_MAT, last.m, 48); memcpy(c->mem + NEAR_POS, w, 12); }
+        st(c, self + 0x28, begin + n * 56, 4);
+    }
+    (void)end;
+done:
+    c->r[EAX] = self + 0x20;
+    guest_ret(c, 0);
+    return 1;
+}
+#undef DOT3
+#undef XR

@@ -7,9 +7,11 @@
 #include <math.h>
 #include <strings.h>
 #include "host.h"
+#include "moment.h"
 #include "gpu.h"
 #include "sm1.h"
 #include "ffp.h"
+#include "jtex.h"
 
 #define D3D_OK 0u
 #define D3DERR_NOTFOUND 0x88760866u
@@ -88,6 +90,9 @@ typedef struct {
     uint32_t mem, pitch, size;              // guest memory behind Lock
     uint32_t container;                     // owning object index + 1 (surfaces of textures, back buffers)
     uint32_t gpu;                           // render target / depth id in the command list, 0 = none
+    uint32_t gpu_buf, dirty_lo, dirty_hi, buf_uploads; // resident static VB/IB state
+    uint8_t buf_dyn;                        // demoted to dynamic arena after frequent re-uploads
+    uint16_t slot;                          // 0..MAXOBJ-1 (lives in padding after buf_dyn: zero extra bytes)
     uint32_t vram;                          // bytes charged to vram_used, given back when it is released
     int locked, lockable, dead;
     int on_gpu, evicted;                    // level: mem released, the GPU holds its texels; texture: that was done
@@ -102,86 +107,137 @@ typedef struct {
     uint32_t nrec;
 } Obj;
 #define MAXOBJ GPU_MAXID
-static Obj objs[MAXOBJ];
-static int nobjs;                       // slots ever used; objs[0..nobjs) hold live and released objects
+#define OBJ_PAGE_BITS 10
+#define OBJ_PAGE_SZ (1u << OBJ_PAGE_BITS)
+#define OBJ_PAGES (MAXOBJ >> OBJ_PAGE_BITS)
+#define BIT_WORDS (MAXOBJ >> 5)
+static Obj *obj_pages[OBJ_PAGES];       // demand-paged object table: 1024 objs/page (164 KB on demand vs 10.75 MB static)
+static int nobjs;                       // slots ever used; obj_at(0..nobjs) hold live and released objects
 static Obj *last;                       // the object new_obj just made
+static inline Obj *obj_at(uint32_t k) { return &obj_pages[k >> OBJ_PAGE_BITS][k & (OBJ_PAGE_SZ - 1)]; }
+static int obj_ensure(uint32_t k) {
+    uint32_t pg = k >> OBJ_PAGE_BITS;
+    if (!obj_pages[pg]) {
+        obj_pages[pg] = calloc(OBJ_PAGE_SZ, sizeof(Obj));
+        if (!obj_pages[pg]) return 0;
+    }
+    return 1;
+}
 // Released slots are reused once the table is full: a whole-game session creates far more than MAXOBJ textures and
 // mip levels (the full-game run halted 'too many objects' entering part3_level2). The device's bindings hold a
 // reference (bind), so a slot at refs 0 is unbound; the GPU backends free an id again on GPU_TEXTURE/GPU_TARGET.
-static uint8_t freed[MAXOBJ];
+// Packed 1-bit bitsets (8 KB each vs 64 KB uint8_t arrays: 8x less RAM, 32-slot word scan in reserve()).
+static uint32_t freed_bits[BIT_WORDS];
 // Slots that once held a shader: web/gpu.js keys its pipelines by shader id, so a new shader in such a slot would draw
 // with the deleted one's pipeline. Other objects may take the slot (their ids live in other maps).
-static uint8_t was_shader[MAXOBJ];
+static uint32_t was_shader_bits[BIT_WORDS];
+// A moment (host/moment.c) keeps its GPU objects: what the game releases of them stays on the GPU, and its slot stays taken (held)
+// until the moment goes. mom_tex: textures of the moment whose texels were sent again since.
+static int mom_live, mom_n;
+static uint32_t held_bits[BIT_WORDS], mom_tex_bits[BIT_WORDS];
+static inline int bit_get(const uint32_t *b, uint32_t k) { return (int)((b[k >> 5] >> (k & 31)) & 1u); }
+static inline void bit_set(uint32_t *b, uint32_t k) { b[k >> 5] |= 1u << (k & 31); }
+static inline void bit_clr(uint32_t *b, uint32_t k) { b[k >> 5] &= ~(1u << (k & 31)); }
+static inline void bit_put(uint32_t *b, uint32_t k, int v) { if (v) bit_set(b, k); else bit_clr(b, k); }
+static uint8_t *mom_freed;
+static Obj *mom_objs;
+static int in_moment(uint32_t k) { return mom_live && k < (uint32_t)mom_n && !mom_freed[k]; }
+void moment_drop(Ctx *c);
 static uint32_t dev_rt(void), dev_ds(void), dev_own(uint32_t k1), live_objs(void);
 static uint32_t run_at, run_left, rover;    // a reserved run of contiguous slots: a texture and its levels follow it
 static uint32_t vram_used;
 
 static int reserve(Ctx *c, uint32_t n, int shader) {
     if (nobjs + n <= MAXOBJ) { run_at = (uint32_t)nobjs; run_left = n; return 1; }
-    for (uint32_t tried = 0, k = rover, len = 0; tried < 2 * MAXOBJ; tried++, k++) {
-        if (k >= MAXOBJ) { k = 0; len = 0; }
-        uint32_t k1 = k + 1;
-        len = freed[k] && !(shader && was_shader[k]) && k1 != dev_rt() && k1 != dev_ds() ? len + 1 : 0;
-        if (len == n) { run_at = k1 - n; run_left = n; rover = k1 % MAXOBJ; return 1; }
+again:
+    if (n == 1) {
+        uint32_t rt1 = dev_rt(), ds1 = dev_ds();
+        for (uint32_t w_i = 0, w = rover >> 5; w_i <= BIT_WORDS; w_i++, w = (w + 1) & (BIT_WORDS - 1)) {
+            uint32_t avail = freed_bits[w] & ~held_bits[w] & ~(shader ? was_shader_bits[w] : 0u);
+            if (w_i == 0) avail &= ~((1u << (rover & 31)) - 1u);
+            while (avail) {
+                uint32_t b = (uint32_t)__builtin_ctz(avail);
+                uint32_t k = (w << 5) | b, k1 = k + 1;
+                if (k1 != rt1 && k1 != ds1) { run_at = k; run_left = 1; rover = k1 & (MAXOBJ - 1); return 1; }
+                avail &= avail - 1;
+            }
+        }
+    } else {
+        uint32_t rt1 = dev_rt(), ds1 = dev_ds();
+        for (uint32_t tried = 0, k = rover, len = 0; tried < 2 * MAXOBJ; tried++, k++) {
+            if (k >= MAXOBJ) { k = 0; len = 0; }
+            uint32_t k1 = k + 1;
+            len = bit_get(freed_bits, k) && !bit_get(held_bits, k) && !(shader && bit_get(was_shader_bits, k)) && k1 != rt1 && k1 != ds1 ? len + 1 : 0;
+            if (len == n) { run_at = k1 - n; run_left = n; rover = k1 % MAXOBJ; return 1; }
+        }
     }
+    if (mom_live) { moment_drop(c); goto again; }                 // its slots are needed
     rn_halt(c, "d3d8: too many objects (%u live)", (unsigned)live_objs());
     return 0;
 }
 static uint32_t new_obj(Ctx *c, int iface) {
     if (!run_left && !reserve(c, 1, iface == I_VS || iface == I_PS)) return 0;
     uint32_t k = run_at++; run_left--;
-    Obj *o = &objs[k];
+    if (!obj_ensure(k)) { rn_halt(c, "d3d8: out of memory allocating object page"); return 0; }
+    Obj *o = obj_at(k);
     uint32_t old = k < (uint32_t)nobjs ? o->guest : 0;
     memset(o, 0, sizeof *o);
     o->iface = iface;
+    o->slot = (uint16_t)k;
     o->refs = 1;
     o->guest = guest_alloc(16);         // a fresh block before the old one is freed: a stale pointer stays stale
     if (old) guest_free(old);
     st(c, o->guest, vtable(iface), 4);
     st(c, o->guest + 4, k + 1, 4);
-    freed[k] = 0;
+    bit_clr(freed_bits, k);
     if (k >= (uint32_t)nobjs) nobjs = (int)k + 1;
     last = o;
     return o->guest;
 }
 static Obj *obj_of(Ctx *c, uint32_t p, int iface) {
     uint32_t k = p ? ld(c, p + 4, 4) - 1 : ~0u;
-    if (k < (uint32_t)nobjs && objs[k].guest == p && (iface < 0 || objs[k].iface == iface)) return &objs[k];
+    if (k < (uint32_t)nobjs) {
+        Obj *o = obj_at(k);
+        if (o->guest == p && (iface < 0 || o->iface == iface)) return o;
+    }
     rn_halt(c, "d3d8: %08x is not a live %s", p, iface < 0 ? "object" : iface_name[iface]);
     return NULL;
 }
 #define SELF(iface) Obj *o = obj_of(c, ARG(0), iface); if (!o) return D3DERR_INVALIDCALL
-static uint32_t idx(const Obj *o) { return (uint32_t)(o - objs); }
-static Obj *obj_k(uint32_t k1) { return k1 ? &objs[k1 - 1] : NULL; }
+static inline uint32_t idx(const Obj *o) { return (uint32_t)o->slot; }
+static inline Obj *obj_k(uint32_t k1) { return k1 ? obj_at(k1 - 1) : NULL; }
 
 static uint32_t unk_QueryInterface(Ctx *c) {
     uint32_t g = ARG(1);
     rn_halt(c, "d3d8: QueryInterface for {%08x-%04x-%04x-...}", ld(c, g, 4), ld(c, g + 4, 2), ld(c, g + 6, 2));
     return 0x80004002u;     // E_NOINTERFACE
 }
-static uint32_t unk_AddRef(Ctx *c) { SELF(-1); if (o->container) return ++objs[o->container - 1].refs; return ++o->refs; }
+static uint32_t unk_AddRef(Ctx *c) { SELF(-1); if (o->container) return ++obj_at(o->container - 1)->refs; return ++o->refs; }
 // A surface that belongs to a texture or a swap chain shares its container's count (d3d8 docs).
-static void addref_obj(Obj *o) { if (o->container) o = &objs[o->container - 1]; o->refs++; }
+static void addref_obj(Obj *o) { if (o->container) o = obj_at(o->container - 1); o->refs++; }
 static void uncharge(Obj *o) { vram_used -= o->vram < vram_used ? o->vram : vram_used; o->vram = 0; }
-static void free_target(Obj *o) { if (o->gpu) { uint32_t id = o->gpu; gpu_cmd(GPU_FREE, 1, &id); o->gpu = 0; } }
+static void free_target(Obj *o) { if (o->gpu) { uint32_t id = o->gpu; if (in_moment(idx(o))) bit_set(held_bits, idx(o)); else gpu_cmd(GPU_FREE, 1, &id); o->gpu = 0; } }
 static uint32_t release_obj(Ctx *c, Obj *o) {
-    if (o->container) o = &objs[o->container - 1];
+    if (o->container) o = obj_at(o->container - 1);
     if (!o->refs) { rn_halt(c, "d3d8: Release of a dead %s", iface_name[o->iface]); return 0; }
     if (!--o->refs) {
         TR("%s %08x freed", iface_name[o->iface], o->guest);
         guest_free(o->mem); o->mem = 0;
         uncharge(o);
         if (o->iface == I_TEXTURE) for (uint32_t l = 0; l < o->levels; l++) {
-            Obj *s = &objs[o->level0 + l];
+            Obj *s = obj_at(o->level0 + l);
             guest_free(s->mem); s->mem = 0; s->on_gpu = 0;
             uncharge(s);
             free_target(s);         // render target textures: each level is a GPU_TARGET of its own
-            freed[o->level0 + l] = 1;
+            bit_set(freed_bits, o->level0 + l);
+            bit_put(held_bits, o->level0 + l, in_moment(idx(o)));
         }
-        if (o->iface == I_TEXTURE && !(o->usage & 1)) { uint32_t id = idx(o) + 1; gpu_cmd(GPU_FREE, 1, &id); }  // not D3DUSAGE_RENDERTARGET
+        if (o->iface == I_TEXTURE && !(o->usage & 1) && !in_moment(idx(o))) { uint32_t id = idx(o) + 1; gpu_cmd(GPU_FREE, 1, &id); }  // not D3DUSAGE_RENDERTARGET
+        if ((o->iface == I_VB || o->iface == I_IB) && o->gpu_buf) { uint32_t id = o->gpu_buf; gpu_cmd(GPU_FREE_BUF, 1, &id); o->gpu_buf = 0; }
         // A render target or depth surface of its own; the swap chain's two stay with the device.
         if (o->iface == I_SURFACE && !dev_own(idx(o) + 1)) free_target(o);
-        freed[idx(o)] = 1;
+        bit_set(freed_bits, idx(o));
+        bit_put(held_bits, idx(o), in_moment(idx(o)));
     }
     return o->refs;
 }
@@ -245,7 +301,7 @@ static uint32_t Direct3DCreate8_(Ctx *c) {
     rn_log("d3d8 Direct3DCreate8(%u)", ARG(0));
     if (ARG(0) != 120) return 0;            // D3D_SDK_VERSION of DirectX 8.1
     if (!d3d8_obj) d3d8_obj = new_obj(c, I_D3D8);
-    else objs[ld(c, d3d8_obj + 4, 4) - 1].refs++;
+    else obj_at((uint32_t)(ld(c, d3d8_obj + 4, 4) - 1))->refs++;
     return d3d8_obj;
 }
 static uint32_t IDirect3D8_GetAdapterCount(Ctx *c) { (void)c; TR("GetAdapterCount -> 1"); return 1; }
@@ -339,6 +395,14 @@ static uint32_t IDirect3D8_CheckDepthStencilMatch(Ctx *c) {
     uint32_t ad = ARG(1), disp = ARG(3), rt = ARG(4), ds = ARG(5);
     return ad != 0 ? D3DERR_INVALIDCALL : display_fmt(disp) && rt_fmt(rt) && ds_fmt(ds) ? D3D_OK : D3DERR_NOTAVAILABLE;
 }
+static int lowmem_caps(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *lm = getenv("RN_LOWMEM"), *cp = getenv("RN_COMPACT");
+        v = (lm && *lm && strcmp(lm, "0") != 0) || (cp && *cp && strcmp(cp, "0") != 0);
+    }
+    return v;
+}
 // D3DCAPS8 (212 bytes; the same layout as the first 212 bytes of D3DCAPS9): an R350 under the DirectX 8.1 runtime.
 static void put_caps(Ctx *c, uint32_t p) {
     static const struct { uint16_t off; uint32_t v; } caps[] = {
@@ -350,7 +414,7 @@ static void put_caps(Ctx *c, uint32_t p) {
         {76, 0x3f}, {80, 0x3f}, {84, 0x1f},
         {88, 0}, {92, 0}, {96, 2048}, {100, 2048}, {104, 2048}, {108, 16},
         {136, 0x1ff}, {140, 0x00080008}, {144, 0x03feffff}, {148, 8}, {152, 8}, {156, 0x3b},
-        {160, 8}, {164, 6}, {168, 4}, {172, 37}, {180, 0xfffff}, {184, 0xffffff}, {188, 16}, {192, 508},
+        {160, 8}, {164, 6}, {168, 4}, {172, FC_MAXBONES}, {180, 0xfffff}, {184, 0xffffff}, {188, 16}, {192, 508},
         {196, 0xfffe0101}, {200, 256}, {204, 0xffff0104},
     };
     static const struct { uint16_t off; float v; } fcaps[] = {
@@ -360,6 +424,15 @@ static void put_caps(Ctx *c, uint32_t p) {
     memset(G(p), 0, 212);
     for (unsigned k = 0; k < sizeof caps / sizeof caps[0]; k++) st(c, p + caps[k].off, caps[k].v, 4);
     st(c, p + 88, MAXTEX, 4); st(c, p + 92, MAXTEX, 4);
+    if (lowmem_caps()) {
+        // Keep trilinear (MIPFLINEAR) and anisotropic filtering on mobile/lowmem: modern TBDR GPUs
+        // handle trilinear + 8x aniso cheaply while avoiding mip shimmer and oblique texture blur.
+        // Still cap MaxActiveLights=4 to save vertex lighting ALU.
+        st(c, p + 108, 8u, 4);
+        st(c, p + 160, 4u, 4);
+        static int logged;
+        if (!logged++) rn_log("d3d8: lowmem caps active (FilterCaps=%08x, MaxAniso=8, MaxActiveLights=4)", 0x07030700u);
+    }
     for (unsigned k = 0; k < sizeof fcaps / sizeof fcaps[0]; k++) stf(c, p + fcaps[k].off, fcaps[k].v);
 }
 // HAL only: the reference rasterizer and software devices are not installed on a retail PC.
@@ -384,6 +457,47 @@ static const uint32_t rs_default[][2] = {
     {161, 1}, {162, 0xffffffff}, {163, 0}, {165, 0}, {166, 0x42800000}, {167, 0}, {168, 0xf}, {170, 0}, {171, 1},
 };
 typedef struct { uint32_t x, y, w, h; float zmin, zmax; } Viewport;
+typedef struct { uint32_t vs, ps, decl; uint16_t tex_used; uint8_t skin; } Bound;
+typedef struct {
+    uint32_t idx, set, on, v[26];
+    uint32_t view_gen;                  // matches dev.light_view_gen when cached pos_v/dir_v are valid
+    uint8_t has_v, cone_valid, kind;
+    float cached[28];                   // pre-packed FC_LSTEP (7 float4s) for ffp_vs_state
+} LightSlot;
+static struct {
+    uint64_t xf_skip, xf_set;
+    uint64_t light_xform_hit, light_xform_calc;
+    uint64_t light_cone_hit, light_cone_calc;
+    uint64_t uni_clean_hit, uni_memcmp_hit, uni_upload;
+    uint64_t rs_skip, tss_skip;
+    uint64_t skin_draws, skin_verts, max_bones_seen;
+    uint64_t static_vb_draws, dyn_vb_draws, dyn_vb_bytes;
+} d_stats;
+void rn_shadow_report(void);
+static int diamond_stats_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("RN_DIAMOND_STATS"); v = s && *s && strcmp(s, "0") != 0; }
+    return v;
+}
+void d3d8_diamond_report(void) {
+    if (!diamond_stats_on()) return;
+    uint64_t xf_tot = d_stats.xf_skip + d_stats.xf_set;
+    uint64_t lx_tot = d_stats.light_xform_hit + d_stats.light_xform_calc;
+    uint64_t lc_tot = d_stats.light_cone_hit + d_stats.light_cone_calc;
+    uint64_t u_tot = d_stats.uni_clean_hit + d_stats.uni_memcmp_hit + d_stats.uni_upload;
+    rn_log("DIAMOND_STATS: SetTransform skipped=%llu/%llu (%.1f%%) | LightXform cached=%llu/%llu (%.1f%%) Cone cached=%llu/%llu (%.1f%%) | "
+           "GpuU clean_O1=%llu memcmp=%llu upload=%llu (O1=%.1f%% of %llu draws) | RS_skip=%llu TSS_skip=%llu",
+           (unsigned long long)d_stats.xf_skip, (unsigned long long)xf_tot, xf_tot ? 100.0 * d_stats.xf_skip / xf_tot : 0.0,
+           (unsigned long long)d_stats.light_xform_hit, (unsigned long long)lx_tot, lx_tot ? 100.0 * d_stats.light_xform_hit / lx_tot : 0.0,
+           (unsigned long long)d_stats.light_cone_hit, (unsigned long long)lc_tot, lc_tot ? 100.0 * d_stats.light_cone_hit / lc_tot : 0.0,
+           (unsigned long long)d_stats.uni_clean_hit, (unsigned long long)d_stats.uni_memcmp_hit, (unsigned long long)d_stats.uni_upload,
+           u_tot ? 100.0 * d_stats.uni_clean_hit / u_tot : 0.0, (unsigned long long)u_tot,
+           (unsigned long long)d_stats.rs_skip, (unsigned long long)d_stats.tss_skip);
+    rn_log("SKIN_STATS: hw_skin_draws=%llu verts=%llu max_bones=%llu | static_vb_draws=%llu dyn_vb_draws=%llu dyn_vb_bytes=%llu",
+           (unsigned long long)d_stats.skin_draws, (unsigned long long)d_stats.skin_verts, (unsigned long long)d_stats.max_bones_seen,
+           (unsigned long long)d_stats.static_vb_draws, (unsigned long long)d_stats.dyn_vb_draws, (unsigned long long)d_stats.dyn_vb_bytes);
+    rn_shadow_report();
+}
 static struct {
     uint32_t guest, flags, window, devtype;
     uint32_t pp[13];                    // D3DPRESENT_PARAMETERS (d3d8) as the game gave them, completed
@@ -391,6 +505,13 @@ static struct {
     uint32_t rt, ds;
     uint32_t rs[256], tss[8][32];
     float xf[512][16];
+    float wv[16], wvp[16], nrm[3][4];   // cached world-view, world-view-proj, normal inverse-transpose
+    uint8_t xf_dirty, nrm_valid;        // bit0=W, bit1=V, bit2=P
+    uint8_t uni_dirty, prev_u_valid;    // bit0=Bound dirty, bit1=GpuU data dirty
+    uint32_t light_view_gen;            // bumped whenever D3DTS_VIEW changes
+    uint32_t bone_used;                 // highest bone count touched via D3DTS_WORLDMATRIX(0..FC_MAXBONES-1)
+    uint32_t bone_gen[FC_MAXBONES], bone_wv_gen[FC_MAXBONES], bone_wv_vgen[FC_MAXBONES];
+    float bone_wv[FC_MAXBONES][12];     // cached transposed 4x3 (bone_world * view) per bone slot
     Viewport vp;
     int in_scene;
     int drawn;                          // a Clear or draw since the last Present: the backbuffer holds a frame in progress
@@ -401,7 +522,7 @@ static struct {
     uint32_t material[17];
     // D3D8 lights are keyed by any DWORD: the E2 driver passes each light's own id (light + 0x110, read in
     // P_D3DVirtualObject::preparePointLight 0x10423ec0, disabled per object in 0x10416a60), so ids grow with the level.
-    struct { uint32_t idx, set, on, v[26]; } light[1024];     // open-addressed by id
+    LightSlot light[1024];              // open-addressed by id
     uint16_t lon[1024]; uint32_t nlon;                         // enabled slots, in enable order
     float clip[6][4];
     int cursor_shown;
@@ -413,7 +534,7 @@ static struct {
 static uint32_t dev_rt(void) { return dev.rt; }
 static uint32_t dev_ds(void) { return dev.ds; }
 static uint32_t dev_own(uint32_t k1) { return k1 == dev.backbuf || (dev.depth && k1 == dev.depth); }
-static uint32_t live_objs(void) { uint32_t n = 0; for (int k = 0; k < nobjs; k++) n += !freed[k]; return n; }
+static uint32_t live_objs(void) { uint32_t n = 0; for (int k = 0; k < nobjs; k++) n += !bit_get(freed_bits, (uint32_t)k); return n; }
 
 // A recorded Set call (BeginStateBlock): handler, arguments, a host copy of what its pointer argument pointed to.
 typedef struct Rec { HostFn fn; uint32_t n, a[6]; int pidx; uint32_t bytes; } Rec;
@@ -454,7 +575,13 @@ static uint32_t new_surface(Ctx *c, uint32_t w, uint32_t h, uint32_t f, uint32_t
     }
     return g;
 }
-static void reset_viewport(Obj *rt) { dev.vp = (Viewport){0, 0, rt->w, rt->h, 0.f, 1.f}; }
+static void bump_light_view_gen(void) {
+    if (!++dev.light_view_gen) {
+        dev.light_view_gen = 1;
+        for (int k = 0; k < 1024; k++) dev.light[k].view_gen = 0;
+    }
+}
+static void reset_viewport(Obj *rt) { dev.vp = (Viewport){0, 0, rt->w, rt->h, 0.f, 1.f}; dev.uni_dirty |= 2; }
 static void default_state(void) {
     memset(dev.rs, 0, sizeof dev.rs);
     for (unsigned k = 0; k < sizeof rs_default / sizeof rs_default[0]; k++) dev.rs[rs_default[k][0]] = rs_default[k][1];
@@ -471,6 +598,13 @@ static void default_state(void) {
         memset(dev.xf[m], 0, sizeof dev.xf[m]);
         dev.xf[m][0] = dev.xf[m][5] = dev.xf[m][10] = dev.xf[m][15] = 1.f;
     }
+    dev.xf_dirty = 7;
+    dev.nrm_valid = 0;
+    dev.uni_dirty = 3;
+    dev.prev_u_valid = 0;
+    dev.bone_used = 0;
+    memset(dev.bone_wv_vgen, 0, sizeof dev.bone_wv_vgen);
+    bump_light_view_gen();
 }
 // D3DPRESENT_PARAMETERS (d3d8): BackBufferWidth, Height, Format, Count, MultiSampleType, SwapEffect, hDeviceWindow,
 // Windowed, EnableAutoDepthStencil, AutoDepthStencilFormat, Flags, FullScreen_RefreshRateInHz,
@@ -535,7 +669,7 @@ static uint32_t IDirect3D8_CreateDevice(Ctx *c) {
     dev.flags = flags; dev.window = window; dev.devtype = type;
     rn_telem.guest_mem = (uint32_t)(uintptr_t)c->mem;     // web/telemetry.js reads game state from here
     dev.guest = new_obj(c, I_DEVICE);
-    objs[ld(c, d3d8_obj + 4, 4) - 1].refs++;
+    obj_at((uint32_t)(ld(c, d3d8_obj + 4, 4) - 1))->refs++;
     swap_chain(c);
     render_thread = 1;
     st(c, out, dev.guest, 4);
@@ -553,7 +687,7 @@ static uint32_t IDirect3DDevice8_GetAvailableTextureMem(Ctx *c) {
 static uint32_t IDirect3DDevice8_ResourceManagerDiscardBytes(Ctx *c) { DEV(); return D3D_OK; }
 static uint32_t IDirect3DDevice8_GetDirect3D(Ctx *c) {
     DEV();
-    objs[ld(c, d3d8_obj + 4, 4) - 1].refs++;
+    obj_at((uint32_t)(ld(c, d3d8_obj + 4, 4) - 1))->refs++;
     st(c, ARG(1), d3d8_obj, 4);
     return D3D_OK;
 }
@@ -573,7 +707,7 @@ static uint32_t IDirect3DDevice8_GetCreationParameters(Ctx *c) {
 static uint32_t ref_out(Ctx *c, uint32_t out, uint32_t k1) {
     Obj *o = obj_k(k1);
     if (!o) { st(c, out, 0, 4); return D3DERR_NOTFOUND; }
-    if (o->container) objs[o->container - 1].refs++; else o->refs++;
+    if (o->container) obj_at((uint32_t)(o->container - 1))->refs++; else o->refs++;
     st(c, out, o->guest, 4);
     return D3D_OK;
 }
@@ -617,12 +751,14 @@ static uint32_t IDirect3DDevice8_Clear(Ctx *c) {
 }
 // The packet goes to the page; the wait for it is without the GIL, so the game's other threads run.
 static void hand_off(int present) {
+    int bp = bp_in(BP_GPUWAIT);
     gpu_submit(present); gil_release();
     uint64_t t0 = now_us();
     double vsync = gpu_wait(), all = (double)(now_us() - t0) / 1000;
     gil_acquire();
     rn_telem.gpu_wait_ms += all - vsync;
     rn_telem.vsync_ms += vsync;
+    bp_out(bp);
 }
 static void flush_big(void) { if (gpu_full()) hand_off(0); }
 // True while the game slot is the current mode and its level is not up yet (or the loading fade is on). False in the menu
@@ -687,6 +823,10 @@ static void read_gpu(uint32_t id, uint32_t level, uint32_t w, uint32_t h, void *
 // Weak: d3d8.c builds with or without host/gamestate.c.
 __attribute__((weak)) void gamestate_frame(Ctx *c);
 void settings_frame(Ctx *c);
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+EM_JS(int, web_split_warm, (void), { return Module.rnSplitWarm ? Module.rnSplitWarm() : 1; });   // web/split_loader.js
+#endif
 static uint32_t IDirect3DDevice8_Present(Ctx *c) {
     DEV();
     if (ARG(1) || ARG(2) || ARG(3) || ARG(4)) {
@@ -707,14 +847,20 @@ static uint32_t IDirect3DDevice8_Present(Ctx *c) {
     dev.drawn = 0;
     dev.frames++;
     rn_telem.presents++;
+    gf_tick();                                 // host/files.c: a save DELETE no create took back goes out now
     settings_frame(c);                         // host/win32.c: the game's settings save while a menu is up (a page never quits)
     if (gamestate_frame) gamestate_frame(c);   // host/gamestate.c (ghost slice): player/enemy/mode snapshot, once per frame
-    if (dev.frames == 1 || dev.frames % 100 == 0) rn_log("d3d8 Present %u: %ux%u at %.1f s", dev.frames, b->w, b->h, (double)now_us() / 1e6);
+    if (dev.frames == 1 || dev.frames % 100 == 0) {
+        rn_log("d3d8 Present %u: %ux%u at %.1f s", dev.frames, b->w, b->h, (double)now_us() / 1e6);
+        if (dev.frames % 100 == 0) d3d8_diamond_report();
+    }
     static int stack_at = -2;               // RN_STACK_AT=<frame>: where the game presents from at that frame
     if (stack_at == -2) { const char *e = getenv("RN_STACK_AT"); stack_at = e ? atoi(e) : -1; }
     if ((int)dev.frames == stack_at) rn_backtrace(c);
     last_present_us = now_us();
 #ifdef __EMSCRIPTEN__
+    static int split_in;
+    if (loading && !split_in) split_in = web_split_warm();
     if (loading) {   // as d3d_load_checkpoint: submit, wait only for a free packet slot, not for box.shown (vsync)
         gpu_submit(sent); gil_release();
         uint64_t t0 = now_us();
@@ -729,11 +875,26 @@ static uint32_t IDirect3DDevice8_Present(Ctx *c) {
 }
 
 // ---- state ----------------------------------------------------------------------------------
+static uint8_t rs_uni_mask(uint32_t rs) {
+    switch (rs) {
+    case 15: case 25: case 28: case 29: case 35: case 137:
+    case 140: case 141: case 142: case 143: case 145: case 146: case 147: case 148:
+    case 151: case 167:
+        return 3;   // affects FFP shader key (Bound) and GpuU
+    case 24: case 34: case 36: case 37: case 60: case 139:
+        return 2;   // affects GpuU constants only
+    default:
+        return 0;   // pipeline/rasterizer state written directly into draw cmd
+    }
+}
 static uint32_t IDirect3DDevice8_SetRenderState(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetRenderState, 3, -1, 0);
-    if (ARG(1) >= 256) return D3DERR_INVALIDCALL;
-    TR("SetRenderState(%u, %08x)", ARG(1), ARG(2));
-    dev.rs[ARG(1)] = ARG(2);
+    uint32_t rs = ARG(1), val = ARG(2);
+    if (rs >= 256) return D3DERR_INVALIDCALL;
+    TR("SetRenderState(%u, %08x)", rs, val);
+    if (dev.rs[rs] == val) { d_stats.rs_skip++; return D3D_OK; }
+    dev.rs[rs] = val;
+    dev.uni_dirty |= rs_uni_mask(rs);
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetRenderState(Ctx *c) {
@@ -744,9 +905,12 @@ static uint32_t IDirect3DDevice8_GetRenderState(Ctx *c) {
 }
 static uint32_t IDirect3DDevice8_SetTextureStageState(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetTextureStageState, 4, -1, 0);
-    if (ARG(1) >= 8 || ARG(2) >= 32) return D3DERR_INVALIDCALL;
-    TR("SetTextureStageState(%u, %u, %08x)", ARG(1), ARG(2), ARG(3));
-    dev.tss[ARG(1)][ARG(2)] = ARG(3);
+    uint32_t stg = ARG(1), t = ARG(2), val = ARG(3);
+    if (stg >= 8 || t >= 32) return D3DERR_INVALIDCALL;
+    TR("SetTextureStageState(%u, %u, %08x)", stg, t, val);
+    if (dev.tss[stg][t] == val) { d_stats.tss_skip++; return D3D_OK; }
+    dev.tss[stg][t] = val;
+    if (t != 13 && t != 14 && t != 16 && t != 17 && t != 18 && t != 21 && t != 25) dev.uni_dirty |= 3;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetTextureStageState(Ctx *c) {
@@ -787,11 +951,38 @@ static void coop_cam_capture(uint32_t ts) {
     coop_cam.vp[0] = (float)dev.vp.x; coop_cam.vp[1] = (float)dev.vp.y; coop_cam.vp[2] = (float)dev.vp.w; coop_cam.vp[3] = (float)dev.vp.h;
     __atomic_store_n(&coop_cam.seq, s + 2, __ATOMIC_RELEASE);
 }
+static void mark_xf_dirty(uint32_t ts) {
+    if (ts >= 256 && ts < 256 + FC_MAXBONES) {
+        uint32_t bi = ts - 256;
+        dev.bone_gen[bi]++;
+        if (bi + 1 > dev.bone_used) dev.bone_used = bi + 1;
+        if (ts == 256) { dev.xf_dirty |= 1; dev.nrm_valid = 0; }
+        dev.uni_dirty |= 2;
+    } else if (ts == 2) { dev.xf_dirty |= 2; dev.nrm_valid = 0; dev.uni_dirty |= 2; bump_light_view_gen(); }
+    else if (ts == 3) { dev.xf_dirty |= 4; dev.uni_dirty |= 2; }
+    else if (ts >= 16 && ts < 24) { dev.uni_dirty |= 2; }
+}
 static uint32_t IDirect3DDevice8_SetTransform(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetTransform, 3, 2, 64);
-    if (ARG(1) >= 512 || !ARG(2)) return D3DERR_INVALIDCALL;
-    for (int k = 0; k < 16; k++) dev.xf[ARG(1)][k] = ldf(c, ARG(2) + 4 * k);
-    coop_cam_capture(ARG(1));
+    uint32_t ts = ARG(1), p = ARG(2);
+    if (ts >= 512 || !p) return D3DERR_INVALIDCALL;
+    if (ts >= 256 && ts < 256 + FC_MAXBONES) {
+        uint32_t nb = ts - 256 + 1;
+        if (nb > dev.bone_used) dev.bone_used = nb;
+    } else if (ts >= 256 + FC_MAXBONES && ts < 512) {
+        static int warned;
+        if (!warned++) rn_log("d3d8: warning: D3DTS_WORLDMATRIX(%u) exceeds FC_MAXBONES (%d)", ts - 256, FC_MAXBONES);
+    }
+    float tmp[16];
+    memcpy(tmp, G(p), 64);
+    if (memcmp(dev.xf[ts], tmp, 64) == 0) {
+        d_stats.xf_skip++;
+        return D3D_OK;
+    }
+    d_stats.xf_set++;
+    memcpy(dev.xf[ts], tmp, 64);
+    mark_xf_dirty(ts);
+    coop_cam_capture(ts);
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetTransform(Ctx *c) {
@@ -815,6 +1006,7 @@ static uint32_t IDirect3DDevice8_MultiplyTransform(Ctx *c) {
     float m[16];
     for (int k = 0; k < 16; k++) m[k] = ldf(c, ARG(2) + 4 * k);
     mat_mul(m, dev.xf[ARG(1)], dev.xf[ARG(1)]);
+    mark_xf_dirty(ARG(1));
     coop_cam_capture(ARG(1));
     return D3D_OK;
 }
@@ -825,7 +1017,10 @@ static uint32_t IDirect3DDevice8_SetViewport(Ctx *c) {
     Viewport v = {ld(c, p, 4), ld(c, p + 4, 4), ld(c, p + 8, 4), ld(c, p + 12, 4), ldf(c, p + 16), ldf(c, p + 20)};
     TR("SetViewport(%u, %u, %ux%u, %g..%g)", v.x, v.y, v.w, v.h, (double)v.zmin, (double)v.zmax);
     if (!v.w || !v.h || v.x + v.w > rt->w || v.y + v.h > rt->h) return D3DERR_INVALIDCALL;
+    if (v.x == dev.vp.x && v.y == dev.vp.y && v.w == dev.vp.w && v.h == dev.vp.h &&
+        v.zmin == dev.vp.zmin && v.zmax == dev.vp.zmax) return D3D_OK;
     dev.vp = v;
+    dev.uni_dirty |= 2;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetViewport(Ctx *c) {
@@ -835,7 +1030,14 @@ static uint32_t IDirect3DDevice8_GetViewport(Ctx *c) {
     stf(c, p + 16, dev.vp.zmin); stf(c, p + 20, dev.vp.zmax);
     return D3D_OK;
 }
-static uint32_t IDirect3DDevice8_SetMaterial(Ctx *c) { DEV(); REC(IDirect3DDevice8_SetMaterial, 2, 1, 68); if (!ARG(1)) return D3DERR_INVALIDCALL; memcpy(dev.material, G(ARG(1)), 68); return D3D_OK; }
+static uint32_t IDirect3DDevice8_SetMaterial(Ctx *c) {
+    DEV(); REC(IDirect3DDevice8_SetMaterial, 2, 1, 68);
+    if (!ARG(1)) return D3DERR_INVALIDCALL;
+    if (memcmp(dev.material, G(ARG(1)), 68) == 0) return D3D_OK;
+    memcpy(dev.material, G(ARG(1)), 68);
+    dev.uni_dirty |= 2;
+    return D3D_OK;
+}
 static uint32_t IDirect3DDevice8_GetMaterial(Ctx *c) { DEV(); if (!ARG(1)) return D3DERR_INVALIDCALL; memcpy(G(ARG(1)), dev.material, 68); return D3D_OK; }
 // D3DLIGHT8 is 104 bytes: Type, Diffuse, Specular, Ambient (4 floats each), Position, Direction (3 each), Range,
 // Falloff, Attenuation0..2, Theta, Phi. Lights are indexed by any DWORD (see dev.light).
@@ -845,14 +1047,16 @@ static int light_slot(Ctx *c, uint32_t i, int make) {
             if (dev.light[h].set && dev.light[h].idx == i) return (int)h;
             if (!dev.light[h].set) {
                 if (!make) return -1;
-                dev.light[h].idx = i; dev.light[h].set = 1; dev.light[h].on = 0;
+                memset(&dev.light[h], 0, sizeof dev.light[h]);
+                dev.light[h].idx = i; dev.light[h].set = 1;
                 return (int)h;
             }
         }
         if (!make || pass) break;
         // Reclaim disabled lights from previous levels and rehash surviving enabled lights.
-        typeof(dev.light) tmp;
-        memcpy(tmp, dev.light, sizeof tmp);
+        LightSlot *tmp = malloc(sizeof dev.light);
+        if (!tmp) break;
+        memcpy(tmp, dev.light, sizeof dev.light);
         memset(dev.light, 0, sizeof dev.light);
         for (uint32_t k = 0; k < 1024; k++) {
             if (!tmp[k].set || !tmp[k].on) continue;
@@ -860,6 +1064,7 @@ static int light_slot(Ctx *c, uint32_t i, int make) {
             while (dev.light[h].set) h = (h + 1) & 1023;
             dev.light[h] = tmp[k];
         }
+        free(tmp);
     }
     if (make) rn_halt(c, "d3d8: more than 1024 active lights");
     return -1;
@@ -869,7 +1074,12 @@ static uint32_t IDirect3DDevice8_SetLight(Ctx *c) {
     if (!ARG(2)) return D3DERR_INVALIDCALL;
     int s = light_slot(c, ARG(1), 1);
     if (s < 0) return D3DERR_INVALIDCALL;
+    if (dev.light[s].has_v && memcmp(dev.light[s].v, G(ARG(2)), 104) == 0) return D3D_OK;
     memcpy(dev.light[s].v, G(ARG(2)), 104);
+    dev.light[s].has_v = 1;
+    dev.light[s].view_gen = 0;
+    dev.light[s].cone_valid = 0;
+    if (dev.light[s].on) dev.uni_dirty |= 3;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetLight(Ctx *c) {
@@ -888,10 +1098,12 @@ static uint32_t IDirect3DDevice8_LightEnable(Ctx *c) {
         uint32_t *L = dev.light[s].v;
         memset(L, 0, 104);
         L[0] = 3; L[1] = L[2] = L[3] = F1; L[18] = F1;
+        dev.light[s].has_v = 1; dev.light[s].view_gen = 0; dev.light[s].cone_valid = 0;
     }
     uint32_t on = ARG(2) != 0;
     if (on == dev.light[s].on) return D3D_OK;
     dev.light[s].on = on;
+    dev.uni_dirty |= 3;
     if (on) dev.lon[dev.nlon++] = (uint16_t)s;
     else for (uint32_t j = 0; j < dev.nlon; j++)
         if (dev.lon[j] == s) { memmove(&dev.lon[j], &dev.lon[j + 1], (--dev.nlon - j) * sizeof dev.lon[0]); break; }
@@ -953,7 +1165,7 @@ static uint32_t lock_mem(Obj *o) {
         if (!o->mem) return 0;      // guest heap exhausted: the caller must fail the lock, never read into G(0) = guest 0
         if (o->on_gpu) {            // see evict_levels
             Ctx *c = g_ctx;
-            read_gpu(o->container, idx(o) - objs[o->container - 1].level0, o->w, o->h, G(o->mem));
+            read_gpu(o->container, idx(o) - obj_at((uint32_t)(o->container - 1))->level0, o->w, o->h, G(o->mem));
             o->on_gpu = 0;
         }
     }
@@ -987,7 +1199,26 @@ static uint32_t IDirect3DDevice8_CreateTexture(Ctx *c) {
     st(c, out, g, 4);
     return D3D_OK;
 }
-static Obj *level_of(Obj *t, uint32_t l) { return l < t->levels ? &objs[t->level0 + l] : NULL; }
+// host/jtex.c: a managed 32-bit texture whose levels can live on the GPU alone (evict_levels).
+uint32_t late_tex_id(Ctx *c, uint32_t tex, uint32_t *w, uint32_t *h, uint32_t *levels, uint32_t *fmt) {
+    for (int k = 0; k < nobjs; k++) {
+        Obj *t = obj_at((uint32_t)(nobjs - 1 - k));              // just made
+        if (t->guest != tex || t->iface != I_TEXTURE || !t->refs) continue;
+        if (t->pool != POOL_MANAGED || (t->usage & U_RENDERTARGET) || (t->fmt != F_A8R8G8B8 && t->fmt != F_X8R8G8B8)) return 0;
+        *w = t->w; *h = t->h; *levels = t->levels; *fmt = t->fmt;
+        return idx(t) + 1;
+    }
+    (void)c;
+    return 0;
+}
+void late_tex_put(Ctx *c, uint32_t id, int gone) {
+    Obj *t = obj_at((uint32_t)(id - 1));
+    (void)c;
+    t->evicted = gone;
+    for (uint32_t l = 0; l < t->levels; l++) { Obj *o = obj_at((uint32_t)(t->level0 + l)); guest_free(o->mem); o->mem = 0; o->on_gpu = gone; }
+    if (gone) { rn_bp[BP_NTEX]++; rn_bp[BP_TEXMB] += t->w * (double)t->h * 4 / 1048576; }
+}
+static Obj *level_of(Obj *t, uint32_t l) { return l < t->levels ? obj_at((uint32_t)(t->level0 + l)) : NULL; }
 static uint32_t IDirect3DTexture8_GetLevelCount(Ctx *c) { SELF(I_TEXTURE); return o->levels; }
 // D3DSURFACE_DESC (d3d8): Format, Type, Usage, Pool, Size, MultiSampleType, Width, Height.
 static void surface_desc(Ctx *c, Obj *o, uint32_t p) {
@@ -1102,18 +1333,25 @@ static int decode_texels(uint32_t f, const uint8_t *src, uint32_t pitch, uint32_
     return 1;
 }
 // A texture level's contents count from its unlock (or a copy into it): send the whole level to the renderer.
-static void upload_level(Ctx *c, Obj *s) {
+static void upload_level1(Ctx *c, Obj *s);
+static void upload_level(Ctx *c, Obj *s) { int bp = bp_in(BP_UPLOAD); upload_level1(c, s); bp_out(bp); }
+static void upload_level1(Ctx *c, Obj *s) {
     Obj *t = obj_k(s->container);
     if (!t || t->iface != I_TEXTURE || (t->usage & U_RENDERTARGET) || t->pool == POOL_SYSTEMMEM) return;
+    if (idx(s) == t->level0) rn_bp[BP_NTEX]++;
+    rn_bp[BP_TEXMB] += s->w * (double)s->h * 4 / 1048576;
     uint32_t mem = lock_mem(s);
     if (!mem) return;                                       // guest heap exhausted: nothing to read, the GPU copy stays
     const uint8_t *src = (const uint8_t *)G(mem);           // first: it can hand the packet off
+    uint32_t bytes = 4u * s->w * s->h;
+    if (bytes >= (16u << 20) && !gpu_empty()) hand_off(0);  // a 64 MB texture does not go on top of a packet's other textures; smaller ones have flush_big()
     uint32_t off;
-    uint32_t *px = (uint32_t *)gpu_blob(4u * s->w * s->h, &off);
+    uint32_t *px = (uint32_t *)gpu_blob(bytes, &off);
     if (!decode_texels(s->fmt, src, s->pitch, s->w, s->h, px)) {
         rn_halt(c, "d3d8: texture format %u has no decoder", s->fmt);
         return;
     }
+    if (in_moment(idx(t))) bit_set(mom_tex_bits, idx(s));
     uint32_t w[5] = {s->container, idx(s) - t->level0, s->w, s->h, off};
     gpu_cmd(GPU_TEXDATA, 5, w);
     flush_big();
@@ -1124,8 +1362,9 @@ static void upload_level(Ctx *c, Obj *s) {
 // These two formats reach the GPU unchanged, so a later lock reads them back (lock_mem), as P_Map's teardown does through
 // 0x1042db00, and that level then keeps its memory: a game that relocks may do it every frame.
 static void evict_levels(Obj *s) {
-    Obj *t = &objs[s->container - 1];
-    if (t->iface != I_TEXTURE || t->pool != POOL_MANAGED || t->evicted || (t->fmt != F_A8R8G8B8 && t->fmt != F_X8R8G8B8)) return;
+    Obj *t = obj_at((uint32_t)(s->container - 1));
+    int evict_pool = t->pool == POOL_MANAGED || (t->pool == POOL_DEFAULT && !(t->usage & (U_DYNAMIC | U_RENDERTARGET)));
+    if (t->iface != I_TEXTURE || !evict_pool || t->evicted || (t->fmt != F_A8R8G8B8 && t->fmt != F_X8R8G8B8)) return;
     if (idx(s) - t->level0 != t->levels - 1) return;
     t->evicted = 1;
     for (uint32_t l = 0; l < t->levels; l++) {
@@ -1133,6 +1372,91 @@ static void evict_levels(Obj *s) {
         if (o->locked || !o->mem) continue;
         guest_free(o->mem); o->mem = 0; o->on_gpu = 1;
     }
+}
+static inline uint32_t avg4_bgra(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t alpha_or) {
+    uint32_t rb = (((a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) + (d & 0x00ff00ffu) + 0x00020002u) >> 2) & 0x00ff00ffu;
+    uint32_t ga = ((((a >> 8) & 0x00ff00ffu) + ((b >> 8) & 0x00ff00ffu) + ((c >> 8) & 0x00ff00ffu) + ((d >> 8) & 0x00ff00ffu) + 0x00020002u) >> 2) & 0x00ff00ffu;
+    return rb | (ga << 8) | alpha_or;
+}
+static inline uint32_t avg2_bgra(uint32_t a, uint32_t b, uint32_t alpha_or) {
+    uint32_t rb = (((a & 0x00ff00ffu) + (b & 0x00ff00ffu) + 0x00010001u) >> 1) & 0x00ff00ffu;
+    uint32_t ga = ((((a >> 8) & 0x00ff00ffu) + ((b >> 8) & 0x00ff00ffu) + 0x00010001u) >> 1) & 0x00ff00ffu;
+    return rb | (ga << 8) | alpha_or;
+}
+// Native 2x2 SWAR box-filter mipgen for D3DXFilterTexture (0x10433ec5, called at e2_d3d8_driver_mfc.dll 0x1042ea6a).
+// Eliminates ~2,650 guest mip LockRect/UnlockRect + lifted x87 float box-filter passes during level load.
+int d3d8_filter_texture(Ctx *c, uint32_t tex_guest, uint32_t src_level, uint32_t filter) {
+    if (!tex_guest) return 0;
+    if (src_level != 0 && src_level != 0xffffffffu) return 0;
+    if (filter != 0xffffffffu && (filter & 0xffu) != 5u) return 0;  // D3DX_FILTER_BOX (5) or D3DX_DEFAULT
+    Obj *t = obj_of(c, tex_guest, I_TEXTURE);
+    if (!t || (t->usage & U_RENDERTARGET) || t->pool == POOL_SYSTEMMEM || t->evicted) return 0;
+    if (t->fmt != F_A8R8G8B8 && t->fmt != F_X8R8G8B8) return 0;
+    if (t->levels <= 1) return 1;
+    Obj *lv0 = level_of(t, 0);
+    if (!lv0 || lv0->locked || !lv0->mem) return 0;
+    for (uint32_t l = 1; l < t->levels; l++) {
+        Obj *o = level_of(t, l);
+        if (!o || o->locked) return 0;
+    }
+    uint32_t pw = lv0->w, ph = lv0->h;
+    uint32_t w1 = pw > 1 ? pw >> 1 : 1, h1 = ph > 1 ? ph >> 1 : 1;
+    uint32_t *buf0 = malloc(4u * w1 * h1);
+    uint32_t *buf1 = malloc(4u * (w1 > 1 ? w1 >> 1 : 1) * (h1 > 1 ? h1 >> 1 : 1));
+    if (!buf0 || !buf1) { free(buf0); free(buf1); return 0; }
+    const uint32_t alpha_or = t->fmt == F_X8R8G8B8 ? 0xff000000u : 0u;
+    const uint8_t *src_bytes = (const uint8_t *)G(lv0->mem);
+    uint32_t src_pitch = lv0->pitch;
+    uint32_t *prev = NULL, *cur = buf0, *alt = buf1;
+    uint32_t tk = idx(t) + 1;
+    for (uint32_t l = 1; l < t->levels; l++) {
+        uint32_t dw = pw > 1 ? pw >> 1 : 1, dh = ph > 1 ? ph >> 1 : 1;
+        for (uint32_t y = 0; y < dh; y++) {
+            const uint32_t *r0 = prev ? prev + (size_t)(ph > 1 ? 2u * y : 0u) * pw : (const uint32_t *)(src_bytes + (size_t)(ph > 1 ? 2u * y : 0u) * src_pitch);
+            const uint32_t *r1 = prev ? prev + (size_t)(ph > 1 ? 2u * y + 1u : 0u) * pw : (const uint32_t *)(src_bytes + (size_t)(ph > 1 ? 2u * y + 1u : 0u) * src_pitch);
+            uint32_t *dst = cur + (size_t)y * dw;
+            if (pw > 1 && ph > 1) {
+                for (uint32_t x = 0; x < dw; x++)
+                    dst[x] = avg4_bgra(r0[2u * x], r0[2u * x + 1u], r1[2u * x], r1[2u * x + 1u], alpha_or);
+            } else if (pw > 1) {
+                for (uint32_t x = 0; x < dw; x++) dst[x] = avg2_bgra(r0[2u * x], r0[2u * x + 1u], alpha_or);
+            } else if (ph > 1) {
+                dst[0] = avg2_bgra(r0[0], r1[0], alpha_or);
+            } else {
+                dst[0] = r0[0] | alpha_or;
+            }
+        }
+        uint32_t off, mbytes = 4u * dw * dh;
+        if (mbytes >= (16u << 20) && !gpu_empty()) hand_off(0);
+        uint32_t *px = (uint32_t *)gpu_blob(mbytes, &off);
+        memcpy(px, cur, 4u * dw * dh);
+        uint32_t w[5] = {tk, l, dw, dh, off};
+        gpu_cmd(GPU_TEXDATA, 5, w);
+        Obj *ol = level_of(t, l);
+        if (t->pool != POOL_MANAGED) {
+            uint32_t mem = lock_mem(ol);
+            if (mem) {
+                uint8_t *dm = (uint8_t *)G(mem);
+                for (uint32_t y = 0; y < dh; y++) memcpy(dm + (size_t)y * ol->pitch, cur + (size_t)y * dw, 4u * dw);
+            }
+        } else {
+            if (ol->mem) { guest_free(ol->mem); ol->mem = 0; }
+            ol->on_gpu = 1;
+        }
+        prev = cur;
+        uint32_t *tmp = cur; cur = alt; alt = tmp;
+        pw = dw; ph = dh;
+    }
+    free(buf0);
+    free(buf1);
+    if (t->pool == POOL_MANAGED) {
+        if (lv0->mem) { guest_free(lv0->mem); lv0->mem = 0; }
+        lv0->on_gpu = 1;
+        t->evicted = 1;
+    }
+    flush_big();
+    d3d_load_checkpoint();
+    return 1;
 }
 // RN_SAVE=1: the save capture's split, one line per GetFrontBuffer and one per UnlockRect (DRV_getScreen 0x10429d20 copies
 // the locked surface row by row into the G_Image between the two).
@@ -1173,14 +1497,14 @@ static uint32_t IDirect3DSurface8_GetContainer(Ctx *c) {
     SELF(I_SURFACE);
     if (!ARG(2)) return D3DERR_INVALIDCALL;
     if (o->container) return ref_out(c, ARG(2), o->container);
-    objs[ld(c, dev.guest + 4, 4) - 1].refs++;
+    obj_at((uint32_t)(ld(c, dev.guest + 4, 4) - 1))->refs++;
     st(c, ARG(2), dev.guest, 4);
     return D3D_OK;
 }
 static uint32_t res_GetDevice(Ctx *c) {
     SELF(-1);
     (void)o;
-    objs[ld(c, dev.guest + 4, 4) - 1].refs++;
+    obj_at((uint32_t)(ld(c, dev.guest + 4, 4) - 1))->refs++;
     st(c, ARG(1), dev.guest, 4);
     return D3D_OK;
 }
@@ -1210,13 +1534,53 @@ static uint32_t IDirect3DDevice8_CreateIndexBuffer(Ctx *c) {
 }
 // Lock(OffsetToLock, SizeToLock, ppbData, Flags): size 0 = the whole buffer. Nested locks are allowed.
 static uint32_t buffer_lock(Ctx *c, Obj *o) {
-    uint32_t off = ARG(1), size = ARG(2), out = ARG(3);
+    uint32_t off = ARG(1), size = ARG(2), out = ARG(3), flags = ARG(4);
     if (!out || off > o->size || (size && off + size > o->size)) return D3DERR_INVALIDCALL;
     uint32_t mem = lock_mem(o);
     if (!mem) return D3DERR_OUTOFVIDEOMEMORY;   // guest heap exhausted: never hand the game G(0)
+    if (!(flags & D3DLOCK_READONLY)) {
+        uint32_t hi = size ? off + size : o->size;
+        if (!o->dirty_hi) { o->dirty_lo = off; o->dirty_hi = hi; }
+        else { if (off < o->dirty_lo) o->dirty_lo = off; if (hi > o->dirty_hi) o->dirty_hi = hi; }
+    }
     o->locked++;
     st(c, out, mem + off, 4);
     return D3D_OK;
+}
+// Promote static VBs/IBs to GPU-resident buffers so level geometry is uploaded once instead of every frame.
+static uint32_t ensure_gpu_buf(Ctx *c, Obj *o) {
+    if (!o || (o->usage & U_DYNAMIC) || o->buf_dyn || o->locked || !o->mem || !o->size) return 0;
+    uint32_t sz4 = (o->size + 3u) & ~3u;
+    if (!o->gpu_buf) {
+        o->gpu_buf = idx(o) + 1;
+        uint32_t w3[3] = {o->gpu_buf, sz4, o->iface == I_IB ? 1u : 0u};
+        gpu_cmd(GPU_BUF, 3, w3);
+        o->dirty_lo = 0; o->dirty_hi = o->size;
+    }
+    if (o->dirty_hi > o->dirty_lo) {
+        if (++o->buf_uploads > 8) {
+            uint32_t id = o->gpu_buf;
+            gpu_cmd(GPU_FREE_BUF, 1, &id);
+            o->gpu_buf = 0;
+            o->buf_dyn = 1;
+            o->dirty_lo = o->dirty_hi = 0;
+            return 0;
+        }
+        uint32_t lo = o->dirty_lo & ~3u;
+        uint32_t hi = (o->dirty_hi + 3u) & ~3u;
+        if (hi > sz4) hi = sz4;
+        uint32_t len = hi - lo, boff;
+        uint8_t *dst = gpu_blob(len, &boff);
+        uint32_t avail = o->size > lo ? o->size - lo : 0;
+        uint32_t copy = avail < len ? avail : len;
+        memcpy(dst, G(o->mem) + lo, copy);
+        if (copy < len) memset(dst + copy, 0, len - copy);
+        uint32_t w4[4] = {o->gpu_buf, lo, len, boff};
+        gpu_cmd(GPU_BUFDATA, 4, w4);
+        o->dirty_lo = o->dirty_hi = 0;
+        flush_big();
+    }
+    return o->gpu_buf;
 }
 static uint32_t buffer_unlock(Obj *o) { if (!o->locked) return D3DERR_INVALIDCALL; o->locked--; return D3D_OK; }
 static uint32_t IDirect3DVertexBuffer8_Lock(Ctx *c) { SELF(I_VB); return buffer_lock(c, o); }
@@ -1327,6 +1691,9 @@ static uint32_t IDirect3DDevice8_UpdateTexture(Ctx *c) {
         if (!am || !bm) return D3DERR_OUTOFVIDEOMEMORY;   // guest heap exhausted: never copy through G(0)
         memcpy(G(bm), G(am), b->size);
         upload_level(c, b);
+        if (d->pool == POOL_DEFAULT && !(d->usage & (U_DYNAMIC | U_RENDERTARGET)) && (d->fmt == F_A8R8G8B8 || d->fmt == F_X8R8G8B8) && !b->locked && b->mem) {
+            guest_free(b->mem); b->mem = 0; b->on_gpu = 1;
+        }
     }
     return D3D_OK;
 }
@@ -1341,12 +1708,12 @@ static uint32_t IDirect3DDevice8_SetRenderTarget(Ctx *c) {
     // The device holds a reference to its targets (d3d8 docs): the new one first, so setting the same one is safe.
     if (s) {
         addref_obj(s);
-        if (dev.rt) release_obj(c, &objs[dev.rt - 1]);
+        if (dev.rt) release_obj(c, obj_at((uint32_t)(dev.rt - 1)));
         dev.rt = idx(s) + 1;
         reset_viewport(s);
     }
     if (d) addref_obj(d);
-    if (dev.ds) release_obj(c, &objs[dev.ds - 1]);
+    if (dev.ds) release_obj(c, obj_at((uint32_t)(dev.ds - 1)));
     dev.ds = d ? idx(d) + 1 : 0;
     TR("SetRenderTarget(%08x, %08x)", p, z);
     return D3D_OK;
@@ -1359,10 +1726,11 @@ static uint32_t fnv1a(const void *p, size_t n, uint32_t h) {
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
     return h ? h : 1u;
 }
+typedef struct { uint8_t el[8 * 17]; uint32_t n, k1, hash; } DeclEnt;
+static struct { DeclEnt *tab; uint32_t cap, count; } decl_tab;
 static uint32_t make_decl(Ctx *c, const uint8_t *el, uint32_t n) {
-    typedef struct { uint8_t el[8 * 17]; uint32_t n, k1, hash; } DeclEnt;
-    static DeclEnt *tab;
-    static uint32_t cap, count;
+    DeclEnt *tab = decl_tab.tab;
+    uint32_t cap = decl_tab.cap, count = decl_tab.count;
     uint32_t h = fnv1a(el, 8u * n, 2166136261u ^ n);
     if (tab) {
         for (uint32_t s = h & (cap - 1); tab[s].k1; s = (s + 1) & (cap - 1))
@@ -1370,7 +1738,7 @@ static uint32_t make_decl(Ctx *c, const uint8_t *el, uint32_t n) {
     }
     if (!new_obj(c, I_SB)) return 0;        // a declaration is an object id the backends know (GPU_DECL), no COM object
     uint32_t k1 = idx(last) + 1;
-    objs[k1 - 1].dead = 1;                  // not a state block token the game may use
+    obj_at((uint32_t)(k1 - 1))->dead = 1;                  // not a state block token the game may use
     uint32_t *w = calloc(2 + 2 * n, 4);
     if (!w) return 0;
     w[0] = k1; w[1] = n;
@@ -1389,13 +1757,13 @@ static uint32_t make_decl(Ctx *c, const uint8_t *el, uint32_t n) {
                 }
                 free(tab);
             }
-            tab = nt; cap = ncap;
+            decl_tab.tab = tab = nt; decl_tab.cap = cap = ncap;
         }
     }
     if (tab && count < cap - 1) {
         uint32_t s = h & (cap - 1);
         while (tab[s].k1) s = (s + 1) & (cap - 1);
-        memcpy(tab[s].el, el, 8u * n); tab[s].n = n; tab[s].k1 = k1; tab[s].hash = h; count++;
+        memcpy(tab[s].el, el, 8u * n); tab[s].n = n; tab[s].k1 = k1; tab[s].hash = h; decl_tab.count++;
     }
     return k1;
 }
@@ -1403,12 +1771,23 @@ static uint32_t make_decl(Ctx *c, const uint8_t *el, uint32_t n) {
     e[3] = (uint8_t)(off >> 8); e[4] = (type); e[5] = 0; e[6] = (usage); e[7] = (ui); off += (size); } while (0)
 // The declaration an FVF describes ("Mapping FVF Codes"), with the fixed registers of host/ffp.h.
 static uint32_t fvf_decl(Ctx *c, uint32_t fvf, FfpVs *k) {
+    static uint32_t last_fvf, last_decl;
+    static FfpVs last_k;
+    if (fvf && fvf == last_fvf && last_decl) { *k = last_k; return last_decl; }
     uint8_t el[8 * 17];
     uint32_t ne = 0, off = 0, stream = 0;
     uint32_t pos = fvf & 0xe;
     memset(k, 0, sizeof *k);
     if (pos == 0x2) { EL(2, 0, 0, 12); k->pos = 1; k->pos_usage = 0; }
     else if (pos == 0x4) { EL(3, 9, 0, 16); k->pos = 2; k->pos_usage = 9; }
+    else if ((fvf & 0x1000) && pos >= 0x6 && pos <= 0xc) {
+        // D3DFVF_XYZB1..4 | D3DFVF_LASTBETA_UBYTE4: float3 pos, (nbeta-1) float weights, UBYTE4 bone indices (bound as UBYTE4N).
+        uint32_t nbeta = (pos - 0x4) >> 1, nw = nbeta - 1;
+        EL(2, 0, 0, 12); k->pos = 1; k->pos_usage = 0;
+        if (nw) EL((uint8_t)(nw - 1), 1, 0, 4u * nw);   // BLENDWEIGHT (FLOAT1..FLOAT3)
+        EL(8, 2, 0, 4);                                 // BLENDINDICES (UBYTE4N = unorm8x4 -> byte/255)
+        k->skin = (uint8_t)nbeta;
+    }
     else { rn_halt(c, "d3d8: FVF %x (blend weights)", fvf); return 0; }
     if (fvf & 0x10) { EL(2, 3, 0, 12); k->normal = 1; }
     if (fvf & 0x20) { rn_halt(c, "d3d8: FVF %x with point size", fvf); return 0; }
@@ -1417,11 +1796,14 @@ static uint32_t fvf_decl(Ctx *c, uint32_t fvf, FfpVs *k) {
     static const uint8_t tc_type[4] = {1, 2, 3, 0}, tc_size[4] = {8, 12, 16, 4};
     k->ntex = (uint8_t)((fvf >> 8) & 0xf);
     for (uint32_t t = 0; t < k->ntex; t++) { uint32_t f = (fvf >> (16 + 2 * t)) & 3; EL(tc_type[f], 5, t, tc_size[f]); k->tdim[t] = (uint8_t)(tc_size[f] / 4); }
-    return make_decl(c, el, ne);
+    uint32_t d = make_decl(c, el, ne);
+    if (d) { last_fvf = fvf; last_decl = d; last_k = *k; }
+    return d;
 }
 static uint32_t fvf_stride(uint32_t fvf) {
     static const uint32_t tc_size[4] = {8, 12, 16, 4};
-    uint32_t s = (fvf & 0xe) == 0x4 ? 16 : 12;
+    uint32_t pos = fvf & 0xe;
+    uint32_t s = pos == 0x4 ? 16 : (pos >= 0x6 && pos <= 0xe) ? 12 + 4 * ((pos - 0x4) >> 1) : 12;
     if (fvf & 0x10) s += 12;
     if (fvf & 0x20) s += 4;
     if (fvf & 0x40) s += 4;
@@ -1482,11 +1864,15 @@ static uint32_t vsd_decl(Ctx *c, Obj *o, const uint32_t *t, int fixed, FfpVs *k)
     return make_decl(c, el, ne);
 }
 // A shader's tokens through the decoder, then GPU_SHADER (tokens and WGSL) for both backends. Returns its index + 1.
-static uint32_t shader_obj(Ctx *c, int iface, const uint32_t *tok, uint32_t n) {
+static uint32_t shader_obj(Ctx *c, int iface, const uint32_t *tok, uint32_t n, int alpha_test, int fog_on, uint8_t vo_t4, uint8_t vo_fog) {
     Sm1 *sm = calloc(1, sizeof *sm);
     if (!sm) return 0;
     char err[128];
     if (sm1_decode(sm, tok, n, err, sizeof err)) { rn_halt(c, "d3d8: shader: %s", err); return 0; }
+    sm->alpha_test = (uint8_t)alpha_test;
+    sm->fog_on = (uint8_t)fog_on;
+    sm->vo_t4 = vo_t4;
+    sm->vo_fog = vo_fog;
     if (!new_obj(c, iface)) return 0;
     Obj *o = last;
     o->sm = sm;
@@ -1511,8 +1897,8 @@ static uint32_t shader_obj(Ctx *c, int iface, const uint32_t *tok, uint32_t n) {
 static void disasm_line(const char *l) { rn_log("d3d8   %s", l); }
 static uint32_t ntok(const uint32_t *t) { uint32_t n = 1; while (t[n - 1] != 0x0000ffffu && n < 65536) n++; return n; }
 // Handles: a vertex shader is (object index + 1) << 1 | 1 (FVF codes are even); a pixel shader its object index + 1.
-static Obj *vs_of(uint32_t h) { uint32_t k1 = h >> 1; return (h & 1) && k1 && k1 <= (uint32_t)nobjs && objs[k1 - 1].iface == I_VS && !objs[k1 - 1].dead ? &objs[k1 - 1] : NULL; }
-static Obj *ps_of(uint32_t h) { return h && h <= (uint32_t)nobjs && objs[h - 1].iface == I_PS && !objs[h - 1].dead ? &objs[h - 1] : NULL; }
+static Obj *vs_of(uint32_t h) { uint32_t k1 = h >> 1; return (h & 1) && k1 && k1 <= (uint32_t)nobjs && obj_at((uint32_t)(k1 - 1))->iface == I_VS && !obj_at((uint32_t)(k1 - 1))->dead ? obj_at((uint32_t)(k1 - 1)) : NULL; }
+static Obj *ps_of(uint32_t h) { return h && h <= (uint32_t)nobjs && obj_at((uint32_t)(h - 1))->iface == I_PS && !obj_at((uint32_t)(h - 1))->dead ? obj_at((uint32_t)(h - 1)) : NULL; }
 // CreateVertexShader(pDeclaration, pFunction, pHandle, Usage)
 static uint32_t IDirect3DDevice8_CreateVertexShader(Ctx *c) {
     DEV();
@@ -1545,10 +1931,10 @@ static uint32_t IDirect3DDevice8_CreateVertexShader(Ctx *c) {
         }
         memcpy(t + m, f + 1, 4u * (n - 1));
         m += n - 1;
-        k1 = shader_obj(c, I_VS, t, m);
+        k1 = shader_obj(c, I_VS, t, m, 0, 0, 0x0f, 1);
         free(t);
         if (!k1) { free(vsd); return D3DERR_INVALIDCALL; }
-        Obj *o = &objs[k1 - 1];
+        Obj *o = obj_at((uint32_t)(k1 - 1));
         o->orig = malloc(4u * n);
         if (o->orig) { memcpy(o->orig, f, 4u * n); o->norig = n; }   // NULL: GetVertexShaderFunction answers INVALIDCALL
         o->decl = vsd_decl(c, o, vsd, 0, NULL);
@@ -1558,9 +1944,9 @@ static uint32_t IDirect3DDevice8_CreateVertexShader(Ctx *c) {
         if (!new_obj(c, I_VS)) { free(vsd); return D3DERR_INVALIDCALL; }
         k1 = idx(last) + 1;
         FfpVs fk;
-        objs[k1 - 1].decl = vsd_decl(c, &objs[k1 - 1], vsd, 1, &fk);
+        obj_at((uint32_t)(k1 - 1))->decl = vsd_decl(c, obj_at((uint32_t)(k1 - 1)), vsd, 1, &fk);
     }
-    Obj *o = &objs[k1 - 1];
+    Obj *o = obj_at((uint32_t)(k1 - 1));
     o->vsd = vsd; o->nvsd = nd;
     TR("CreateVertexShader(function %s) -> %x", pf ? "yes" : "fixed", k1 << 1 | 1);
     st(c, out, k1 << 1 | 1, 4);
@@ -1573,14 +1959,22 @@ static uint32_t IDirect3DDevice8_SetVertexShader(Ctx *c) {
     if (h & 1) {
         Obj *o = vs_of(h);
         if (!o) return D3DERR_INVALIDCALL;
+        if (h == dev.vs && !o->ncmem) return D3D_OK;
         for (uint32_t k = 0; k < o->ncmem && o->cbase + k < 96; k++) memcpy(dev.vsf[o->cbase + k], o->cmem[k], 16);
+    } else if (h == dev.vs) {
+        return D3D_OK;
     }
     dev.vs = h;
+    dev.uni_dirty |= 3;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetVertexShader(Ctx *c) { DEV(); st(c, ARG(1), dev.vs, 4); return D3D_OK; }
 // Delete of a shader or state block handle: its host memory, its recorded guest copies (record), and its slot.
 static void free_handle(Obj *o) {
+    if (in_moment(idx(o))) {                         // the moment's copy of the object still points at its tokens
+        bit_set(held_bits, idx(o));
+        o->blob = o->orig = o->vsd = NULL; o->cmem = NULL; o->sm = NULL; o->rec = NULL; o->nrec = 0;
+    }
     free(o->blob); free(o->orig); free(o->vsd); free(o->cmem);
     if (o->sm) { sm1_free(o->sm); free(o->sm); }
     for (uint32_t k = 0; o->rec && k < o->nrec; k++) if (o->rec[k].pidx >= 0) guest_free(o->rec[k].a[o->rec[k].pidx]);
@@ -1588,22 +1982,124 @@ static void free_handle(Obj *o) {
     o->blob = o->orig = o->vsd = NULL; o->cmem = NULL; o->sm = NULL; o->rec = NULL;
     o->nblob = o->norig = o->nvsd = o->ncmem = o->nrec = 0;
     o->dead = 1; o->refs = 0;
-    if (o->iface == I_VS || o->iface == I_PS) was_shader[idx(o)] = 1;
-    freed[idx(o)] = 1;
+    if (o->iface == I_VS || o->iface == I_PS) bit_set(was_shader_bits, idx(o));
+    bit_set(freed_bits, idx(o));
+}
+static void mom_gpu_free(Obj *o) {                      // what an object made after the save holds outside guest memory
+    uint32_t id = idx(o) + 1;
+    if (o->iface == I_TEXTURE && o->refs && !(o->usage & U_RENDERTARGET)) gpu_cmd(GPU_FREE, 1, &id);
+    if (o->gpu) { gpu_cmd(GPU_FREE, 1, &o->gpu); o->gpu = 0; }
+    if (o->gpu_buf) { gpu_cmd(GPU_FREE_BUF, 1, &o->gpu_buf); o->gpu_buf = 0; }
+    if ((o->iface == I_VS || o->iface == I_PS || o->iface == I_SB) && !o->dead) { o->nrec = 0; free_handle(o); }
+}
+typedef struct { int iface; uint8_t key[sizeof(FfpVs) > sizeof(FfpPs) ? sizeof(FfpVs) : sizeof(FfpPs)]; uint32_t k1, hash; } FfpEnt;
+static struct { FfpEnt *tab; uint32_t cap, count; } ffp_tab;
+static uint8_t last_vs[sizeof(FfpVs)], last_ps[sizeof(FfpPs)];
+static uint32_t last_vs_k1, last_ps_k1;      // the newest entry of each kind
+// After a moment came back: shaders and declarations made since the save are gone, and so are their entries.
+#define DROP_DEAD(T, t) do { T *old = t.tab; T *nt = old ? calloc(t.cap, sizeof(T)) : NULL; t.count = 0; \
+        if (nt) for (uint32_t i = 0; i < t.cap; i++) if (old[i].k1 && !bit_get(freed_bits, old[i].k1 - 1)) { \
+            uint32_t s = old[i].hash & (t.cap - 1); while (nt[s].k1) s = (s + 1) & (t.cap - 1); nt[s] = old[i]; t.count++; } \
+        free(old); t.tab = nt; if (!nt) t.cap = 0; } while (0)
+static void caches_drop_dead(void) { DROP_DEAD(DeclEnt, decl_tab); DROP_DEAD(FfpEnt, ffp_tab); last_vs_k1 = last_ps_k1 = 0; }
+// host/moment.c. The GPU keeps every object of the moment, so a restore sends only what changed.
+int d3d8_moment(Ctx *c, int op) {
+    static typeof(dev) *sv;
+    static uint32_t sv_vram;
+    if (op == MOM_SAVE) {
+        if (!sv) sv = malloc(sizeof dev);
+        mom_objs = malloc(sizeof(Obj) * (size_t)(nobjs + 1)); mom_freed = malloc((size_t)nobjs + 1);
+        if (!sv || !mom_objs || !mom_freed || dev.recording) { free(mom_objs); free(mom_freed); mom_objs = NULL; mom_freed = NULL; return MOM_MEMORY; }
+        for (int k = 0; k < nobjs; k++) { mom_objs[k] = *obj_at((uint32_t)k); mom_freed[k] = (uint8_t)bit_get(freed_bits, (uint32_t)k); }
+        memset(held_bits, 0, sizeof held_bits); memset(mom_tex_bits, 0, sizeof mom_tex_bits);
+        mom_n = nobjs; *sv = dev; sv_vram = vram_used; mom_live = 1;
+    } else if (op == MOM_BEFORE) {
+        mom_live = 0;                                // free_handle really frees below
+        for (int k = 0; k < nobjs; k++) if (!bit_get(freed_bits, (uint32_t)k) && (k >= mom_n || mom_freed[k])) mom_gpu_free(obj_at((uint32_t)k));
+    } else if (op == MOM_RESTORE) {
+        int gamma = memcmp(dev.gamma, sv->gamma, sizeof dev.gamma) != 0, bufs = 0, tex = 0, lost = 0;
+        for (int k = 0; k < mom_n; k++) {
+            Obj *o = obj_at((uint32_t)k);
+            Obj was = *o;
+            uint32_t up = was.buf_uploads, lo = was.dirty_lo, hi = was.dirty_hi, gb = was.gpu_buf;
+            *o = mom_objs[k];
+            if (mom_freed[k]) { if (!bit_get(freed_bits, (uint32_t)k) && (was.iface == I_VS || was.iface == I_PS)) bit_set(was_shader_bits, (uint32_t)k); continue; }
+            if ((o->iface == I_VB || o->iface == I_IB) && (o->gpu_buf || gb) && (gb != o->gpu_buf || up != o->buf_uploads || lo != o->dirty_lo || hi != o->dirty_hi)) {
+                if (gb) gpu_cmd(GPU_FREE_BUF, 1, &gb);
+                o->gpu_buf = 0; bufs++;              // sent whole at its next draw
+            }
+        }
+        for (int k = mom_n; k < nobjs; k++) { Obj *o = obj_at((uint32_t)k); memset(o, 0, sizeof *o); o->slot = (uint16_t)k; }     // their guest blocks are gone with the memory
+        for (int k = 0; k < mom_n; k++) bit_put(freed_bits, (uint32_t)k, mom_freed[k]);
+        for (int k = mom_n; k < nobjs; k++) bit_set(freed_bits, (uint32_t)k);
+        memset(held_bits, 0, sizeof held_bits);
+        caches_drop_dead();
+        uint32_t frames = dev.frames;
+        dev = *sv; dev.frames = frames; dev.xf_dirty = 7; dev.nrm_valid = 0;
+        vram_used = sv_vram; run_left = 0; mom_live = 1;
+        for (int k = 0; k < mom_n; k++) if (bit_get(mom_tex_bits, (uint32_t)k) && !bit_get(freed_bits, (uint32_t)k)) { bit_clr(mom_tex_bits, (uint32_t)k); Obj *o = obj_at((uint32_t)k); if (o->mem) { upload_level(c, o); tex++; } else lost++; }
+        memset(mom_tex_bits, 0, sizeof mom_tex_bits);
+        if (gamma) { uint32_t off; uint8_t *b = gpu_blob(sizeof dev.gamma, &off); memcpy(b, dev.gamma, sizeof dev.gamma); gpu_cmd(GPU_GAMMA, 1, &off); }
+        rn_log("moment: %d buffers and %d texture levels sent again, %d changed levels without a copy", bufs, tex, lost);
+    } else if (op == MOM_DROP && mom_live) {
+        mom_live = 0;
+        for (int k = 0; k < mom_n; k++) {
+            if (!bit_get(held_bits, (uint32_t)k)) continue;
+            Obj *o = obj_at((uint32_t)k);
+            Obj now = *o;                            // the game let it go after the save: free what the copy kept
+            *o = mom_objs[k];
+            uint32_t id = (uint32_t)k + 1;
+            if (o->iface == I_TEXTURE && !(o->usage & U_RENDERTARGET)) gpu_cmd(GPU_FREE, 1, &id);
+            if (o->gpu) gpu_cmd(GPU_FREE, 1, &o->gpu);
+            if (o->iface == I_VS || o->iface == I_PS || o->iface == I_SB) { o->nrec = 0; free_handle(o); }
+            *o = now;
+        }
+        memset(held_bits, 0, sizeof held_bits);
+        free(mom_objs); free(mom_freed); mom_objs = NULL; mom_freed = NULL; mom_n = 0;
+    }
+    return 0;
+}
+// For another process: the objects and their host blocks. The page brings the GPU side under the same ids (web/born.js).
+// The caches of make_decl and ffp_cache go along: a shader made again would take a new id and need a new pipeline.
+int d3d8_born(Ctx *c) {
+    (void)c;
+    if (!rn_born_load && dev.recording) return 1;
+    SNAP(vtables); SNAP(nobjs); SNAP(dev); SNAP(run_at); SNAP(run_left); SNAP(rover); SNAP(vram_used); SNAP(d3d8_obj);
+    SNAP(decl_tab); decl_tab.tab = snap_blob(decl_tab.tab, sizeof(DeclEnt) * decl_tab.cap);
+    SNAP(ffp_tab); ffp_tab.tab = snap_blob(ffp_tab.tab, sizeof(FfpEnt) * ffp_tab.cap);
+    for (int k = 0; k < nobjs; k++) { uint8_t f = (uint8_t)bit_get(freed_bits, (uint32_t)k); SNAP(f); if (rn_born_load) bit_put(freed_bits, (uint32_t)k, f); }
+    for (int k = 0; k < nobjs; k++) { uint8_t w = (uint8_t)bit_get(was_shader_bits, (uint32_t)k); SNAP(w); if (rn_born_load) bit_put(was_shader_bits, (uint32_t)k, w); }
+    for (int k = 0; k < nobjs; k++) {
+        if (rn_born_load && !obj_ensure((uint32_t)k)) return 1;
+        Obj *o = obj_at((uint32_t)k);
+        snap(o, sizeof(Obj));
+        if (rn_born_load) o->slot = (uint16_t)k;
+    }
+    for (int k = 0; k < nobjs; k++) {
+        Obj *o = obj_at((uint32_t)k);
+        if (!(o->blob || o->orig || o->vsd || o->cmem || o->sm || o->rec)) continue;
+        o->blob = snap_blob(o->blob, 4u * o->nblob); o->orig = snap_blob(o->orig, 4u * o->norig); o->vsd = snap_blob(o->vsd, 4u * o->nvsd);
+        o->cmem = snap_blob(o->cmem, 16u * o->ncmem); o->rec = snap_blob(o->rec, sizeof(Rec) * o->nrec);
+        if (o->sm) { o->sm = snap_blob(o->sm, sizeof *o->sm); o->sm->ins = snap_blob(o->sm->ins, sizeof *o->sm->ins * (size_t)o->sm->n); }
+    }
+    if (rn_born_load) { dev.rec = NULL; dev.nrec = dev.caprec = 0; dev.xf_dirty = 7; dev.nrm_valid = 0; }
+    return 0;
 }
 static uint32_t IDirect3DDevice8_DeleteVertexShader(Ctx *c) {
     DEV();
     Obj *o = vs_of(ARG(1));
     if (!o) return D3DERR_INVALIDCALL;
     free_handle(o);
-    if (dev.vs == ARG(1)) dev.vs = 0;
+    if (dev.vs == ARG(1)) { dev.vs = 0; dev.uni_dirty |= 3; dev.prev_u_valid = 0; }
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_SetVertexShaderConstant(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetVertexShaderConstant, 4, 2, 16 * ARG(3));
     uint32_t r = ARG(1), p = ARG(2), n = ARG(3);
     if (!p || r + n > 96) return D3DERR_INVALIDCALL;
+    if (memcmp(dev.vsf[r], G(p), 16u * n) == 0) return D3D_OK;
     memcpy(dev.vsf[r], G(p), 16u * n);
+    dev.uni_dirty |= 2;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetVertexShaderConstant(Ctx *c) {
@@ -1630,16 +2126,18 @@ static uint32_t IDirect3DDevice8_CreatePixelShader(Ctx *c) {
     if (!ARG(1) || !ARG(2)) return D3DERR_INVALIDCALL;
     const uint32_t *f = (const uint32_t *)G(ARG(1));
     if (f[0] >> 16 != 0xffff || (f[0] & 0xffff) > 0x104) return D3DERR_INVALIDCALL;
-    uint32_t k1 = shader_obj(c, I_PS, f, ntok(f));
+    uint32_t k1 = shader_obj(c, I_PS, f, ntok(f), 9, 2, 0x0f, 0);
     if (!k1) return D3DERR_INVALIDCALL;
-    if (rn_trace() || getenv("RN_VS")) { rn_log("d3d8 pixel shader %x:", k1); sm1_disasm(objs[k1 - 1].sm, disasm_line); }
+    if (rn_trace() || getenv("RN_VS")) { rn_log("d3d8 pixel shader %x:", k1); sm1_disasm(obj_at((uint32_t)(k1 - 1))->sm, disasm_line); }
     st(c, ARG(2), k1, 4);
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_SetPixelShader(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetPixelShader, 2, -1, 0);
     if (ARG(1) && !ps_of(ARG(1))) return D3DERR_INVALIDCALL;
+    if (dev.ps == ARG(1)) return D3D_OK;
     dev.ps = ARG(1);
+    dev.uni_dirty |= 3;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetPixelShader(Ctx *c) { DEV(); st(c, ARG(1), dev.ps, 4); return D3D_OK; }
@@ -1648,14 +2146,16 @@ static uint32_t IDirect3DDevice8_DeletePixelShader(Ctx *c) {
     Obj *o = ps_of(ARG(1));
     if (!o) return D3DERR_INVALIDCALL;
     free_handle(o);
-    if (dev.ps == ARG(1)) dev.ps = 0;
+    if (dev.ps == ARG(1)) { dev.ps = 0; dev.uni_dirty |= 3; dev.prev_u_valid = 0; }
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetPixelShaderFunction(Ctx *c) { DEV(); Obj *o = ps_of(ARG(1)); return o ? blob_out(c, o->blob, o->nblob) : D3DERR_INVALIDCALL; }
 static uint32_t IDirect3DDevice8_SetPixelShaderConstant(Ctx *c) {
     DEV(); REC(IDirect3DDevice8_SetPixelShaderConstant, 4, 2, 16 * ARG(3));
     if (!ARG(2) || ARG(1) + ARG(3) > 8) return D3DERR_INVALIDCALL;
+    if (memcmp(dev.psf[ARG(1)], G(ARG(2)), 16u * ARG(3)) == 0) return D3D_OK;
     memcpy(dev.psf[ARG(1)], G(ARG(2)), 16u * ARG(3));
+    dev.uni_dirty |= 2;
     return D3D_OK;
 }
 static uint32_t IDirect3DDevice8_GetPixelShaderConstant(Ctx *c) {
@@ -1670,7 +2170,7 @@ static uint32_t bind(Ctx *c, uint32_t *slot, uint32_t p, int iface) {
     Obj *o = p ? obj_of(c, p, iface) : NULL;
     if (p && !o) return D3DERR_INVALIDCALL;
     if (o) o->refs++;
-    if (*slot) release_obj(c, &objs[*slot - 1]);
+    if (*slot) release_obj(c, obj_at((uint32_t)(*slot - 1)));
     *slot = o ? idx(o) + 1 : 0;
     return D3D_OK;
 }
@@ -1715,22 +2215,33 @@ static uint32_t IDirect3DDevice8_GetTexture(Ctx *c) {
 
 // ---- fixed function: the vs/ps for the current state, cached by key ------------------------------
 static uint32_t ffp_cache(Ctx *c, int iface, const void *key, size_t n, uint32_t *(*gen)(const void *, uint32_t *, const char **)) {
-    typedef struct { int iface; uint8_t key[sizeof(FfpVs) > sizeof(FfpPs) ? sizeof(FfpVs) : sizeof(FfpPs)]; uint32_t k1, hash; } FfpEnt;
-    static FfpEnt *tab;
-    static uint32_t cap, count;
+    FfpEnt *tab = ffp_tab.tab;
+    uint32_t cap = ffp_tab.cap, count = ffp_tab.count;
+    if (iface == I_VS && last_vs_k1 && !memcmp(last_vs, key, n)) return last_vs_k1;
+    if (iface == I_PS && last_ps_k1 && !memcmp(last_ps, key, n)) return last_ps_k1;
     uint32_t h = fnv1a(key, n, 2166136261u ^ (uint32_t)iface);
     if (tab) {
         for (uint32_t s = h & (cap - 1); tab[s].k1; s = (s + 1) & (cap - 1))
-            if (tab[s].hash == h && tab[s].iface == iface && !memcmp(tab[s].key, key, n)) return tab[s].k1;
+            if (tab[s].hash == h && tab[s].iface == iface && !memcmp(tab[s].key, key, n)) {
+                if (iface == I_VS) { memcpy(last_vs, key, n); last_vs_k1 = tab[s].k1; }
+                else { memcpy(last_ps, key, n); last_ps_k1 = tab[s].k1; }
+                return tab[s].k1;
+            }
     }
     uint32_t nt;
     const char *why = NULL;
     uint32_t *t = gen(key, &nt, &why);
     if (!t) { rn_halt(c, "d3d8: fixed-function draw needs %s", why); return 0; }
-    uint32_t k1 = shader_obj(c, iface, t, nt);
-    if (k1 && getenv("RN_FFP")) { rn_log("d3d8 fixed-function %s %x:", iface == I_VS ? "vs" : "ps", k1); sm1_disasm(objs[k1 - 1].sm, disasm_line); }
+    int at = iface == I_PS ? ((const FfpPs *)key)->alphafunc : 0;
+    int fg = iface == I_PS ? ((const FfpPs *)key)->fog_on : 0;
+    uint8_t vt4 = iface == I_PS ? ((const FfpPs *)key)->t4_mask : ((const FfpVs *)key)->t4_mask;
+    uint8_t vfg = iface == I_VS ? ((const FfpVs *)key)->out_fog : 0;
+    uint32_t k1 = shader_obj(c, iface, t, nt, at, fg, vt4, vfg);
+    if (k1 && getenv("RN_FFP")) { rn_log("d3d8 fixed-function %s %x:", iface == I_VS ? "vs" : "ps", k1); sm1_disasm(obj_at((uint32_t)(k1 - 1))->sm, disasm_line); }
     free(t);
     if (k1) {
+        if (iface == I_VS) { memcpy(last_vs, key, n); last_vs_k1 = k1; }
+        else { memcpy(last_ps, key, n); last_ps_k1 = k1; }
         if (!tab || count * 10 >= cap * 6) {
             uint32_t ncap = cap ? cap * 2 : 2048;
             FfpEnt *ntab = calloc(ncap, sizeof *ntab);
@@ -1743,19 +2254,96 @@ static uint32_t ffp_cache(Ctx *c, int iface, const void *key, size_t n, uint32_t
                     }
                     free(tab);
                 }
-                tab = ntab; cap = ncap;
+                ffp_tab.tab = tab = ntab; ffp_tab.cap = cap = ncap;
             }
         }
         if (tab && count < cap - 1) {
             uint32_t s = h & (cap - 1);
             while (tab[s].k1) s = (s + 1) & (cap - 1);
-            tab[s].iface = iface; memcpy(tab[s].key, key, n); tab[s].k1 = k1; tab[s].hash = h; count++;
+            tab[s].iface = iface; memcpy(tab[s].key, key, n); tab[s].k1 = k1; tab[s].hash = h; ffp_tab.count++;
         }
     }
     return k1;
 }
 static uint32_t *gen_vs(const void *k, uint32_t *n, const char **why) { return ffp_vs(k, n, why); }
 static uint32_t *gen_ps(const void *k, uint32_t *n, const char **why) { return ffp_ps(k, n, why); }
+
+#ifdef __EMSCRIPTEN__
+// Data-driven Uber-FFP WGSL emitters in host/ffp.c (reuses ffp_tab with iface | 0x100 so moments/born snapshot them).
+extern char *ffp_uber_vs_wgsl(uint8_t pos_usage, uint8_t normal, uint8_t diffuse, uint8_t specular,
+                              uint8_t ntex, uint8_t skin_attrs, uint32_t inputs[16]);
+extern char *ffp_uber_ps_wgsl(uint8_t tex_mask);
+typedef struct { uint8_t pos_usage, normal, diffuse, specular, ntex, skin_attrs; } UberVsKey;
+
+static uint32_t uber_shader_obj(Ctx *c, int iface, const char *wgsl, const uint32_t inputs[16], uint32_t tex_mask) {
+    if (!wgsl || !new_obj(c, iface)) return 0;
+    Obj *o = last;
+    uint32_t m = (uint32_t)strlen(wgsl), nw = 21 + (m + 4) / 4;
+    uint32_t *w = calloc(nw, 4);
+    if (!w) { o->dead = 1; return 0; }
+    w[0] = idx(o) + 1; w[1] = iface == I_PS; w[2] = 0; w[3] = m;
+    if (inputs) memcpy(w + 4, inputs, 16 * sizeof(uint32_t));
+    w[20] = tex_mask;
+    memcpy(w + 21, wgsl, m);
+    gpu_cmd(GPU_SHADER, (int)nw, w);
+    free(w);
+    return idx(o) + 1;
+}
+static uint32_t uber_cache(Ctx *c, int iface, const void *key, size_t n, uint8_t tex_mask) {
+    int tag = iface | 0x100;
+    FfpEnt *tab = ffp_tab.tab;
+    uint32_t cap = ffp_tab.cap, count = ffp_tab.count;
+    uint32_t h = fnv1a(key, n, 2166136261u ^ (uint32_t)tag);
+    if (tab) {
+        for (uint32_t s = h & (cap - 1); tab[s].k1; s = (s + 1) & (cap - 1))
+            if (tab[s].hash == h && tab[s].iface == tag && !memcmp(tab[s].key, key, n)) return tab[s].k1;
+    }
+    uint32_t inputs[16] = {0};
+    char *wgsl = NULL;
+    if (iface == I_VS) {
+        const UberVsKey *uk = (const UberVsKey *)key;
+        wgsl = ffp_uber_vs_wgsl(uk->pos_usage, uk->normal, uk->diffuse, uk->specular, uk->ntex, uk->skin_attrs, inputs);
+    } else {
+        wgsl = ffp_uber_ps_wgsl(tex_mask);
+    }
+    uint32_t k1 = uber_shader_obj(c, iface, wgsl, iface == I_VS ? inputs : NULL, iface == I_PS ? tex_mask : 0);
+    free(wgsl);
+    if (k1) {
+        if (!tab || count * 10 >= cap * 6) {
+            uint32_t ncap = cap ? cap * 2 : 256;
+            FfpEnt *ntab = calloc(ncap, sizeof *ntab);
+            if (ntab) {
+                if (tab) {
+                    for (uint32_t i = 0; i < cap; i++) if (tab[i].k1) {
+                        uint32_t s = tab[i].hash & (ncap - 1);
+                        while (ntab[s].k1) s = (s + 1) & (ncap - 1);
+                        ntab[s] = tab[i];
+                    }
+                    free(tab);
+                }
+                ffp_tab.tab = tab = ntab; ffp_tab.cap = cap = ncap;
+            }
+        }
+        if (tab && count < cap - 1) {
+            uint32_t s = h & (cap - 1);
+            while (tab[s].k1) s = (s + 1) & (cap - 1);
+            tab[s].iface = tag; memcpy(tab[s].key, key, n); tab[s].k1 = k1; tab[s].hash = h; ffp_tab.count++;
+        }
+    }
+    return k1;
+}
+static int uber_op_ok(uint32_t op) { return (op >= 2 && op <= 16) || (op >= 18 && op <= 21) || (op >= 24 && op <= 26); }
+static int uber_ps_ok(const FfpPs *pk) {
+    if (pk->n > 2) return 0;
+    for (int s = 0; s < pk->n; s++) {
+        uint32_t aop = pk->st[s].aop == 1 ? 3 : pk->st[s].aop;
+        if (!uber_op_ok(pk->st[s].cop) || !uber_op_ok(aop)) return 0;
+    }
+    return 1;
+}
+static void put_u32f(float *dst, uint32_t v) { memcpy(dst, &v, 4); }
+static int uber_enabled(void) { static int on = -1; if (on < 0) on = !getenv("RN_NO_UBER"); return on; }
+#endif
 static void transpose_rows(const float *m, float (*out)[4], int rows) {     // rows of the transpose: columns of m
     for (int r = 0; r < rows; r++) for (int k = 0; k < 4; k++) out[r][k] = m[4 * k + r];
 }
@@ -1767,50 +2355,125 @@ static void xform_pt(const float *m, const float *v, float *o) {
     for (int j = 0; j < 3; j++) o[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + m[12 + j];
 }
 static void unit(float *v) { float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 0) { v[0] /= l; v[1] /= l; v[2] /= l; } }
+static void bone_mul_view_T(const float *B, const float *V, float out[12]) {
+    // Columns 0..2 of (B * V) as 3 transposed float4 rows (4x3 affine bone-to-view matrix).
+    for (int col = 0; col < 3; col++) {
+        for (int row = 0; row < 4; row++) {
+            const float *br = B + 4 * row;
+            out[4 * col + row] = br[0] * V[col] + br[1] * V[4 + col] + br[2] * V[8 + col] + br[3] * V[12 + col];
+        }
+    }
+}
 // Builds the fixed-function vs key and its constants for the vertex layout k (from fvf_decl / vsd_decl).
+// Caller passes zeroed cst (GpuU.vc).
 static int ffp_vs_state(Ctx *c, FfpVs *k, float (*cst)[4], int nstages) {
-    float *W = dev.xf[256], *V = dev.xf[2], *P = dev.xf[3], wv[16], wvp[16];
-    mat_mul(W, V, wv);
-    mat_mul(wv, P, wvp);
-    memset(cst, 0, 16u * FC_N);
-    transpose_rows(wvp, cst + FC_WVP, 4);
-    transpose_rows(wv, cst + FC_WV, 4);
-    // Normals: the inverse transpose of the world-view 3x3; m3x3 with rows = its columns = the inverse's rows.
-    float a = wv[0], b = wv[1], cc = wv[2], d = wv[4], e = wv[5], f = wv[6], g = wv[8], h = wv[9], i = wv[10];
-    float det = a * (e * i - f * h) - b * (d * i - f * g) + cc * (d * h - e * g);
-    float inv[9] = {(e * i - f * h), -(b * i - cc * h), (b * f - cc * e), -(d * i - f * g), (a * i - cc * g), -(a * f - cc * d),
-                    (d * h - e * g), -(a * h - b * g), (a * e - b * d)};
-    for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) cst[FC_NRM + r][q] = det != 0 ? inv[3 * r + q] / det : 0;
-    // n_view = n * (WV^-1)^T: component j = sum_q n_q * inv[j][q] -> rows of inv as the m3x3 rows.
+    float *W = dev.xf[256], *V = dev.xf[2], *P = dev.xf[3];
+    // Indexed vertex skinning: active when FVF carries LASTBETA_UBYTE4 + D3DRS_INDEXEDVERTEXBLENDENABLE (167) + D3DRS_VERTEXBLEND (151).
+    if (k->skin && dev.rs[167]) {
+        uint32_t vb = dev.rs[151];
+        k->skin = vb == 0x100u ? 1 : vb == 1 ? 2 : vb == 2 ? 3 : vb == 3 ? 4 : 0;
+    } else {
+        k->skin = 0;
+    }
+    int lit_any = k->pos != 2 && dev.rs[137];
+    if (k->skin) {
+        transpose_rows(P, cst + FC_WVP, 4);
+        cst[FC_PRE][0] = 765.f; cst[FC_PRE][1] = 1.f; cst[FC_PRE][2] = 1e-20f; cst[FC_PRE][3] = 0.f;
+        uint32_t nb = dev.bone_used;
+        if (nb > FC_MAXBONES) nb = FC_MAXBONES;
+        if (nb > d_stats.max_bones_seen) d_stats.max_bones_seen = nb;
+        for (uint32_t bi = 0; bi < nb; bi++) {
+            if (dev.bone_wv_gen[bi] != dev.bone_gen[bi] || dev.bone_wv_vgen[bi] != dev.light_view_gen) {
+                bone_mul_view_T(dev.xf[256 + bi], V, dev.bone_wv[bi]);
+                dev.bone_wv_gen[bi] = dev.bone_gen[bi];
+                dev.bone_wv_vgen[bi] = dev.light_view_gen;
+            }
+            memcpy(cst + FC_BONES + 3 * bi, dev.bone_wv[bi], 48);
+        }
+    } else if (k->pos != 2) {
+        if (dev.xf_dirty & 3) mat_mul(W, V, dev.wv);
+        if (dev.xf_dirty) { mat_mul(dev.wv, P, dev.wvp); dev.xf_dirty = 0; }
+        transpose_rows(dev.wvp, cst + FC_WVP, 4);
+        if (lit_any || dev.rs[28]) transpose_rows(dev.wv, cst + FC_WV, 4);
+        if (lit_any && k->normal) {
+            if (!dev.nrm_valid) {
+                // Normals: the inverse transpose of the world-view 3x3; m3x3 with rows = its columns = the inverse's rows.
+                const float *wv = dev.wv;
+                float a = wv[0], b = wv[1], cc = wv[2], d = wv[4], e = wv[5], f = wv[6], g = wv[8], h = wv[9], i = wv[10];
+                float det = a * (e * i - f * h) - b * (d * i - f * g) + cc * (d * h - e * g);
+                float inv[9] = {(e * i - f * h), -(b * i - cc * h), (b * f - cc * e), -(d * i - f * g), (a * i - cc * g), -(a * f - cc * d),
+                                (d * h - e * g), -(a * h - b * g), (a * e - b * d)};
+                float idet = det != 0 ? 1.f / det : 0.f;
+                for (int r = 0; r < 3; r++) {
+                    for (int q = 0; q < 3; q++) dev.nrm[r][q] = inv[3 * r + q] * idet;
+                    dev.nrm[r][3] = 0;
+                }
+                dev.nrm_valid = 1;
+            }
+            memcpy(cst + FC_NRM, dev.nrm, sizeof dev.nrm);
+        }
+    }
     cst[FC_K][0] = 0; cst[FC_K][1] = .5f; cst[FC_K][2] = 1; cst[FC_K][3] = 2;
-    color4(cst[FC_MDIF], dev.material); color4(cst[FC_MAMB], dev.material + 4);
-    color4(cst[FC_MSPEC], dev.material + 8); color4(cst[FC_MEMI], dev.material + 12);
-    memcpy(&cst[FC_MSPEC][3], &dev.material[16], 4);                     // Power rides in the specular w
-    uint32_t amb = dev.rs[139];
-    cst[FC_GAMB][0] = (amb >> 16 & 255) / 255.f; cst[FC_GAMB][1] = (amb >> 8 & 255) / 255.f; cst[FC_GAMB][2] = (amb & 255) / 255.f;
-    // Pretransformed vertices: screen to clip space for the current viewport.
-    float vw = (float)dev.vp.w, vh = (float)dev.vp.h, zr = dev.vp.zmax - dev.vp.zmin;
-    cst[FC_PRE][0] = 2 / vw; cst[FC_PRE][1] = -2 / vh;
-    cst[FC_PRE][2] = -1 - 2 * (float)dev.vp.x / vw; cst[FC_PRE][3] = 1 + 2 * (float)dev.vp.y / vh;
-    cst[FC_PREZ][0] = zr != 0 ? 1 / zr : 1; cst[FC_PREZ][1] = zr != 0 ? -dev.vp.zmin / zr : 0; cst[FC_PREZ][2] = 1;
+    if (lit_any) {
+        color4(cst[FC_MDIF], dev.material); color4(cst[FC_MAMB], dev.material + 4);
+        color4(cst[FC_MSPEC], dev.material + 8); color4(cst[FC_MEMI], dev.material + 12);
+        memcpy(&cst[FC_MSPEC][3], &dev.material[16], 4);                     // Power rides in the specular w
+        uint32_t amb = dev.rs[139];
+        cst[FC_GAMB][0] = (amb >> 16 & 255) / 255.f; cst[FC_GAMB][1] = (amb >> 8 & 255) / 255.f; cst[FC_GAMB][2] = (amb & 255) / 255.f;
+    }
+    if (k->pos == 2) {
+        // Pretransformed vertices: screen to clip space for the current viewport.
+        float vw = (float)dev.vp.w, vh = (float)dev.vp.h, zr = dev.vp.zmax - dev.vp.zmin;
+        cst[FC_PRE][0] = 2 / vw; cst[FC_PRE][1] = -2 / vh;
+        cst[FC_PRE][2] = -1 - 2 * (float)dev.vp.x / vw; cst[FC_PRE][3] = 1 + 2 * (float)dev.vp.y / vh;
+        cst[FC_PREZ][0] = zr != 0 ? 1 / zr : 1; cst[FC_PREZ][1] = zr != 0 ? -dev.vp.zmin / zr : 0; cst[FC_PREZ][2] = 1;
+    }
+    k->lighting = (uint8_t)lit_any;
     k->lights = 0;
-    if (k->pos != 2 && dev.rs[137]) {                                   // LIGHTING
+    if (lit_any) {                                                      // LIGHTING
+        // Sort active lights by kind (1=point, 2=spot, 3=dir) so (point, dir) and (dir, point) share one shader/pipeline.
+        uint32_t order[8];
+        uint8_t kinds[8];
         int n = 0;
         for (uint32_t l = 0; l < dev.nlon && n < 8; l++) {             // D3D8 caps at 8 active lights
-            const uint32_t *L = dev.light[dev.lon[l]].v;
-            float *q = cst[FC_LIGHT + FC_LSTEP * n], fv[3];
-            color4(q, L + 1); color4(q + 4, L + 5); color4(q + 8, L + 9);
-            memcpy(fv, L + 13, 12); xform_pt(V, fv, q + 12);
-            memcpy(fv, L + 16, 12); xform_dir(V, fv, q + 16); unit(q + 16);
-            if (L[0] == 3) { q[16] = -q[16]; q[17] = -q[17]; q[18] = -q[18]; }  // directional: toward the light
-            memcpy(q + 20, L + 21, 12); memcpy(q + 23, L + 19, 4);            // a0 a1 a2, range
-            float th, ph, fo;
-            memcpy(&fo, L + 20, 4); memcpy(&th, L + 24, 4); memcpy(&ph, L + 25, 4);
-            q[24] = cosf(th / 2); q[25] = cosf(ph / 2); q[26] = fo;
-            q[27] = q[24] - q[25] != 0 ? 1 / (q[24] - q[25]) : 1e9f;
-            k->kind[n] = L[0] == 1 ? 1 : L[0] == 2 ? 2 : 3;
-            k->lights |= (uint8_t)(1u << n);
-            n++;
+            uint32_t idx_l = dev.lon[l];
+            uint32_t lt = dev.light[idx_l].v[0];
+            uint8_t kd = lt == 1 ? 1 : lt == 2 ? 2 : 3;
+            int j = n++;
+            while (j > 0 && kinds[j - 1] > kd) { kinds[j] = kinds[j - 1]; order[j] = order[j - 1]; j--; }
+            kinds[j] = kd; order[j] = idx_l;
+        }
+        for (int i = 0; i < n; i++) {
+            LightSlot *ls = &dev.light[order[i]];
+            const uint32_t *L = ls->v;
+            if (!ls->cone_valid) {
+                float *q = ls->cached;
+                color4(q, L + 1); color4(q + 4, L + 5); color4(q + 8, L + 9);
+                q[15] = 0.f; q[19] = 0.f;
+                memcpy(q + 20, L + 21, 12); memcpy(q + 23, L + 19, 4);  // a0 a1 a2, range
+                float th, ph, fo;
+                memcpy(&fo, L + 20, 4); memcpy(&th, L + 24, 4); memcpy(&ph, L + 25, 4);
+                q[24] = cosf(th / 2); q[25] = cosf(ph / 2); q[26] = fo;
+                q[27] = q[24] - q[25] != 0 ? 1 / (q[24] - q[25]) : 1e9f;
+                ls->kind = kinds[i];
+                ls->cone_valid = 1;
+                d_stats.light_cone_calc++;
+            } else {
+                d_stats.light_cone_hit++;
+            }
+            if (ls->view_gen != dev.light_view_gen) {
+                float *q = ls->cached, fv[3];
+                memcpy(fv, L + 13, 12); xform_pt(V, fv, q + 12);
+                memcpy(fv, L + 16, 12); xform_dir(V, fv, q + 16); unit(q + 16);
+                if (L[0] == 3) { q[16] = -q[16]; q[17] = -q[17]; q[18] = -q[18]; }  // directional: toward the light
+                ls->view_gen = dev.light_view_gen;
+                d_stats.light_xform_calc++;
+            } else {
+                d_stats.light_xform_hit++;
+            }
+            memcpy(cst[FC_LIGHT + FC_LSTEP * i], ls->cached, 28 * sizeof(float));
+            k->kind[i] = kinds[i];
+            k->lights |= (uint8_t)(1u << i);
         }
         k->localviewer = dev.rs[142] != 0; k->normalize = dev.rs[143] != 0; k->specular_on = dev.rs[29] != 0;
         int cv = dev.rs[141] != 0;                                      // COLORVERTEX
@@ -1821,13 +2484,6 @@ static int ffp_vs_state(Ctx *c, FfpVs *k, float (*cst)[4], int nstages) {
             if ((v == 1 && !k->diffuse) || (v == 2 && !k->specular)) v = 0;
             *src[s] = (uint8_t)v;
         }
-    }
-    int lit_any = k->pos != 2 && dev.rs[137];
-    if (lit_any && !k->lights) {
-        // LIGHTING on with no light enabled: still lit (ambient + emissive); use one light of black.
-        k->lights = 1; k->kind[0] = 3;
-        memset(cst[FC_LIGHT], 0, 16 * FC_LSTEP);
-        k->localviewer = dev.rs[142] != 0; k->normalize = dev.rs[143] != 0; k->specular_on = dev.rs[29] != 0;
     }
     // Fog: vertex fog from the view depth (LINEAR), or the specular alpha of pretransformed vertices.
     if (dev.rs[28]) {
@@ -1871,6 +2527,11 @@ static void ffp_ps_state(FfpPs *k) {
     }
     k->n = (uint8_t)n;
     k->specular_add = dev.rs[29] != 0;
+    k->alphafunc = (dev.rs[15] && dev.rs[25] >= 1 && dev.rs[25] <= 7) ? (uint8_t)dev.rs[25] : 0;
+    k->fog_on = dev.rs[28] != 0;
+    uint8_t t4 = 0;
+    for (int s = 0; s < n && s < GPU_STAGES; s++) if (k->st[s].proj) t4 |= (uint8_t)(1u << s);
+    k->t4_mask = t4;
 }
 
 // ---- draws --------------------------------------------------------------------------------------
@@ -1881,16 +2542,20 @@ static uint32_t verts_of(uint32_t type, uint32_t n) {
 }
 // The shaders, declaration and constants of the draw: the game's (a vs handle / ps handle) or fixed-function ones.
 _Static_assert(FC_N == GPU_NVC, "fixed-function constants");
-typedef struct { uint32_t vs, ps, decl; uint16_t tex_used; } Bound;
 static int bind_draw(Ctx *c, Bound *b, GpuU *u) {
     FfpPs pk;
     if (!dev.ps) ffp_ps_state(&pk);
     Obj *vso = (dev.vs & 1) ? vs_of(dev.vs) : NULL;
     if ((dev.vs & 1) && !vso) { rn_halt(c, "d3d8: draw with deleted vertex shader %x", dev.vs); return 0; }
+    int use_uber = 0;
+#ifdef __EMSCRIPTEN__
+    if (uber_enabled() && !(vso && vso->sm) && !dev.ps && uber_ps_ok(&pk)) use_uber = 1;
+#endif
     if (vso && vso->sm) {                                           // a programmable vertex shader
-        b->vs = (uint32_t)(vso - objs) + 1; b->decl = vso->decl;
-        if (vso->sm->max_const >= GPU_NVC) { rn_halt(c, "d3d8: vertex shader reads c%d", vso->sm->max_const); return 0; }
-        memcpy(u->vc, dev.vsf, 16u * GPU_NVC);
+        b->vs = idx(vso) + 1; b->decl = vso->decl;
+        if (vso->sm->max_const >= 96) { rn_halt(c, "d3d8: vertex shader reads c%d", vso->sm->max_const); return 0; }
+        memcpy(u->vc, dev.vsf, sizeof dev.vsf);
+        if (!dev.ps) pk.t4_mask = 0x0f;                             // programmable VS outputs vec4f texcoords
     } else {
         FfpVs vk;
         uint32_t decl;
@@ -1901,11 +2566,77 @@ static int bind_draw(Ctx *c, Bound *b, GpuU *u) {
             decl = fvf_decl(c, dev.vs, &vk);
         }
         if (!decl) return 0;
-        // Texture coordinates for the stages the fixed-function ps samples, or all eight for a game pixel shader.
-        if (!ffp_vs_state(c, &vk, u->vc, dev.ps ? 8 : pk.n)) return 0;
-        b->vs = ffp_cache(c, I_VS, &vk, sizeof vk, gen_vs);
-        b->decl = decl;
-        if (!b->vs) return 0;
+        // Texture coordinates for the stages the fixed-function ps samples (capped to GPU_STAGES).
+        int ns = dev.ps ? GPU_STAGES : (pk.n > GPU_STAGES ? GPU_STAGES : pk.n);
+        if (!ffp_vs_state(c, &vk, u->vc, ns)) return 0;
+#ifdef __EMSCRIPTEN__
+        if (use_uber && vk.nstages <= 2 && vk.ntex <= 4) {
+            int tci_ok = 1;
+            for (int s = 0; s < vk.nstages; s++) if ((vk.tci[s] >> 16) > 2) tci_ok = 0;
+            if (!tci_ok) use_uber = 0;
+        } else {
+            use_uber = 0;
+        }
+        if (use_uber) {
+            uint32_t nlights = 0, vf1 = 0;
+            for (int i = 0; i < 8; i++) if (vk.lights >> i & 1) {
+                vf1 |= (uint32_t)(vk.kind[i] & 3u) << (2 * nlights);
+                nlights++;
+            }
+            uint32_t vf0 = (vk.pos == 2 ? 1u : 0u)
+                         | ((uint32_t)(vk.skin & 7u) << 2)
+                         | ((uint32_t)(vk.lighting & 1u) << 5)
+                         | ((nlights & 15u) << 6)
+                         | ((uint32_t)(vk.specular_on & 1u) << 10)
+                         | ((uint32_t)(vk.localviewer & 1u) << 11)
+                         | ((uint32_t)(vk.normalize & 1u) << 12)
+                         | ((uint32_t)(vk.fog & 3u) << 13)
+                         | ((uint32_t)(vk.src_diffuse & 3u) << 15)
+                         | ((uint32_t)(vk.src_ambient & 3u) << 17)
+                         | ((uint32_t)(vk.src_specular & 3u) << 19)
+                         | ((uint32_t)(vk.src_emissive & 3u) << 21)
+                         | ((uint32_t)(vk.nstages & 7u) << 23);
+            uint32_t vf2 = 0, mslot = 0;
+            for (int s = 0; s < vk.nstages && s < 2; s++) {
+                uint32_t set = vk.tci[s] & 7u, gen = (vk.tci[s] >> 16) & 3u;
+                uint32_t dim = set < 8 ? (vk.tdim[set] ? (vk.tdim[set] & 7u) : 2u) : 2u;
+                uint32_t cnt = vk.ttff[s] & 7u, proj = (vk.ttff[s] & 0x10u) ? 1u : 0u;
+                uint32_t sl = cnt ? (mslot++ & 1u) : 0u;
+                uint32_t tc = set | (gen << 3) | (dim << 5) | (cnt << 8) | (proj << 11) | (sl << 12);
+                vf2 |= tc << (16 * s);
+            }
+            put_u32f(&u->vc[FC_K][0], vf0);
+            put_u32f(&u->vc[FC_K][1], vf1);
+            put_u32f(&u->vc[FC_K][2], vf2);
+            put_u32f(&u->vc[FC_K][3], 0u);
+            UberVsKey uk = {vk.pos_usage, vk.normal, vk.diffuse, vk.specular, vk.ntex,
+                            (uint8_t)(vk.skin == 0 ? 0 : (vk.skin == 1 ? 1 : 2))};
+            b->vs = uber_cache(c, I_VS, &uk, sizeof uk, 0);
+            b->decl = decl;
+            b->skin = vk.skin;
+            if (!b->vs) return 0;
+        } else
+#endif
+        {
+            // Sync VS VO interface with paired PS so @location(k) presence and vec2f/vec4f types match 100%.
+            if (dev.ps) {
+                vk.out_d1 = 1; vk.out_fog = 1; vk.t4_mask = 0x0f;
+            } else {
+                uint8_t need_d1 = pk.specular_add;
+                for (int s = 0; !need_d1 && s < pk.n; s++) {
+                    const FfpStage *st = &pk.st[s];
+                    uint32_t args[6] = {st->ca1, st->ca2, st->ca0, st->aa1, st->aa2, st->aa0};
+                    for (int a = 0; a < 6; a++) if ((args[a] & 15) == 4) { need_d1 = 1; break; }
+                }
+                vk.out_d1 = need_d1;
+                vk.out_fog = pk.fog_on;
+                vk.t4_mask = pk.t4_mask;
+            }
+            b->vs = ffp_cache(c, I_VS, &vk, sizeof vk, gen_vs);
+            b->decl = decl;
+            b->skin = vk.skin;
+            if (!b->vs) return 0;
+        }
     }
     if (dev.ps) {
         Obj *p = ps_of(dev.ps);
@@ -1914,11 +2645,35 @@ static int bind_draw(Ctx *c, Bound *b, GpuU *u) {
         memcpy(u->pc, dev.psf, sizeof u->pc);
         b->tex_used = p->sm->tex_used;
     } else {
-        b->ps = ffp_cache(c, I_PS, &pk, sizeof pk, gen_ps);
-        if (!b->ps) return 0;
         uint32_t f = dev.rs[60];
         u->pc[0][0] = (f >> 16 & 255) / 255.f; u->pc[0][1] = (f >> 8 & 255) / 255.f; u->pc[0][2] = (f & 255) / 255.f; u->pc[0][3] = (f >> 24) / 255.f;
-        b->tex_used = objs[b->ps - 1].sm->tex_used;
+#ifdef __EMSCRIPTEN__
+        if (use_uber) {
+            uint8_t tex_mask = (uint8_t)((pk.n > 0 && pk.st[0].tex ? 1 : 0) | (pk.n > 1 && pk.st[1].tex ? 2 : 0));
+            put_u32f(&u->pc[1][0], (uint32_t)pk.n);
+            put_u32f(&u->pc[1][1], (uint32_t)pk.specular_add);
+            put_u32f(&u->pc[1][2], (uint32_t)pk.t4_mask);
+            put_u32f(&u->pc[1][3], 0u);
+            for (int s = 0; s < pk.n && s < 2; s++) {
+                const FfpStage *st = &pk.st[s];
+                uint32_t aop = st->aop == 1 ? 3u : st->aop;       // D3DTOP_DISABLE on alpha keeps CURRENT (SELECTARG2=1)
+                uint32_t aa2 = st->aop == 1 ? 1u : st->aa2;
+                uint32_t res = st->result == 5 ? 1u : 0u;
+                put_u32f(&u->pc[2 + s][0], (st->cop & 255u) | ((aop & 255u) << 8) | (res << 16));
+                put_u32f(&u->pc[2 + s][1], (st->ca1 & 255u) | ((st->ca2 & 255u) << 8) | ((st->ca0 & 255u) << 16));
+                put_u32f(&u->pc[2 + s][2], (st->aa1 & 255u) | ((aa2 & 255u) << 8) | ((st->aa0 & 255u) << 16));
+                put_u32f(&u->pc[2 + s][3], 0u);
+            }
+            b->ps = uber_cache(c, I_PS, &tex_mask, 1, tex_mask);
+            if (!b->ps) return 0;
+            b->tex_used = tex_mask;
+        } else
+#endif
+        {
+            b->ps = ffp_cache(c, I_PS, &pk, sizeof pk, gen_ps);
+            if (!b->ps) return 0;
+            b->tex_used = obj_at((uint32_t)(b->ps - 1))->sm->tex_used;
+        }
     }
     return 1;
 }
@@ -1933,39 +2688,123 @@ static int draw_supported(Ctx *c) {
     if (why) rn_halt(c, "d3d8: draw needs %s", why);
     return !why;
 }
-// vbase: guest address of vertex 0; ib: guest indices (0 = none) rebased by -vmin; vertices [vmin, vmin + nvert).
-static void draw_cmd(Ctx *c, uint32_t type, uint32_t count, uint32_t vbase, uint32_t stride, uint32_t vmin, uint32_t nvert,
-                     uint32_t ib, int i32) {
+// vbo/ibo: optional backing objects (NULL for *UP); vbase: guest address of vertex 0; ib: guest indices (0 = none).
+static void draw_cmd(Ctx *c, uint32_t type, uint32_t count, Obj *vbo, uint32_t vbase, uint32_t stride, uint32_t base_vtx,
+                     uint32_t vmin, uint32_t nvert, Obj *ibo, uint32_t ib, uint32_t start_idx, int i32) {
     // The first scene builds geometry and shaders after the last archive/texture checkpoint.
     d3d_load_checkpoint();
     dev.drawn = 1;
     if (!draw_supported(c)) return;
     if (type == 1) { static int once; if (!once++) rn_log("d3d8: point draws are skipped (not drawn yet)"); return; }
-    uint32_t uoff;
-    GpuU *u = gpu_uni(&uoff);
-    Bound b = {0};
-    if (!bind_draw(c, &b, u)) return;
-    if (b.tex_used >> GPU_STAGES) { rn_halt(c, "d3d8: draw samples texture stages %x", b.tex_used); return; }
+    // Ensure static GPU buffers BEFORE allocating per-draw uniform/command slots (upload may flush a big packet).
+    uint32_t vb_id = ensure_gpu_buf(c, vbo);
+    uint32_t ib_id = (ib && type != 6) ? ensure_gpu_buf(c, ibo) : 0;
+    // Deduplicate consecutive identical GpuUs within the same packet; O(1) fast path when dev.uni_dirty == 0.
+    static uint32_t prev_u_pkt, prev_u_off;
+    static GpuU prev_u;
+    static Bound prev_b;
+    uint32_t pkt = gpu_packet_id(), uoff;
+    Bound b;
+    if (!dev.uni_dirty && dev.prev_u_valid && pkt == prev_u_pkt) {
+        b = prev_b;
+        uoff = prev_u_off;
+        d_stats.uni_clean_hit++;
+    } else {
+        GpuU tmp;
+        // Only zero the 1,344B base vc[0..83] + 192B tail (1,536B) instead of all 4,096B (53 bone matrices) on every draw;
+        // ffp_vs_state writes bone slots vc[FC_BONES..FC_BONES+3*nb-1] only when b.skin != 0.
+        memset(tmp.vc, 0, FC_BONES * 16u);
+        memset(tmp.pc, 0, sizeof(GpuU) - offsetof(GpuU, pc));
+        memset(&b, 0, sizeof b);
+        if (!bind_draw(c, &b, &tmp)) return;
+        if (b.tex_used >> GPU_STAGES) { rn_halt(c, "d3d8: draw samples texture stages %x", b.tex_used); return; }
+        tmp.hp[0] = 1.f / (float)dev.vp.w; tmp.hp[1] = 1.f / (float)dev.vp.h;
+        uint32_t fc = dev.rs[34];
+        tmp.fogc[0] = (fc >> 16 & 255) / 255.f; tmp.fogc[1] = (fc >> 8 & 255) / 255.f; tmp.fogc[2] = (fc & 255) / 255.f;
+        tmp.af[0] = dev.rs[15] ? dev.rs[25] : 0; tmp.af[1] = dev.rs[28];
+        tmp.ar[0] = (float)(dev.rs[24] & 0xff) / 255.f;
+        size_t vc_bytes = b.skin ? (FC_BONES + 3u * (dev.bone_used ? dev.bone_used : 1u)) * 16u : ((dev.vs & 1) ? 96u * 16u : FC_BONES * 16u);
+        if (vc_bytes > sizeof tmp.vc) vc_bytes = sizeof tmp.vc;
+        size_t tail_bytes = sizeof(GpuU) - offsetof(GpuU, pc);
+        int same = dev.prev_u_valid && pkt == prev_u_pkt && prev_b.skin == b.skin &&
+                   !memcmp(tmp.vc, prev_u.vc, vc_bytes) && !memcmp(tmp.pc, prev_u.pc, tail_bytes);
+        if (same) {
+            uoff = prev_u_off;
+            d_stats.uni_memcmp_hit++;
+        } else {
+            GpuU *u = gpu_uni_raw(&uoff);
+            memcpy(u->vc, tmp.vc, vc_bytes);
+            memcpy(u->pc, tmp.pc, tail_bytes);
+            memcpy(prev_u.vc, tmp.vc, vc_bytes);
+            memcpy(prev_u.pc, tmp.pc, tail_bytes);
+            prev_u_pkt = pkt; prev_u_off = uoff; dev.prev_u_valid = 1;
+            d_stats.uni_upload++;
+        }
+        prev_b = b;
+        dev.uni_dirty = 0;
+    }
     TR("draw %u x%u vs %x ps %x decl %u stride %u", type, count, b.vs, b.ps, b.decl, stride);
-    uint32_t nidx = 0, ioff = 0, voff, n = verts_of(type, count);
+    uint32_t nidx = 0, ioff = 0, voff = 0, ifmt = 0, draw_ib_id = 0, draw_base = vb_id ? base_vtx : 0;
+    uint32_t n = verts_of(type, count);
+    if (!ib) nvert = n;
     if (ib || type == 6) {
         nidx = type == 6 ? 3 * count : n;
-        uint32_t *ix = gpu_idx(nidx, &ioff);
-        const uint8_t *src = ib ? (const uint8_t *)G(ib) : NULL;
-        for (uint32_t k = 0; k < nidx; k++) {
-            uint32_t s = type == 6 ? (k % 3 == 0 ? 0 : k / 3 + k % 3) : k, v = s;
-            if (src) { if (i32) memcpy(&v, src + 4 * s, 4); else { uint16_t h; memcpy(&h, src + 2 * s, 2); v = h; } }
-            ix[k] = v - vmin;
+        uint32_t sub = vb_id ? 0 : vmin;
+        if (ib_id && sub == 0) {
+            // Resident static IB: zero per-frame index copy.
+            draw_ib_id = ib_id;
+            ioff = start_idx * (i32 ? 4u : 2u);
+            ifmt = i32 ? 0u : 1u;
+        } else if (ib && !i32) {
+            ifmt = 1u;
+            uint16_t *ix16 = gpu_idx16(nidx, &ioff);
+            const uint16_t *src16 = (const uint16_t *)G(ib);
+            if (type != 6 && sub == 0) {
+                memcpy(ix16, src16, 2u * nidx);
+            } else if (type != 6) {
+                for (uint32_t k = 0; k < nidx; k++) ix16[k] = (uint16_t)(src16[k] - sub);
+            } else {
+                for (uint32_t k = 0; k < nidx; k++) {
+                    uint32_t s = (k % 3 == 0 ? 0 : k / 3 + k % 3);
+                    ix16[k] = (uint16_t)(src16[s] - sub);
+                }
+            }
+        } else if (ib) {
+            ifmt = 0u;
+            uint32_t *ix32 = gpu_idx(nidx, &ioff);
+            const uint32_t *src32 = (const uint32_t *)G(ib);
+            if (type != 6 && sub == 0) {
+                memcpy(ix32, src32, 4u * nidx);
+            } else if (type != 6) {
+                for (uint32_t k = 0; k < nidx; k++) ix32[k] = src32[k] - sub;
+            } else {
+                for (uint32_t k = 0; k < nidx; k++) {
+                    uint32_t s = (k % 3 == 0 ? 0 : k / 3 + k % 3);
+                    ix32[k] = src32[s] - sub;
+                }
+            }
+        } else {
+            // Non-indexed triangle fan -> list
+            if (n <= 65535u) {
+                ifmt = 1u;
+                uint16_t *ix16 = gpu_idx16(nidx, &ioff);
+                for (uint32_t k = 0; k < nidx; k++) ix16[k] = (uint16_t)(k % 3 == 0 ? 0 : k / 3 + k % 3);
+            } else {
+                ifmt = 0u;
+                uint32_t *ix32 = gpu_idx(nidx, &ioff);
+                for (uint32_t k = 0; k < nidx; k++) ix32[k] = (k % 3 == 0 ? 0 : k / 3 + k % 3);
+            }
         }
         if (type == 6) type = 4;
     }
-    if (!ib) nvert = n;
-    memcpy(gpu_vtx(nvert * stride, &voff), G(vbase + vmin * stride), nvert * stride);
-    u->hp[0] = 1.f / (float)dev.vp.w; u->hp[1] = 1.f / (float)dev.vp.h;
-    uint32_t fc = dev.rs[34];
-    u->fogc[0] = (fc >> 16 & 255) / 255.f; u->fogc[1] = (fc >> 8 & 255) / 255.f; u->fogc[2] = (fc & 255) / 255.f;
-    u->af[0] = dev.rs[15] ? dev.rs[25] : 0; u->af[1] = dev.rs[28];
-    u->ar[0] = (float)(dev.rs[24] & 0xff) / 255.f;
+    if (b.skin) { d_stats.skin_draws++; d_stats.skin_verts += nvert; }
+    if (!vb_id) {
+        d_stats.dyn_vb_draws++;
+        d_stats.dyn_vb_bytes += (uint64_t)nvert * stride;
+        memcpy(gpu_vtx(nvert * stride, &voff), G(vbase + vmin * stride), nvert * stride);
+    } else {
+        d_stats.static_vb_draws++;
+    }
     Obj *rt = obj_k(dev.rt), *ds = obj_k(dev.ds);
     uint32_t *w = gpu_draw();
     w[D_TOPO] = type; w[D_NVERT] = nvert; w[D_NIDX] = nidx; w[D_VOFF] = voff; w[D_IOFF] = ioff; w[D_UOFF] = uoff;
@@ -1976,6 +2815,7 @@ static void draw_cmd(Ctx *c, uint32_t type, uint32_t count, uint32_t vbase, uint
     w[D_ZEN] = dev.rs[7]; w[D_ZWRITE] = dev.rs[14]; w[D_ZFUNC] = dev.rs[23]; w[D_CULL] = dev.rs[22];
     w[D_BLEND] = dev.rs[27]; w[D_SRCB] = dev.rs[19]; w[D_DSTB] = dev.rs[20]; w[D_BOP] = dev.rs[171] ? dev.rs[171] : 1;
     w[D_CWRITE] = dev.rs[168] & 0xf;           // COLORWRITEENABLE: 0 writes no color (rs_default sets 0xf)
+    w[D_VB_ID] = vb_id; w[D_IB_ID] = draw_ib_id; w[D_IB_FMT] = ifmt; w[D_BASEVTX] = draw_base;
     for (int k = 0; k < GPU_STAGES; k++) {
         if (!(b.tex_used >> k & 1)) continue;
         uint32_t *t = &w[D_TEX + D_TEXN * k];
@@ -1983,7 +2823,7 @@ static void draw_cmd(Ctx *c, uint32_t type, uint32_t count, uint32_t vbase, uint
         const uint32_t *ts = dev.tss[k];
         if (tx && tx->iface == I_CUBE) { rn_halt(c, "d3d8: draw with a cube texture"); return; }
         if (ts[24] && dev.ps) { rn_halt(c, "d3d8: texture transform flags %x with a pixel shader", ts[24]); return; }
-        t[T_ID] = !tx ? 0 : (tx->usage & U_RENDERTARGET) ? objs[tx->level0].gpu : dev.tex[k];
+        t[T_ID] = !tx ? 0 : (tx->usage & U_RENDERTARGET) ? obj_at((uint32_t)(tx->level0))->gpu : dev.tex[k];
         t[T_AU] = ts[13]; t[T_AV] = ts[14]; t[T_MAG] = ts[16]; t[T_MIN] = ts[17];
         t[T_MIP] = tx && tx->levels > 1 ? ts[18] : 0; t[T_ANISO] = ts[21];
     }
@@ -1999,21 +2839,23 @@ static uint32_t stream0(Ctx *c) {
 static uint32_t IDirect3DDevice8_DrawPrimitive(Ctx *c) {
     DEV();
     if (!prim_ok(ARG(1), ARG(3)) || !dev.stream[0].vb) return D3DERR_INVALIDCALL;
+    Obj *vb = obj_k(dev.stream[0].vb);
     uint32_t base = stream0(c), stride = dev.stream[0].stride;
-    if (base) draw_cmd(c, ARG(1), ARG(3), base + ARG(2) * stride, stride, 0, 0, 0, 0);
+    if (base) draw_cmd(c, ARG(1), ARG(3), vb, base + ARG(2) * stride, stride, ARG(2), 0, 0, NULL, 0, 0, 0);
     return D3D_OK;
 }
 // DrawIndexedPrimitive(Type, MinIndex, NumVertices, StartIndex, PrimitiveCount); the base vertex comes from SetIndices.
 static uint32_t IDirect3DDevice8_DrawIndexedPrimitive(Ctx *c) {
     DEV();
     if (!prim_ok(ARG(1), ARG(5)) || !dev.stream[0].vb || !dev.ib) return D3DERR_INVALIDCALL;
-    Obj *ib = obj_k(dev.ib);
+    Obj *vb = obj_k(dev.stream[0].vb), *ib = obj_k(dev.ib);
     int i32 = ib->fmt == F_INDEX32;
     uint32_t base = stream0(c), stride = dev.stream[0].stride;
     if (base) {
         uint32_t imem = lock_mem(ib);
         if (!imem) return D3DERR_OUTOFVIDEOMEMORY;   // guest heap exhausted: no index data, never G(0) + offset
-        draw_cmd(c, ARG(1), ARG(5), base + dev.base_vertex * stride, stride, ARG(2), ARG(3), imem + ARG(4) * (i32 ? 4 : 2), i32);
+        draw_cmd(c, ARG(1), ARG(5), vb, base + dev.base_vertex * stride, stride, dev.base_vertex,
+                 ARG(2), ARG(3), ib, imem + ARG(4) * (i32 ? 4 : 2), ARG(4), i32);
     }
     return D3D_OK;
 }
@@ -2021,7 +2863,7 @@ static uint32_t IDirect3DDevice8_DrawIndexedPrimitive(Ctx *c) {
 static uint32_t IDirect3DDevice8_DrawPrimitiveUP(Ctx *c) {
     DEV();
     if (!prim_ok(ARG(1), ARG(2)) || !ARG(3) || !ARG(4)) return D3DERR_INVALIDCALL;
-    draw_cmd(c, ARG(1), ARG(2), ARG(3), ARG(4), 0, 0, 0, 0);
+    draw_cmd(c, ARG(1), ARG(2), NULL, ARG(3), ARG(4), 0, 0, 0, NULL, 0, 0, 0);
     bind(c, &dev.stream[0].vb, 0, I_VB); dev.stream[0].stride = 0;     // drop the device's reference, as SetStreamSource
     return D3D_OK;
 }
@@ -2031,7 +2873,7 @@ static uint32_t IDirect3DDevice8_DrawIndexedPrimitiveUP(Ctx *c) {
     DEV();
     if (!prim_ok(ARG(1), ARG(4)) || !ARG(5) || !ARG(7) || !ARG(8) || (ARG(6) != F_INDEX16 && ARG(6) != F_INDEX32))
         return D3DERR_INVALIDCALL;
-    draw_cmd(c, ARG(1), ARG(4), ARG(7), ARG(8), ARG(2), ARG(3), ARG(5), ARG(6) == F_INDEX32);
+    draw_cmd(c, ARG(1), ARG(4), NULL, ARG(7), ARG(8), 0, ARG(2), ARG(3), NULL, ARG(5), 0, ARG(6) == F_INDEX32);
     bind(c, &dev.stream[0].vb, 0, I_VB); dev.stream[0].stride = 0; bind(c, &dev.ib, 0, I_IB);
     return D3D_OK;
 }
@@ -2059,7 +2901,7 @@ static uint32_t IDirect3DDevice8_EndStateBlock(Ctx *c) {
     return D3D_OK;
 }
 static Obj *sb_of(Ctx *c, uint32_t t) {
-    if (t && t <= (uint32_t)nobjs && objs[t - 1].iface == I_SB && !objs[t - 1].dead) return &objs[t - 1];
+    if (t && t <= (uint32_t)nobjs && obj_at((uint32_t)(t - 1))->iface == I_SB && !obj_at((uint32_t)(t - 1))->dead) return obj_at((uint32_t)(t - 1));
     rn_halt(c, "d3d8: state block token %u", t);
     return NULL;
 }

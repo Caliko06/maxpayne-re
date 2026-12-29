@@ -8,12 +8,17 @@
 #   tools/air.sh pull   (web/out from the Air, mirrored and SHA-256 checked)
 #   tools/air.sh test-e2e [--port 5196]
 #   tools/air.sh sweep [sweep.mjs args...]
+#   tools/air.sh busy   (non-build processes over 40% CPU: timing from the Air is void while any print)
 #   tools/air.sh webgate "<query>" [secs] [port]   (one headless run on a test port with an empty save dir; never 5181)
 #   tools/air.sh run <cmd...>
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# AIR_* set by the caller win over local.env: with the usual address down, `AIR_HOST=<user>@<name>.local tools/air.sh ...`
+# reaches the same machine on the LAN (2026-12-11: the env value was silently overwritten and the build timed out).
+_air_env="$(env | grep '^AIR_' || true)"
 if [ -f "$ROOT/tools/local.env" ]; then . "$ROOT/tools/local.env"; fi
+while IFS='=' read -r _k _v; do [ -n "$_k" ] && printf -v "$_k" '%s' "$_v"; done <<< "$_air_env"
 AIR_HOST="${AIR_HOST:?set AIR_HOST=user@host in tools/local.env}"
 AIR_KEY="${AIR_KEY:-$HOME/.ssh/id_ed25519}"
 AIR_REPO="${AIR_REPO:-mp/repo}"
@@ -100,9 +105,9 @@ cmd_pull() {
   # Mirror the Air's web/out exactly: a dev build has no .br, so the Mini's older one goes too (tools/serve.py sends a
   # .br it finds); maxpayne.inputs.json is the build's content stamp (check_contracts.py --strict-fresh).
   local rsh="ssh -o BatchMode=yes -o ConnectTimeout=10 -i $AIR_KEY" files f local_sha remote_sha
-  files="$(air_ssh 'ls web/out/maxpayne.js web/out/maxpayne.wasm web/out/maxpayne.wasm.br web/out/maxpayne.inputs.json 2>/dev/null; true' | tr '\n' ' ')"
+  files="$(air_ssh 'ls web/out/maxpayne.js web/out/maxpayne.wasm web/out/maxpayne.wasm.br web/out/maxpayne.deferred.wasm web/out/maxpayne.deferred.wasm.br web/out/split.json web/out/maxpayne.inputs.json 2>/dev/null; true' | tr '\n' ' ')"
   mkdir -p "$ROOT/web/out"
-  for f in web/out/maxpayne.wasm.br web/out/maxpayne.inputs.json; do
+  for f in web/out/maxpayne.wasm.br web/out/maxpayne.deferred.wasm web/out/maxpayne.deferred.wasm.br web/out/split.json web/out/maxpayne.inputs.json; do
     case " $files " in *" $f "*) ;; *) rm -f "$ROOT/$f" ;; esac
   done
   for f in $files; do rsync -lpzc -e "$rsh" "$AIR_HOST:$AIR_REPO/$f" "$ROOT/web/out/"; done
@@ -154,6 +159,7 @@ cmd_webgate() {
   case "$port" in 5181|*[!0-9]*|'') echo "webgate: port must be a test port, not 5181 (the OWNER's saves)" >&2; exit 2 ;; esac
   case "$secs" in *[!0-9]*|'') echo "webgate: secs must be a number" >&2; exit 2 ;; esac
   cmd_sync
+  cmd_busy
   local log="build/webgate_$port.log" url game_expr
   url="$(sh_quote "http://127.0.0.1:$port/?$q")"
   game_expr="$(remote_game_expr)"
@@ -167,8 +173,15 @@ cmd_webgate() {
   [ "${rc:-0}" = 0 ] || { echo "webgate: FAIL (a gate line or no finish, see Air $AIR_REPO/$log)" >&2; exit 1; }
 }
 
+# Timing from a busy Air is void (2026-12-14: a Steam game at 75-125% CPU dropped part1_level1 from 60 to 10 fps and
+# wasted a whole A/B). Sweeps and webgates print this first; compare only load-free numbers (bytes, draws) when it fires.
+cmd_busy() {
+  air_ssh "ps -Ao pcpu=,comm= | awk '\$1>40 && \$0 !~ /chrome|node|python|clang|emcc|wasm|ssh|WindowServer/' | head -3 | sed 's/^/AIR BUSY (timing invalid): /'"
+}
+
 cmd_sweep() {
   cmd_sync
+  cmd_busy
   air_ssh "[ -e \"\$HOME/Games/maxpayne-cc\" ] || { echo 'missing ~/Games/maxpayne-cc on Air' >&2; exit 2; }; node tools/sweep.mjs $(sh_quote "$@")"
 }
 
@@ -183,6 +196,7 @@ case "$sub" in
   test-e2e) cmd_test_e2e "$@" ;;
   sweep) cmd_sweep "$@" ;;
   webgate) cmd_webgate "$@" ;;
+  busy) cmd_busy ;;
   run) cmd_run "$@" ;;
   *) echo "unknown subcommand: $sub" >&2; exit 2 ;;
 esac

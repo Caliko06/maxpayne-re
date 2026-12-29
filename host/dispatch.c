@@ -3,6 +3,7 @@
 #include <strings.h>
 #include <time.h>
 #include "host.h"
+#include "moment.h"
 
 extern const uint32_t rn_fn_count;
 extern const uint32_t rn_fn_addr[];
@@ -25,6 +26,19 @@ uint32_t host_addr_of(const char *dll, const char *name) {
     return HOST_BASE + 16u * nhosts++;
 }
 
+// host/moment.c: fake addresses are handed out in the order the names came; another process must hand out the same ones.
+int dispatch_born(Ctx *c) {
+    (void)c;
+    int n = nhosts;
+    SNAP(n);
+    for (int k = 0; k < n; k++) {
+        char d[32], m[64];
+        if (!rn_born_load) { memcpy(d, hosts[k].dll, 32); memcpy(m, hosts[k].name, 64); }
+        SNAP(d); SNAP(m);
+        if (rn_born_load && host_addr_of(d, m) != HOST_BASE + 16u * (uint32_t)k) { rn_log("born: host call %d is %s!%s here", k, d, m); return 1; }
+    }
+    return 0;
+}
 const Api *find_api(const char *dll, const char *name) {
     static const Api *tables[] = {win32_apis, user32_apis, thread_apis, gdi32_apis, d3d8_apis, dinput8_apis, dsound_apis};
     const int *counts[] = {&win32_api_count, &user32_api_count, &thread_api_count, &gdi32_api_count, &d3d8_api_count, &dinput8_api_count, &dsound_api_count};
@@ -64,7 +78,7 @@ uint32_t call_guest(Ctx *c, uint32_t fn, int n, const uint32_t *args) { return g
 uint32_t call_guest_cdecl(Ctx *c, uint32_t fn, int n, const uint32_t *args) { return guest_call(c, fn, n, args, 0); }
 
 // Last host calls, for the stop report.
-#define RING 48
+#define RING 64
 static int ring[RING];
 static uint32_t ring_ret[RING];
 static unsigned ring_n;
@@ -84,10 +98,12 @@ static int traced(const char *name) {
 // What each guest thread is doing (telemetry): inside an API, or running guest code after it. No clock here: this runs
 // at every API call (thousands per frame in a race).
 static inline int guest_ok(Ctx *c, uint64_t p, uint64_t n) { return p >= LOW && p + n <= c->memsz; }
-static struct { uint32_t tid, api, ra, in; uint64_t seq; } busy[64];
+typedef struct { uint32_t tid, api, ra, in; uint64_t seq; } BusySlot;
+static BusySlot busy[64];
 static int nbusy;
 static uint64_t busy_seq;
-static __thread int slot = -1;
+static __thread BusySlot *tls_busy;
+static int trace_cached = -1;
 void dispatch_threads_report(void) {
     for (int k = 0; k < nbusy && k < 64; k++) {
         if (!busy[k].tid) continue;
@@ -97,34 +113,43 @@ void dispatch_threads_report(void) {
                hosts[busy[k].api].dll, hosts[busy[k].api].name, busy[k].ra);
     }
 }
-static void call_host(Ctx *c, uint32_t target) {
-    uint32_t k = (target - HOST_BASE) / 16;
-    if (k >= (uint32_t)nhosts || (target & 15)) { rn_halt(c, "jump into host space %08x", target); return; }
-    HostEntry *h = &hosts[k];
-    if (!guest_ok(c, c->r[ESP], 4)) { rn_halt(c, "bad esp %08x at host call %s!%s", c->r[ESP], h->dll, h->name); return; }
-    uint32_t ra = ld(c, c->r[ESP], 4);
-    ring[ring_n % RING] = (int)k; ring_ret[ring_n % RING] = ra; ring_n++;
-    h->calls++;
-    if (!h->fn) { c->halt_at = ra; rn_halt(c, "missing API %s!%s", h->dll, h->name); return; }
-    if (rn_trace() && traced(h->name)) rn_log("api %s (ret %08x)", h->name, ra);
-    gil_slice();
+static __attribute__((noinline, cold)) BusySlot *resolve_busy_slot(Ctx *c) {
     uint32_t tid = guest_ok(c, (uint64_t)c->fs + 0x24, 4) ? ld(c, c->fs + 0x24, 4) : 0;
-    if (slot < 0) {
-        for (int s = 0; s < nbusy && s < 64; s++) if (busy[s].tid == tid || !busy[s].tid) { slot = s; break; }
-        if (slot < 0 && nbusy < 64) slot = nbusy++;
-        if (slot < 0) {
-            int oldest = 0;
-            for (int s = 1; s < 64; s++)
-                if (!busy[s].in && (busy[oldest].in || busy[s].seq < busy[oldest].seq)) oldest = s;
-            if (!busy[oldest].in) slot = oldest;
-        }
+    int s = -1;
+    for (int i = 0; i < nbusy && i < 64; i++) if (busy[i].tid == tid || !busy[i].tid) { s = i; break; }
+    if (s < 0 && nbusy < 64) s = nbusy++;
+    if (s < 0) {
+        int oldest = 0;
+        for (int i = 1; i < 64; i++)
+            if (!busy[i].in && (busy[oldest].in || busy[i].seq < busy[oldest].seq)) oldest = i;
+        if (!busy[oldest].in) s = oldest;
     }
-    if (slot >= 0 && slot < 64) { busy[slot].tid = tid; busy[slot].api = k; busy[slot].ra = ra; busy[slot].in = 1; busy[slot].seq = ++busy_seq; }
+    if (s >= 0 && s < 64) { busy[s].tid = tid; return &busy[s]; }
+    return NULL;
+}
+static void call_host(Ctx *c, uint32_t target) {
+    uint32_t k = (target - HOST_BASE) >> 4;
+    if (__builtin_expect(k >= (uint32_t)nhosts || (target & 15), 0)) { rn_halt(c, "jump into host space %08x", target); return; }
+    HostEntry *h = &hosts[k];
+    if (__builtin_expect(!guest_ok(c, c->r[ESP], 4), 0)) { rn_halt(c, "bad esp %08x at host call %s!%s", c->r[ESP], h->dll, h->name); return; }
+    uint32_t ra = ld(c, c->r[ESP], 4);
+    unsigned ri = ring_n++ & (RING - 1);
+    ring[ri] = (int)k; ring_ret[ri] = ra;
+    h->calls++;
+    if (__builtin_expect(!h->fn, 0)) { c->halt_at = ra; rn_halt(c, "missing API %s!%s", h->dll, h->name); return; }
+    if (__builtin_expect(trace_cached != 0, 0)) {
+        if (trace_cached < 0) trace_cached = rn_trace();
+        if (trace_cached && traced(h->name)) rn_log("api %s (ret %08x)", h->name, ra);
+    }
+    gil_slice();
+    BusySlot *bs = tls_busy;
+    if (__builtin_expect(!bs, 0)) tls_busy = bs = resolve_busy_slot(c);
+    if (__builtin_expect(bs != NULL, 1)) { bs->api = k; bs->ra = ra; bs->in = 1; bs->seq = ++busy_seq; }
     c->skipped = 0;
     uint32_t v = h->fn(c);
-    if (slot >= 0 && slot < 64) busy[slot].in = 0;
-    if (c->halt) { if (!c->halt_at) c->halt_at = ra; return; }
-    if (c->skipped) return;                 // a catch continuation returned through this call
+    if (__builtin_expect(bs != NULL, 1)) bs->in = 0;
+    if (__builtin_expect(c->halt, 0)) { if (!c->halt_at) c->halt_at = ra; return; }
+    if (__builtin_expect(c->skipped, 0)) return;                 // a catch continuation returned through this call
     c->ret = ra;
     c->r[ESP] += 4 + (h->nargs > 0 ? 4u * h->nargs : 0);
     c->r[EAX] = v;
@@ -176,23 +201,82 @@ void rn_trace_step(Ctx *c, uint32_t addr) { (void)c; (void)addr; }     // images
 #endif
 void coop_vcall(Ctx *c, uint32_t target);
 
-void rn_call(Ctx *c, uint32_t target) {
-    if (target >= 0x13800 && target < 0x138c8) { coop_vcall(c, target); return; }
-    if (target >= HOST_BASE) { call_host(c, target); return; }
-    if (dump_on) dump_call(c, target);
-    // Calls between images and indirect calls (vtables, libjpeg's method pointers) come here per call: a direct-mapped
-    // cache in front of the binary search (RN_PROF: rn_call ~9% of a level load). Guest threads run one at a time (GIL).
-    static struct { uint32_t addr; void (*fn)(Ctx *); } cache[1 << 14];
-    uint32_t slot = (target ^ (target >> 14)) & ((1u << 14) - 1);
-    if (cache[slot].addr == target && cache[slot].fn) { cache[slot].fn(c); return; }
-    uint32_t lo = 0, hi = rn_fn_count;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        if (rn_fn_addr[mid] < target) lo = mid + 1; else hi = mid;
+// Prebuilt open-addressing dispatch table (load <= 0.5, Fibonacci hash) + 16K L2-resident cache (192 KB vs 768 KB),
+// populated from rn_fn_addr/rn_fn_ptr and (on wasm) x2w_rs x2w_tabs segments (Mafia II dispatch.c).
+#define RN_CACHE_BITS 14
+static RnCallSlot rn_call_cache[1 << RN_CACHE_BITS];
+static RnCallSlot *fn_tab;
+static uint32_t fn_tab_shift, fn_tab_mask;
+#ifdef __wasm__
+extern const uint32_t __start_x2w_tabs[] __attribute__((weak)), __stop_x2w_tabs[] __attribute__((weak));
+static void x2w_tabs_load(RnCallSlot *t, uint32_t shift, uint32_t mask) {
+    // Pass 1: initialize every ht to HT_EMPTY (0xffffffff) so unified x2w_ht across all 10 images starts clean.
+    for (const uint32_t *p = __start_x2w_tabs; p < __stop_x2w_tabs;) {
+        uint32_t *ht = (uint32_t *)p[0], bits = p[1], ngroups = p[2];
+        memset(ht, 0xff, 8u << bits);
+        for (p += 3; ngroups--;) {
+            uint32_t n = p[1];
+            p += 2 + 2u * n;
+        }
     }
-    if (lo < rn_fn_count && rn_fn_addr[lo] == target) {
-        cache[slot].addr = target; cache[slot].fn = rn_fn_ptr[lo];
-        rn_fn_ptr[lo](c);
+    // Pass 2: insert every image's entries into ht and fn_tab.
+    for (const uint32_t *p = __start_x2w_tabs; p < __stop_x2w_tabs;) {
+        uint32_t *ht = (uint32_t *)p[0], bits = p[1], ngroups = p[2];
+        uint32_t hmask = (1u << bits) - 1u;
+        for (p += 3; ngroups--;) {
+            void (*enter)(Ctx *) = (void (*)(Ctx *))p[0];
+            uint32_t n = p[1];
+            for (p += 2; n--; p += 2) {
+                uint32_t h = (p[0] * 2654435761u) >> (32 - bits);
+                while (ht[2 * h] != 0xffffffffu && ht[2 * h] != p[0]) h = (h + 1) & hmask;
+                ht[2 * h] = p[0]; ht[2 * h + 1] = p[1];
+                if (!enter) continue;
+                uint32_t i = (p[0] * 2654435761u) >> shift;
+                while (t[i].addr && t[i].addr != p[0]) i = (i + 1) & mask;
+                if (!t[i].addr) { fprintf(stderr, "dispatch table: x2w entry %08x not in rn_fn_addr\n", p[0]); exit(1); }
+                t[i].fn = enter; t[i].arg = p[1];
+            }
+        }
+    }
+}
+#endif
+static void fn_tab_build(void) {
+    uint32_t bits = 1;
+    while ((1u << bits) < 2u * rn_fn_count) bits++;
+    RnCallSlot *t = calloc(1u << bits, sizeof *t);
+    if (!t) { fprintf(stderr, "dispatch table: out of memory\n"); exit(1); }
+    fn_tab_shift = 32 - bits; fn_tab_mask = (1u << bits) - 1;
+    for (uint32_t k = 0; k < rn_fn_count; k++) {
+        uint32_t i = (rn_fn_addr[k] * 2654435761u) >> fn_tab_shift;
+        while (t[i].addr) i = (i + 1) & fn_tab_mask;
+        t[i].addr = rn_fn_addr[k]; t[i].fn = rn_fn_ptr[k];
+    }
+#ifdef __wasm__
+    x2w_tabs_load(t, fn_tab_shift, fn_tab_mask);
+#endif
+    for (uint32_t i = 0; i <= fn_tab_mask; i++)
+        if (t[i].addr && !t[i].fn) { fprintf(stderr, "dispatch table: no code for %08x\n", t[i].addr); exit(1); }
+    fn_tab = t;
+}
+#ifdef __wasm__
+__attribute__((constructor)) static void x2w_tab_init(void) { fn_tab_build(); }
+#endif
+
+void rn_call(Ctx *c, uint32_t target) {
+    if (__builtin_expect(target >= HOST_BASE, 0)) { call_host(c, target); return; }
+    if (__builtin_expect(target >= 0x13800 && target < 0x138c8, 0)) { coop_vcall(c, target); return; }
+    if (__builtin_expect(dump_on != 0, 0)) dump_call(c, target);
+    uint32_t slot_i = (target * 2654435761u) >> (32 - RN_CACHE_BITS);
+    if (__builtin_expect(rn_call_cache[slot_i].addr == target && target, 1)) {
+        rn_enter(c, &rn_call_cache[slot_i]);
+        return;
+    }
+    if (__builtin_expect(!fn_tab, 0)) fn_tab_build();
+    uint32_t i = (target * 2654435761u) >> fn_tab_shift;
+    while (fn_tab[i].addr && fn_tab[i].addr != target) i = (i + 1) & fn_tab_mask;
+    if (__builtin_expect(target && fn_tab[i].addr == target, 1)) {
+        rn_call_cache[slot_i] = fn_tab[i];
+        rn_enter(c, &fn_tab[i]);
         return;
     }
     c->halt_at = target;
@@ -203,11 +287,30 @@ void rn_call(Ctx *c, uint32_t target) {
     rn_halt(c, "no lifted function at %08x (bytes %s, return address %08x)", target, hex, ra);
 }
 
+// Called by x2w_rs direct code when a call's popped return address != expected next IP (halt, SEH unwind, or mismatch).
+__attribute__((cold, noinline)) void rn_ret_slow(Ctx *c, uint32_t at) {
+    if (c->halt || c->uw) return;
+    c->halt_at = at; c->why = "return address changed"; c->halt = 1; c->ret = 0;
+}
+
+// Slim calls (tools/recomp/x2w_rs/src/slim.rs): save full register state at the Full->Slim unwind boundary.
+__attribute__((cold, noinline)) void rn_slim_save(Ctx *c, uint32_t ret, uint32_t eax, uint32_t ecx, uint32_t edx, uint32_t ebx,
+                                                  uint32_t esp, uint32_t ebp, uint32_t esi, uint32_t edi) {
+    if (!esp) {   // X2W_SLIM_CHECK build: function `ret` did not restore ebx, ebp, esi, edi
+        static int n;
+        if (n++ < 40) fprintf(stderr, "slim: %08x returns ebx %08x ebp %08x esi %08x edi %08x\n", ret, ebx, ebp, esi, edi);
+        return;
+    }
+    uint32_t r[8] = {eax, ecx, edx, ebx, esp, ebp, esi, edi};
+    memcpy(c->r, r, sizeof r);
+    c->ret = ret;
+}
+
 void dispatch_report(void) {
     unsigned n = ring_n < RING ? ring_n : RING;
     rn_log("last %u API calls (oldest first):", n);
     for (unsigned k = ring_n - n; k < ring_n; k++)
-        rn_log("  %s!%s  <- %08x", hosts[ring[k % RING]].dll, hosts[ring[k % RING]].name, ring_ret[k % RING]);
+        rn_log("  %s!%s  <- %08x", hosts[ring[k & (RING - 1)]].dll, hosts[ring[k & (RING - 1)]].name, ring_ret[k & (RING - 1)]);
     int used = 0;
     for (int k = 0; k < nhosts; k++) used += hosts[k].calls != 0;
     rn_log("distinct APIs called: %d of %d imported", used, nhosts);
@@ -217,7 +320,7 @@ uint64_t rn_rdtsc(Ctx *c) {
     (void)c;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) * 16 / 5;   // 3.2 GHz (host/cpu.c)
+    return ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec - rn_guest_skew * 1000) * 16 / 5;   // 3.2 GHz (host/cpu.c)
 }
 
 static char halt_msg[256];
@@ -246,9 +349,24 @@ void rn_halt(Ctx *c, const char *fmt, ...) {
     vsnprintf(halt_msg, sizeof halt_msg, fmt, ap);
     va_end(ap);
     c->halt = 1;
+    c->ret = 0;
     c->why = halt_msg;
 }
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+// stdout is the page's: a worker that prints there stands still until the page's thread is free (104 ms while the page starts,
+// 2026-12-25). The line is handed over instead, in order, and the game goes on.
+void rn_log(const char *fmt, ...) {
+    va_list ap;
+    char *line = NULL;
+    va_start(ap, fmt);
+    int n = vasprintf(&line, fmt, ap);
+    va_end(ap);
+    if (n < 0 || !line) return;
+    MAIN_THREAD_ASYNC_EM_ASM({ out(UTF8ToString($0)); _free($0); }, line);
+}
+#else
 void rn_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -257,9 +375,19 @@ void rn_log(const char *fmt, ...) {
     fputc('\n', stdout);
     fflush(stdout);
 }
+#endif
 
 int rn_trace(void) {
     static int t = -1;
     if (t < 0) t = getenv("RN_TRACE") != NULL;
     return t;
 }
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+static uint8_t *g_fn_hits;
+EMSCRIPTEN_KEEPALIVE uint8_t *rn_fn_hits_ptr(void) {
+    if (!g_fn_hits) g_fn_hits = calloc(163840, 1);
+    return g_fn_hits;
+}
+#endif

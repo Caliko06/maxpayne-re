@@ -1,0 +1,3 @@
+#!/bin/bash
+# tools/mid/holes.mjs over all folders as one line per recording: pictures | with holes | worst | in front | moved HUD draws | draws
+tools/mid/holes.sh "$@" | grep pictures | sort | sed -E 's/([^:]*): ([0-9]+) pictures, ([0-9]+) with holes over [0-9.]+%, worst ([0-9.]+)% \(([^)]*)\), something in front ([0-9]+) \(worst ([0-9.]+)%\), HUD draws that left their place ([0-9]+) of [0-9]+, draws ([0-9]+)/\1 \2 \3 \4% \6 \7% \8 \9/' | awk 'BEGIN{printf "%-28s %6s %6s %8s %6s %8s %4s %6s\n","recording","pics","holes","worst","front","worst","hud","draws"}{printf "%-28s %6s %6s %8s %6s %8s %4s %6s\n",$1,$2,$3,$4,$5,$6,$7,$8;a+=$2;b+=$3;c+=$5;d+=$7}END{printf "%-28s %6s %6s %8s %6s %8s %4s\n","all",a,b,"",c,"",d}'

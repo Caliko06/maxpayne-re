@@ -27,15 +27,34 @@ const ESC_DEDUP_MS = 300;
 
 // Ring (u32 words): [0] head (here), [1] tail (game), [2..4] mouse dx, dy, wheel, [5] exclusive mouse (game), [8..8+1024) events:
 // bit 31 = mouse button, bit 9 = auto-repeat of a held key, bit 8 = down, low byte = DIK or button. The game thread reads it at its input calls.
-function startInput(M, canvas, steerLog) {
+function inputRing(M) {
   const base = M._rn_input_ring() >>> 2, RING = 1024;   // unsigned: the heap can sit above 2 GB
   const H = () => M.HEAP32;
+  // Esc opens the pause menu: a kept world (web/born.js) takes its moment first, and every key after it waits behind it.
+  let behind = null;
   function push(e) {
+    if (behind) { behind.push(e); return; }
+    const p = e === 0x101 ? globalThis.MPBorn?.beforeEsc?.() : null;
+    if (!p) { put(e); return; }
+    behind = [e]; p.then(() => { const l = behind; behind = null; l.forEach(put); });
+  }
+  function put(e) {
     const h = H(), head = Atomics.load(h, base), tail = Atomics.load(h, base + 1);
     if (head - tail >= RING) return;                   // full: the game is not reading; drop
     h[base + 8 + (head % RING)] = e;
     Atomics.store(h, base, head + 1);
   }
+  return {
+    push,
+    add(word, n) { Atomics.add(H(), base + word, n); if (word < 4 && globalThis.MP_LOOK) Atomics.add(globalThis.MP_LOOK, word - 2, n); },   // ?mid=1: running totals (web/midframe.js Look)
+    cursor(x, y) { Atomics.store(H(), base + 7, y); Atomics.store(H(), base + 6, x); },
+    exclusive() { return Atomics.load(H(), base + 5) !== 0; },
+  };
+}
+
+function startInput(M, canvas, steerLog, ring = inputRing(M)) {
+  const { push, add, exclusive } = ring;
+  const cursor = (x, y, finger) => ring.cursor((finger ? 0x10000 : 0) | 1 + Math.round(Math.min(640, Math.max(0, x)) * 16), Math.round(Math.min(480, Math.max(0, y)) * 16));   // 640x480 menu units
   const state = {
     lock: LOCK_FREE,
     synthTimer: 0,
@@ -124,7 +143,6 @@ function startInput(M, canvas, steerLog) {
   const MOUSE = +(new URLSearchParams(location.search).get('mouse') || 0.4);
   // While the game holds an exclusive mouse (host/dinput8.c), Windows shows no cursor of its own and keeps the
   // mouse in the window: hide ours and lock it at the first click, so the game's cursor is the only one.
-  const exclusive = () => Atomics.load(H(), base + 5) !== 0;
   // Menus (host/gamestate.c word 3 = 1) are played with a free pointer: the page writes where it is (ring [6], [7]) and the
   // host sets the game's arrow there (host/gamestate.c, 0x6313e0), so the game's cursor is exactly under the mouse. Play locks.
   const gameMode = () => { const g = M._rn_gamestate_addr ? M._rn_gamestate_addr() >>> 2 : 0; return g ? M.HEAPU32[g + 3] : 0; };
@@ -150,8 +168,9 @@ function startInput(M, canvas, steerLog) {
     else if (ex && !menu && document.pointerLockElement !== canvas && state.lock === LOCK_FREE && performance.now() - lastClick < 4000) lockPointer(true);
   }
   if (window.MP_DEVICE === 'desktop') state.pollTimer = setInterval(syncMouseMode, 100);
+  let lockAt = 0, rawMouseOk = false;
   document.addEventListener('pointerlockchange', () => {
-    if (document.pointerLockElement === canvas) { setLockState(LOCK_ACTIVE); return; }
+    if (document.pointerLockElement === canvas) { lockAt = performance.now(); setLockState(LOCK_ACTIVE); return; }
     const prev = state.lock;
     steerLog?.('pointer unlocked');
     if (prev === LOCK_DROPPING) { setLockState(LOCK_FREE); return; }
@@ -160,27 +179,54 @@ function startInput(M, canvas, steerLog) {
     else
       setLockState(LOCK_FREE);
   });
+  function pushLockedDelta(mx, my) {
+    if (!Number.isFinite(mx)) mx = 0;
+    if (!Number.isFinite(my)) my = 0;
+    // Suppress browser/macOS cursor-warp spikes in the first 60 ms after entering pointer lock.
+    if (performance.now() - lockAt < 60 && (Math.abs(mx) > 120 || Math.abs(my) > 120)) return;
+    remX += mx * MOUSE;
+    remY += my * MOUSE;
+    const ix = Math.trunc(remX), iy = Math.trunc(remY);
+    remX -= ix; remY -= iy;
+    if (ix) add(2, ix);
+    if (iy) add(3, iy);
+  }
+  // Sub-ms uncoalesced raw mouse updates while pointer-locked (Chrome/Edge); Safari falls back cleanly to mousemove.
+  if ('onpointerrawupdate' in window) {
+    canvas.addEventListener('pointerrawupdate', e => {
+      if (document.pointerLockElement !== canvas) return;
+      rawMouseOk = true;
+      const list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+      if (list && list.length) {
+        let sx = 0, sy = 0;
+        for (let i = 0; i < list.length; i++) {
+          const ev = list[i];
+          if (Number.isFinite(ev.movementX)) sx += ev.movementX;
+          if (Number.isFinite(ev.movementY)) sy += ev.movementY;
+        }
+        pushLockedDelta(sx, sy);
+      } else {
+        pushLockedDelta(e.movementX, e.movementY);
+      }
+    });
+  }
   canvas.addEventListener('mousemove', e => {
     const locked = document.pointerLockElement === canvas;
     if (locked) {
-      const mx = Number.isFinite(e.movementX) ? e.movementX : 0, my = Number.isFinite(e.movementY) ? e.movementY : 0;
-      remX += mx * MOUSE;
-      remY += my * MOUSE;
-      const ix = Math.trunc(remX), iy = Math.trunc(remY);
-      remX -= ix; remY -= iy;
-      if (ix) Atomics.add(H(), base + 2, ix);
-      if (iy) Atomics.add(H(), base + 3, iy);
+      if (rawMouseOk) return;
+      pushLockedDelta(e.movementX, e.movementY);
       return;
     }
     const r = canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
     // The 640x480 menus stay centered 4:3 inside the fitted buffer of any shape.
-    const fit = Math.min(r.width / canvas.width, r.height / canvas.height), sh = canvas.height * fit, sw = Math.min(canvas.width * fit, sh * 4 / 3);
+    const w = ring.remote ? canvas.gameW || canvas.width : canvas.width;
+    const h = ring.remote ? canvas.gameH || canvas.height : canvas.height;
+    const fit = Math.min(r.width / w, r.height / h), sh = h * fit, sw = Math.min(w * fit, sh * 4 / 3);
     if (inMenu()) {                                     // absolute: the pointer's place in the centered 4:3 box, 640x480 units
       const x = (e.clientX - r.left - (r.width - sw) / 2) / sw * 640, y = (e.clientY - r.top - (r.height - sh) / 2) / sh * 480;
       if (!(sw > 0 && sh > 0)) return;
-      Atomics.store(H(), base + 7, Math.round(Math.min(480, Math.max(0, y)) * 16));
-      Atomics.store(H(), base + 6, 1 + Math.round(Math.min(640, Math.max(0, x)) * 16));
+      cursor(x, y);
       remX = remY = 0;
       return;
     }
@@ -190,8 +236,8 @@ function startInput(M, canvas, steerLog) {
     remY += my * sy;
     const ix = Math.trunc(remX), iy = Math.trunc(remY);
     remX -= ix; remY -= iy;
-    if (ix) Atomics.add(H(), base + 2, ix);
-    if (iy) Atomics.add(H(), base + 3, iy);
+    if (ix) add(2, ix);
+    if (iy) add(3, iy);
   });
   canvas.addEventListener('mousedown', e => {
     canvas.focus();
@@ -203,11 +249,12 @@ function startInput(M, canvas, steerLog) {
     e.preventDefault();
   });
   window.addEventListener('mouseup', e => button(btn[e.button], false));
-  canvas.addEventListener('wheel', e => { Atomics.add(H(), base + 4, e.deltaY < 0 ? 120 : -120); e.preventDefault(); }, { passive: false });
+  canvas.addEventListener('wheel', e => { add(4, e.deltaY < 0 ? 120 : -120); e.preventDefault(); }, { passive: false });
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.focus();
   // web/touch.js and web/gamepad.js press the same keys and move the same mouse as a keyboard player.
   return {
+    cursor,
     lock() { lockPointer(); },
     dropLock() { if (document.pointerLockElement === canvas) { setLockState(LOCK_DROPPING); return true; } return false; },   // web/ffwd.js: a cursor without the Esc
     key(d, down) {
@@ -225,10 +272,10 @@ function startInput(M, canvas, steerLog) {
       if (Number.isFinite(dy)) remY += dy;
       const ix = Math.trunc(remX), iy = Math.trunc(remY);
       remX -= ix; remY -= iy;
-      if (ix) Atomics.add(H(), base + 2, ix);
-      if (iy) Atomics.add(H(), base + 3, iy);
+      if (ix) add(2, ix);
+      if (iy) add(3, iy);
     },
-    wheel(n) { Atomics.add(H(), base + 4, n); },
+    wheel(n) { add(4, n); },
     mode() {                                  // host/gamestate.c word 3: 1 menu, 2 graphic novel, 3 game, ...; 0 before it exists
       const g = M._rn_gamestate_addr ? M._rn_gamestate_addr() >>> 2 : 0;
       return g ? M.HEAPU32[g + 3] : 0;
@@ -399,6 +446,7 @@ function startMenuPad(input) {
     makeBtn('Select', 0x1c, 'mp-select', '<span>SELECT</span>', false),
   );
   pad.append(dpad, act);
+  if (typeof menuText !== 'undefined') menuText?.then(() => { act.querySelector('.mp-back span').textContent = T('Back').toUpperCase(); act.querySelector('.mp-select span').textContent = T('Select').toUpperCase(); });
   const releasePad = () => { for (const up of ups) up(); };
   window.addEventListener('blur', releasePad);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releasePad(); });

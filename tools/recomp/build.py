@@ -136,8 +136,8 @@ def lift_all(force=False):
 
 # M0 host: loader, dispatch, kernel32/user32/threads, CPU identity, files, input. The D3D8, DirectSound and
 # DirectInput layers come when a run reaches them.
-HOST = ["host/main.c", "host/dispatch.c", "host/win32.c", "host/user32.c", "host/threads.c", "host/cpu.c",
-        "host/files.c", "host/input.c", "host/gpu.c", "host/images.c", "host/sm1.c", "host/dinput8.c", "host/dsound.c", "host/gdi32.c", "host/d3d8.c", "host/widescreen.c", "host/ffp.c", "host/fast.c", "host/gamestate.c", "host/coop.c", "host/coop_presence.c", "host/coop_revive.c", "host/coop_dmg.c", "host/jump.c", "host/cheats.c"]
+HOST = ["host/window.c", "host/main.c", "host/dispatch.c", "host/win32.c", "host/user32.c", "host/threads.c", "host/cpu.c",
+        "host/files.c", "host/input.c", "host/gpu.c", "host/images.c", "host/sm1.c", "host/dinput8.c", "host/dsound.c", "host/gdi32.c", "host/d3d8.c", "host/widescreen.c", "host/band.c", "host/ffp.c", "host/fast.c", "host/jcoef.c", "host/jtex.c", "host/gamestate.c", "host/coop.c", "host/coop_presence.c", "host/coop_revive.c", "host/coop_dmg.c", "host/jump.c", "host/moment.c", "host/cheats.c", "host/menulang.c"]
 
 SILENT_MUSIC = f"{GEN}/silent_music.inc"
 MENU_PATCH = f"{GEN}/menu_patch.inc"
@@ -195,20 +195,32 @@ def compile_fast(cc, out, *extra):
     return [h for h in HOST if h != FAST] + [out]
 
 
+WGPU = "/opt/homebrew/opt/wgpu-native"
+
+
 def compile_native(srcs):
     srcs = srcs + [f"{GEN}/table.c", f"{GEN}/image_tables.c"]
     os.makedirs("build/obj", exist_ok=True)
-    flags = ["-O1", "-w", "-Ihost", f"-I{GEN}", "-fno-strict-aliasing"]
+    flags = ["-O1", "-w", "-Ihost", f"-I{GEN}", "-I/opt/homebrew/include", "-fno-strict-aliasing"]
     hdr = max(os.path.getmtime(p) for p in ("host/rt.h", "host/host.h", "host/images.h", f"{GEN}/funcs.h") if os.path.exists(p))
     jobs = []
     for s in srcs:
         o = "build/obj/" + os.path.basename(s)[:-2] + ".o"
-        if not os.path.exists(o) or os.path.getmtime(o) < max(os.path.getmtime(s), hdr):
-            jobs.append(["clang", *flags, "-c", s, "-o", o])
+        src_mtime = os.path.getmtime(s)
+        if s in ("host/files.c", "host/cheats.c"):         # both include the generated menu patch
+            src_mtime = max(src_mtime, os.path.getmtime(MENU_PATCH))
+        if not os.path.exists(o) or os.path.getmtime(o) < max(src_mtime, hdr):
+            jobs.append(["clang", *(["-O3", *flags[1:]] if s in ("host/gpu.c", "host/sm1.c") else flags), "-c", s, "-o", o])
     run_jobs(jobs)
     objs = ["build/obj/" + os.path.basename(s)[:-2] + ".o" for s in srcs]
-    subprocess.run(["clang", "-O1", "-g", "-Wall", "-Wno-unused-function", "-Ihost", f"-I{GEN}", *compile_fast("clang", "build/obj/host_fast.o", "-g"), *objs,
-                    "-lm", "-lpthread", "-o", "build/maxpayne"], check=True)
+    # RN_GPU=wgpu backend (host/gpu_wgpu.c): built when wgpu-native is installed (brew install wgpu-native).
+    wgpu, wgpu_flags = [], []
+    if os.path.exists(f"{WGPU}/include/webgpu.h"):
+        subprocess.run(["clang", "-O2", "-w", "-DRN_WGPU=1", "-Ihost", f"-I{WGPU}/include", "-c", "host/gpu_wgpu.c", "-o", "build/obj/gpu_wgpu.o"], check=True)
+        wgpu = ["build/obj/gpu_wgpu.o", f"-L{WGPU}/lib", "-lwgpu_native", f"-Wl,-rpath,{WGPU}/lib"]
+        wgpu_flags = ["-DRN_WGPU=1"]
+    subprocess.run(["clang", "-O1", "-g", "-Wall", "-Wno-unused-function", *wgpu_flags, "-Ihost", f"-I{GEN}", "-I/opt/homebrew/include", *compile_fast("clang", "build/obj/host_fast.o", "-g"), *objs,
+                    "-lm", "-lpthread", "-L/opt/homebrew/lib", "-lSDL3", *wgpu, "-o", "build/maxpayne"], check=True)
     print("built build/maxpayne")
 
 
@@ -272,14 +284,14 @@ def compile_web(srcs):
     subprocess.run(["emcc", WEB_LINK_OPT, "-pthread", "-Ihost", f"-I{GEN}", *objs, "-o", "web/out/maxpayne.js",
                     # Names cost download/JIT bytes; opt in for Chrome CPU profiles only.
                     *(["--profiling-funcs"] if os.environ.get("RN_PROF") not in (None, "", "0") else []),
-                    "-sINITIAL_MEMORY=256MB", "-sALLOW_MEMORY_GROWTH=1", "-sMAXIMUM_MEMORY=1920MB",
+                    "-sINITIAL_MEMORY=64MB", "-sALLOW_MEMORY_GROWTH=1", "-sMEMORY_GROWTH_LINEAR_STEP=16MB", "-sMAXIMUM_MEMORY=1920MB",
                     # The page supplies fixed-size shared memory. These limits allow the same module to load in every profile.
                     "-sINCOMING_MODULE_JS_API=ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,wasmMemory",
-                    "-sSTACK_SIZE=4MB", "-sDEFAULT_PTHREAD_STACK_SIZE=4MB",
+                    "-sSTACK_SIZE=4MB", "-sDEFAULT_PTHREAD_STACK_SIZE=2MB",
                     "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=Module.rnPool||8",   # per edition: web/index.html rnPool
                     "-sEXIT_RUNTIME=1",
                     "-sMODULARIZE=1", "-sEXPORT_NAME=MaxPayne", "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,HEAPF64",
-                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_sound_report,_rn_coop_box,_rn_coop_cam,_rn_coop_hud_data,_rn_menu_bridge,_rn_snap_buf,_rn_snap_stage,_rn_prefetch_buf,_rn_prefetch_go",
+                    "-sEXPORTED_FUNCTIONS=_main,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_telem_addr,_rn_gamestate_addr,_rn_jump_box,_rn_moment_box,_rn_mid_band,_rn_files_slot,_rn_sound_report,_rn_coop_box,_rn_coop_cam,_rn_coop_hud_data,_rn_menu_bridge,_rn_snap_buf,_rn_snap_stage,_rn_prefetch_buf,_rn_prefetch_go",
                     "-sFORCE_FILESYSTEM=1", "-sENVIRONMENT=web,worker"], check=True)
     print("built web/out/maxpayne.js + maxpayne.wasm")
     precompress("web/out/maxpayne.wasm")
@@ -290,10 +302,10 @@ def stamp_web():
     """web/out/maxpayne.inputs.json: sha256 of every input of this build and of what it wrote. check_contracts.py
     --strict-fresh compares it with the files on disk by content (rsync and git keep or reset mtimes)."""
     sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-    globs = ["host/*.c", "host/*.h", "tools/recomp/build.py", "tools/ras.py", *STAMP_IN, "census/fn/*_functions.tsv", "build/img/*"]   # build.py: emcc flags; ras.py: x_music.ras writer
+    globs = ["host/*.c", "host/*.h", "tools/recomp/build.py", "tools/recomp/x2w_build.py", "tools/recomp/x2w_rs/src/*.rs", "tools/ras.py", *STAMP_IN, "census/fn/*_functions.tsv", "build/img/*"]   # build.py: emcc flags; ras.py: x_music.ras writer
     stamp = {"globs": globs, "inputs": {f: sha(f) for g in globs for f in sorted(glob.glob(g))},
-             "outputs": {f: sha(f) for f in ("web/out/maxpayne.js", "web/out/maxpayne.wasm", "web/out/maxpayne.wasm.br")
-                         if os.path.exists(f)}}
+             "outputs": {f: sha(f) for f in ("web/out/maxpayne.js", "web/out/maxpayne.wasm", "web/out/maxpayne.wasm.br",
+                                                 "web/out/maxpayne.deferred.wasm", "web/out/maxpayne.deferred.wasm.br") if os.path.exists(f)}}
     open("web/out/maxpayne.inputs.json", "w").write(json.dumps(stamp, indent=0, sort_keys=True) + "\n")
 
 
@@ -312,11 +324,18 @@ def run_jobs(jobs):
 
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "native"
-    srcs = lift_all(force=what == "lift")
     sys.path.insert(0, os.path.abspath("."))
-    make_silent_music()
-    make_menu_patch()
-    if what == "native":
-        compile_native(srcs)
-    elif what == "web":
-        compile_web(srcs)
+    if what == "web" and os.environ.get("RN_PACK") not in (None, "", "0"):
+        import pack
+        pack.build(sys.argv[1:])
+    if what == "web" and os.environ.get("RN_X2W", "1") != "0":
+        import x2w_build
+        x2w_build.build_web_x2w(HOST, FAST, precompress, stamp_web)
+    else:
+        srcs = lift_all(force=what == "lift")
+        make_silent_music()
+        make_menu_patch()
+        if what == "native":
+            compile_native(srcs)
+        elif what == "web":
+            compile_web(srcs)

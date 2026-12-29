@@ -1,0 +1,27 @@
+// The graphics card dies right after the page opened on the running game, and again later: same place, pictures again, the game goes on.
+// node tools/born_lose.mjs [port] [dist] [level] [query]   KILL=1: Chrome's GPU process really dies; else the device is destroyed.
+import { spawn } from 'node:child_process'; import { mkdirSync, rmSync } from 'node:fs'; import { setTimeout as sleep } from 'node:timers/promises';
+import { gateStop, launchGate } from './webgate.mjs';
+const [, , PORT = '6195', DIST = 'build/public-cdn', LEVEL = 'part1_level1', Q = ''] = process.argv, tag = `-lose${process.env.KILL ? 'k' : ''}`, prof = `build/chrome-gate-${PORT}${tag}`, name = `${LEVEL}${process.env.KILL ? '_kill' : ''}${/webgl2/.test(Q) ? '_gl' : ''}`;
+mkdirSync('build/moment', { recursive: true }); rmSync(prof, { recursive: true, force: true });
+const srv = spawn('python3', ['tools/static_server.py', PORT, DIST], { stdio: 'ignore' }), base = `http://localhost:${PORT}`; for (let k = 0; k < 60 && !await fetch(base).then(r => r.ok, () => 0); k++) await sleep(100);
+let bad = 0, stop = '', loads = 0, p; const b = await launchGate(base, { profileTag: tag }), check = (ok, s) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}: ${s} ${stop}`); if (!ok || stop) bad = 1; };
+const tab = async () => { p = await b.newPage(); p.on('load', () => loads++); p.on('console', m => { const s = m.text(); if (/^STOP|born: |device|resume|whole again|largest levels/i.test(s)) console.log('  ' + s.slice(0, 200)); if (gateStop.test(s)) stop ||= s; }); p.on('pageerror', e => { stop ||= e.message; });
+  await p.addInitScript(() => { let last = 0, at = 0; window.immGap = 0; window.immMark = () => { window.immGap = 0; at = performance.now(); }; setInterval(() => { const n = window.RN_PACE?.shown || 0, t = performance.now(); if (n !== last) { last = n; at = t; } else window.immGap = Math.max(window.immGap, t - at); }, 4); });
+  await p.goto(`${base}/?gpulose=1${Q}`, { waitUntil: 'commit' }); };
+const st = () => p.evaluate(() => { const s = window.RN_M && window.MPFF?.read?.(); return { mode: s?.mode, fade: s?.flags >> 8 & 15, ctl: s?.control, hp: s?.health, pos: s?.pos, level: s?.level, saves: window.MPBorn?.saves || 0, gate: !document.getElementById('borngate')?.hidden, glass: window.MPBorn?.glassAt, shown: window.RN_PACE?.shown || 0, gap: Math.round(window.immGap || 0) }; }).catch(() => ({}));
+const until = async (f, ms) => { let s = {}; for (const e = Date.now() + ms; Date.now() < e && !stop; await sleep(50)) { s = await st(); if (f(s)) return s; } return null; }, playing = s => s.level && s.mode === 3 && s.fade === 1 && s.ctl & 1 && s.hp > 0, shot = n => p.screenshot({ path: `build/moment/lose_${name}_${n}.png` }).catch(() => {});
+const lose = async () => { if (process.env.KILL) await (await p.context().newCDPSession(p)).send('Browser.crashGpuProcess').catch(() => {}); else await p.evaluate(() => MPGpuLose()); };
+await tab(); await until(x => x.mode === 1, 40000); p.evaluate(l => MPFF.send([`maxpayne_gamemode->gm_init(${l});`, 'x_modeswitch->s_modeswitch(game);', '!@skipcomic'], 90000), LEVEL).catch(() => {});
+await until(x => playing(x) && x.level === LEVEL, 90000); check(await until(x => x.saves > 0, 40000), 'the world is kept'); await p.close();
+for (const when of ['gate', 'play']) {                        // the card dies on the opening picture, or 1 s into play
+  await tab(); let s = await until(x => x.gate && x.glass, 15000); if (!s) { check(0, 'no wake'); break; } await shot(`${when}0`); const n = loads, at = s.pos;
+  if (when === 'gate') { await lose(); await sleep(1500); await p.evaluate(() => immMark()); await p.keyboard.press('Enter'); } else { await p.keyboard.press('Enter'); await until(x => !x.gate && playing(x), 5000); await sleep(1000); await p.evaluate(() => immMark()); await lose(); }
+  s = await until(x => !x.gate && playing(x), 8000); const before = s?.shown || 0; await sleep(2000); s = await st(); await shot(`${when}1`);
+  check(playing(s) && s.shown - before > 60 && s.gap <= 250 && loads === n, `lost at ${when}: ${s.shown - before} pictures in the next 2 s, longest wait ${s.gap} ms (limit 250), ${loads - n} reloads, ${at && s.pos ? Math.hypot(...s.pos.map((x, i) => x - at[i])).toFixed(2) : '?'} m`);
+  await p.mouse.click(640, 450); let e, went = 0; for (const key of ['w', 's']) { await p.keyboard.down(key); await sleep(1500); await p.keyboard.up(key); e = await st(); went = Math.hypot(...e.pos.map((x, i) => x - s.pos[i])); if (went > .2) break; }   // back: he may stand at a wall
+  check(playing(e) && went > .2, `and he walks on (${went.toFixed(1)} m${playing(e) ? '' : `; mode ${e.mode}, fade ${e.fade}, control ${e.ctl}, health ${e.hp}, before ${s.hp}`})`); await p.evaluate(() => MPBorn.save?.()).catch(() => {}); await p.close(); }
+await tab(); const z = await until(x => x.gate && x.glass, 15000); await sleep(200); await shot('again'); check(z?.level === LEVEL, `opens again on the last instant (${z?.glass?.toFixed(0)} ms)`);
+const sizes = await p.evaluate(async () => { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('born'), o = {}; for await (const [n, f] of d) o[n] = +((await f.getFile()).size / 1048576).toFixed(1); return o; }).catch(e => ({ error: e.message })), all = Object.values(sizes).reduce((a, b) => a + (+b || 0), 0);
+console.log(`born/ MB ${all.toFixed(0)}: ${JSON.stringify(sizes)}`);
+console.log(bad ? 'FAIL' : 'PASS all'); await b.close(); srv.kill(); rmSync(prof, { recursive: true, force: true }); process.exit(bad);

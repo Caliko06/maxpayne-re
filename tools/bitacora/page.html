@@ -1,0 +1,24 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bitácora de ideas</title>
+<style>
+:root{--bg:#0d1220;--pane:#182036;--ink:#eef2ff;--dim:#a9b4d0;--line:#2c3858;--go:#5fe0a0;--big:#ffc857;--no:#ff8f8f;--ask:#8fb8ff}
+*{box-sizing:border-box}html{background:#0d1220}body{margin:0;background:linear-gradient(160deg,#131b38,#0d1220 45%,#1a1230);background-attachment:fixed;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:28px 18px 60px}h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:36px 0 10px}p{margin:.4em 0}.dim{color:var(--dim)}
+.wrap{overflow-x:auto;border-radius:14px;background:var(--pane);box-shadow:0 10px 30px #0006}table{border-collapse:collapse;width:100%}th,td{padding:10px 12px;text-align:left;vertical-align:top;min-width:170px;border-bottom:1px solid var(--line)}tr:last-child>*{border-bottom:0}th:first-child{min-width:110px;color:var(--dim);font-weight:600;position:sticky;left:0;background:var(--pane)}
+article{background:var(--pane);border-radius:14px;padding:16px 18px;margin:12px 0;box-shadow:0 10px 30px #0006}h3{margin:0;font-size:18px}.top{display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap;align-items:baseline}
+.st{font-weight:700}.m{color:var(--big)}.p{color:var(--go)}.d{color:var(--dim)}.n{color:var(--no)}.num{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+button{font:inherit;color:var(--ink);background:#26345e;border:0;border-radius:10px;padding:9px 16px;cursor:pointer;transition:transform .12s}button:active{transform:scale(.97)}button[aria-pressed=true]{background:linear-gradient(135deg,#4d7dff,#8a5bff)}button:focus-visible{outline:3px solid var(--ask)}
+img{max-width:100%;border-radius:10px;display:block;margin:10px 0}code{font-size:13px;word-break:break-word;color:var(--dim)}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style><main><h1>Bitácora de ideas</h1><p class="dim">El estado lo pone el juez al repetir la medición, nunca quien trajo la idea.</p>
+<h2>Tus metas, con tus palabras</h2><div class="wrap"><table id="g"></table></div>
+<h2>Qué escarbar, incluidos videos</h2><p class="dim">Títulos de memoria. Gemini tiene que abrir cada uno antes de que cuenten como fuente.</p><div class="wrap"><table id="r"></table></div><h2>Tomé, ignoré y no había visto</h2><div class="wrap"><table id="x"></table></div><h2>Ideas</h2><p><button id="e" aria-pressed="true">ELI25</button> <button id="t" aria-pressed="false">Técnico</button></p><div id="l"></div></main>
+<script>
+const D=/*DATA*/null,$=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));let tech=false;
+$('g').innerHTML=[['Tú dijiste','words'],['Se siente','player'],['Hoy','now'],['Meta (propuesta, tú la confirmas)','goal'],['Falta','open']].map(([h,k])=>`<tr><th>${h}</th>${D.goals.map(g=>`<td>${k==='words'?'«'+esc(g[k])+'»':esc(g[k])||'Nada'}</td>`).join('')}</tr>`).join('');
+$('r').innerHTML=[['Campo','what'],['Buscar','look'],['Por qué','why'],['Se prueba con','test']].map(([h,k])=>`<tr><th>${h}</th>${D.cruce.research.map(g=>`<td>${esc(g[k])}</td>`).join('')}</tr>`).join('');
+$('x').innerHTML='<tr>'+D.cruce.cross.map(c=>`<th style="position:static">${esc(c.h)}</th>`).join('')+'</tr><tr>'+D.cruce.cross.map(c=>`<td>${c.items.map(i=>`<p>${esc(i)}</p>`).join('')}</td>`).join('')+'</tr>';
+const C={'orden de magnitud':'m','se persigue':'p','se descarta':'d'},W={iphone:'Visto en un iPhone real',players:'Medido con jugadores reales',mac:'Solo en la Mac: falta el iPhone'};
+function draw(){$('e').setAttribute('aria-pressed',!tech);$('t').setAttribute('aria-pressed',tech);$('l').innerHTML=D.items.map(i=>`<article><div class="top"><h3>${esc(i.title)}</h3><span class="st ${C[i.state]||'n'}">${esc(i.state)}</span></div>
+<p class="num">${i.before} → ${i.after} <span class="dim" style="font-size:15px;font-weight:400">${esc(i.unit)}${i.gain?` (×${i.gain})`:''}</span></p><p>${esc(tech?i.tech:i.eli25)}</p>${i.why_dropped?`<p>Por qué se descarta: ${esc(i.why_dropped)}</p>`:''}${i.shot?`<img src="${i.shot}" alt="Antes a la izquierda, después a la derecha">`:''}
+<p class="dim">${W[i.where]}. ${esc(i.player)} Duda: ${esc(i.doubt)}</p>${tech?`<p class="dim">Disciplina: ${esc(i.discipline)}. Fuente: ${esc(i.source)}. ${i.asked?'Lo pediste.':'No estaba en tu mensaje.'}</p><p class="dim">Herramientas dichas y llamadas encontradas: ${Object.entries(i.tools).map(([k,n])=>`${esc(k)} ${n||'ninguna'}`).join(', ')||'sin revisar'}.</p><code>${esc(i.verify)}</code>`:''}</article>`).join('')||'<p>Todavía no hay ideas.</p>'}
+$('e').onclick=()=>{tech=false;draw()};$('t').onclick=()=>{tech=true;draw()};draw();
+</script></html>

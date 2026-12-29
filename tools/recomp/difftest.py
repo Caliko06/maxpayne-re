@@ -6,7 +6,9 @@ Every lifted function runs on random inputs in both, with all the functions it c
 bases (census/images.json) with every import resolved as the loader does; host imports point at fake addresses: both
 stop at the first host call, the function's return, the first access outside the mapped regions, or the first jump out of
 the images, and registers, MMX registers, x87 TOP, tags and st(0), and all memory are compared there. Uses build/gen from `build.py lift`.
-Writes census/difftest.json. Usage: [RN_FUNCS=<hex,...>|@file] [RN_DT_HOST=1] [RN_JOBS=n] [RN_SECS=limit] .venv/bin/python tools/recomp/difftest.py [cases]
+RN_DT_WASM=1 checks the web build instead (dt_wasm.py): the x2w_rs objects and fallback C it links, folded, in V8. Run it after
+`build.py web`, with emcc on PATH. x2w code has no bounds check, so a case where Unicorn faults says nothing and is skipped.
+Writes census/difftest.json (RN_DT_WASM=1: build/difftest_wasm.json). Usage: [RN_FUNCS=<hex,...>|@file] [RN_DT_HOST=1] [RN_JOBS=n] [RN_SECS=limit] .venv/bin/python tools/recomp/difftest.py [cases]
 """
 import collections, ctypes, json, math, mmap, os, pickle, random, re, signal, struct, subprocess, sys, time
 from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_HOOK_INSN, UC_HOOK_CODE, UC_HOOK_BLOCK
@@ -35,9 +37,10 @@ GEN = "build/gen"
 CHUNKS = sorted(f for f in os.listdir(GEN) if re.match(r".+_\d{3}\.c$", f))
 
 # Own build of build/gen with RN_REF_QEMU5: the x87 exception flags as Unicorn (QEMU 5) sets them, not as the SDM.
+DTW = os.environ.get("RN_DT_WASM") == "1"
 os.makedirs("build/dobj", exist_ok=True)
 jobs, objs = [], []
-for f in CHUNKS + ["table.c"]:
+for f in CHUNKS + ["table.c"] if not DTW else []:
     src, o = f"{GEN}/{f}", "build/dobj/" + f[:-2] + ".o"
     objs.append(o)
     if not os.path.exists(o) or os.path.getmtime(o) < max(os.path.getmtime(src), os.path.getmtime("host/rt.h")):
@@ -53,6 +56,14 @@ if any(p.wait() for p in running):
 # against Unicorn running the original (difftest_rt.c stands in for the host code fast.c reaches outside it).
 HOSTFN = os.environ.get("RN_DT_HOST") == "1"
 SO = "build/difftest_host.so" if HOSTFN else "build/difftest.so"
+if DTW:     # the native side only makes inputs and answers cpuid
+    import build, dt_wasm
+    if os.environ.get("RN_DT_LINK", "1") != "0":
+        dt_wasm.link(len(build.HOST))
+    SO, objs = "build/dtwasm/rt.so", ["build/dtwasm/entries.c"]
+    addrs = sorted(int(x, 16) for row in json.load(open("build/x2w/fallbacks.json"))["images"] for x in row["all"])
+    open(objs[0], "w").write("#include <stdint.h>\nconst uint32_t rn_fn_count = %d, rn_fn_addr[] = {%s};\nvoid *rn_fn_ptr[%d];\n"
+                             % (len(addrs), ",".join(map(hex, addrs)), len(addrs)))
 subprocess.run(["clang", "-O1", "-shared", "-fPIC", "-w", "-Ihost", "-DRN_REF_QEMU5", "-DRN_REF_MAP", "-o", SO, *objs,
                 "tools/recomp/difftest_rt.c", "host/cpu.c", "host/widescreen.c"]
                + (["host/fast.c"] if HOSTFN else []), check=True)
@@ -106,6 +117,7 @@ def in_image(a):
 
 
 hostmem = ctypes.create_string_buffer(MEMSZ)
+RUN = dt_wasm.Runner(REGIONS, images, MEMSZ, ctypes.addressof(hostmem)) if DTW else None
 TEB_PAGE = bytes(0x18) + TEB.to_bytes(4, "little") + bytes(0x1000 - 0x1c)   # fs:[0] reads 0, fs:[0x18] the TEB itself
 
 
@@ -128,7 +140,7 @@ def quiet_snans(b):
 
 def val():
     p = rng.random()
-    if p < 0.6:
+    if p < (0.8 if DTW else 0.6):
         return SCRATCH + rng.randrange(0, 0xf0000) & ~3
     if p < 0.85:
         return rng.randrange(0, 64)
@@ -233,6 +245,19 @@ def make_uc():
     for a in INEXACT:
         u.hook_add(UC_HOOK_CODE, on_inexact, None, a, a)
     return u
+
+
+def wasm_same(c):
+    """Registers and memory of a web build run. Below the final ESP the stack is dead: inlined calls do not write there. At a
+    host call x87 values still sit in wasm locals, so only a return compares the x87 stack."""
+    esp = uc.reg_read(UC_X86_REG_ESP)
+    if any(uc.reg_read(r) != c.r[j] for j, r in enumerate(UREG)):
+        return False
+    for b, sz in REGIONS:
+        lo = min(max(esp - b, 0), sz) if b == STACK else 0
+        if bytes(uc.mem_read(b + lo, sz - lo)) != ctypes.string_at(ctypes.addressof(hostmem) + b + lo, sz - lo):
+            return False
+    return True
 
 
 RDTSC, WIDE_RET, INEXACT, hit, left, inexact = rdtsc_sites(), wide_ret_sites(), inexact_sites(), [False], [None], [False]
@@ -355,7 +380,7 @@ for done, e in enumerate(work[start:], start):
         regs = [val() for _ in range(8)]
         regs[4] = STACK_TOP
         scratch = ctypes.create_string_buffer(rng.randbytes(0x100000), 0x100000)
-        lib.rn_mix_pointers(scratch, 0x80000, SCRATCH, 0xf0000)     # the upper half stays plain data (floats, strings)
+        lib.rn_mix_pointers(scratch, 0x80000, SCRATCH, 0xf0000, 7 if DTW else 1)     # the upper half stays plain data (floats, strings)
         scratch = bytearray(quiet_snans(scratch.raw))
         scratch[TEB - SCRATCH:TEB - SCRATCH + 0x1000] = TEB_PAGE
         scratch[GDT - SCRATCH:GDT - SCRATCH + len(GDT_BYTES)] = GDT_BYTES
@@ -409,6 +434,9 @@ for done, e in enumerate(work[start:], start):
         if hit[0] or (ustop == "invalid" and uc.reg_read(UC_X86_REG_EIP) in WIDE_RET):
             res["skip_ret_imm16_sign"] += 1
             continue
+        if DTW and ustop.split()[0] in ("mem", "invalid"):
+            res["skip_guest_fault"] += 1
+            continue
         c = Ctx()
         for j, v in enumerate(regs):
             c.r[j] = v
@@ -420,9 +448,22 @@ for done, e in enumerate(work[start:], start):
         c.fs = TEB
         if ONLY:
             tfn(ctypes.byref(c))    # same code with the step callback
+        elif DTW:
+            why = RUN.run(c, e)
         else:
             lib.rn_call(ctypes.byref(c), e)
-        why = (c.why or b"").decode()
+        if not DTW:
+            why = (c.why or b"").decode()
+        elif why == "return address changed":
+            res["skip_corrupt_stack"] += 1          # the input overwrote a return address: Unicorn follows it, x2w_rs stops
+            continue
+        elif why == "no lifted function" and in_image(c.halt_at) or ustop == "fault" and (
+                why == "no lifted function" or why == "import" and c.halt_at >= 0xe1000000):
+            res["skip_non_entry"] += 1              # a random pointer called something that is no function entry: Unicorn runs those bytes
+            continue
+        elif why == "trap unreachable" and ustop == "fault":
+            why = "cannot decode"                   # data run as code: both stop
+            ustop = "invalid"
         if not c.halt:
             if c.ret != RET:
                 res["skip_not_a_function"] += 1     # ret went elsewhere: entry is mid-function or data
@@ -439,7 +480,7 @@ for done, e in enumerate(work[start:], start):
             lstop = f"jump {c.halt_at:x}"
         elif why.startswith("return address") and ustop.startswith("jump"):
             lstop = f"jump {c.ret:x}"           # the callee's ret: the stack was overwritten, so it went where Unicorn went
-        elif why in ("memory fault", "divide error"):
+        elif why in ("memory fault", "divide error", "trap divide by zero", "trap divide result unrepresentable"):
             lstop = "fault"
         elif why == "cannot decode":
             lstop = "invalid"
@@ -449,9 +490,15 @@ for done, e in enumerate(work[start:], start):
             ok = True
         elif ustop != lstop:
             ok = False
+        elif DTW and ustop != "ret" and wasm_same(c):
+            ok = True
+        elif DTW and ustop == "ret" and not wasm_same(c):
+            ok = False
         else:
             top = (uc.reg_read(UC_X86_REG_FPSW) >> 11) & 7
-            ok = top == c.ftop and (top == 0 or f80(uc.reg_read(UC_X86_REG_FP0 + top)) == dbits(c.st[c.ftop]))
+            want, got = f80(uc.reg_read(UC_X86_REG_FP0 + top)), dbits(c.st[c.ftop])
+            nan = DTW and all(x << 1 & (1 << 64) - 1 > 0xffe << 52 for x in (want, got))      # wasm leaves a NaN's sign open
+            ok = top == c.ftop and (top == 0 or want == got or nan)
             tag = uc.reg_read(UC_X86_REG_FPTAG)
             # QEMU enters MMX mode before the load of an MMX instruction faults; a real CPU faults first.
             mmx_fault = ustop.startswith("mem") and ustop == lstop and (uc.reg_read(UC_X86_REG_FPTAG) == 0 and c.ftag == 0xff or c.ftag == 0) and \
@@ -462,8 +509,8 @@ for done, e in enumerate(work[start:], start):
             # An x87 -inf or negative NaN also has exponent 0xffff: valid it matches the lifted st[j], popped it is not state.
             ok = ok and all(fp[j][0] == c.mm[j] or f80(fp[j]) == dbits(c.st[j]) for j in range(8)
                             if fp[j][1] == 0xffff and tag >> 2 * j & 3 != 3)
-            ok = ok and all(uc.reg_read(r) == c.r[j] for j, r in enumerate(UREG)) and all(
-                bytes(uc.mem_read(b, sz)) == ctypes.string_at(ctypes.addressof(hostmem) + b, sz) for b, sz in REGIONS)
+            ok = ok and (DTW or all(uc.reg_read(r) == c.r[j] for j, r in enumerate(UREG)) and all(
+                bytes(uc.mem_read(b, sz)) == ctypes.string_at(ctypes.addressof(hostmem) + b, sz) for b, sz in REGIONS))
         if not ok and inexact[0]:
             res["reference_inexact"] += 1
             inexact_funcs.add(e)
@@ -493,6 +540,8 @@ for done, e in enumerate(work[start:], start):
             if len(bad) < 1000:
                 bad.append({"func": hex(e), "unicorn": ustop, "lifted": lstop, "why": why, "at": hex(c.halt_at),
                             "uc": [hex(uc.reg_read(r)) for r in UREG], "lift": [hex(x) for x in c.r],
+                            "x87": [uc.reg_read(UC_X86_REG_FPSW) >> 11 & 7, c.ftop, hex(uc.reg_read(UC_X86_REG_FPTAG)), hex(c.ftag),
+                                    f"{f80(uc.reg_read(UC_X86_REG_FP0 + (uc.reg_read(UC_X86_REG_FPSW) >> 11 & 7))):016x}", f"{dbits(c.st[c.ftop]):016x}"],
                             "mem_diff": [hex(b + next(i for i in range(sz) if u[i] != h[i])) for (b, sz) in REGIONS
                                          for u, h in [(bytes(uc.mem_read(b, sz)), ctypes.string_at(ctypes.addressof(hostmem) + b, sz))] if u != h]})
     per[e] = dict(res - before)
@@ -513,6 +562,13 @@ KNOWN |= dict.fromkeys((0x1082a15c,), "x87 model: 64-bit precision")
 KNOWN |= dict.fromkeys((0x10920d1f, 0x10922f1d, 0x10922fb4), "x87 model: exponent range")
 # Frontend "data" seeds that land in strings or inside an instruction; nothing calls them.
 KNOWN |= dict.fromkeys((0x430001, 0x6b0063, 0x740073, 0x7a00bf), "not code: a seed from data")
+if DTW:     # text and tables: x2w_rs stops at the bytes it cannot decode, Unicorn runs them
+    KNOWN |= dict.fromkeys((0x424434, 0x4e00c0, 0x640061, 0x740074), "not code: a seed from data")
+    # x2w_rs replaces the CRT's memcpy/memmove/memset/strlen/floor/ceil/sqrt (inline.rs). They are cdecl: ECX and EDX are garbage
+    # after them. Every entry here differs in ECX/EDX only and reaches one of those (checked by call closure, 2026-12-15).
+    KNOWN |= dict.fromkeys((0x444650, 0x106089af, 0x1060b7fa, 0x1060fd32, 0x10617774, 0x10659373, 0x10801000, 0x1080270e, 0x108158a8,
+                            0x108173a7, 0x108176fc, 0x1081d39f, 0x10828553, 0x10901a98, 0x10a017c1), "ECX/EDX after an inlined CRT call")
+    KNOWN[0x10829157] = "x87 operand missing in a random input: the invalid flag of fnstsw"
 # A random pointer led a call to a non-entry address (inside an instruction, or .data at 0x8b41e4): Unicorn runs it as code.
 KNOWN |= dict.fromkeys((0x1000ad70, 0x10444c86, 0x1061f310, 0x1064ac05), "random input called a non-entry")
 never = {e: k for e, k in per.items() if e not in compared}
@@ -527,7 +583,7 @@ out = {"functions": len(entries), "functions_finished": finished, "crashed": {he
 out["known_reference_deviations"] = {hex(k): v for k, v in KNOWN.items() if k in failed}
 out["gate"] = "pass" if failed <= set(KNOWN) else "FAIL"
 if not ONLY:
-    json.dump(out, open("build/difftest_host.json" if HOSTFN else "census/difftest.json", "w"), indent=1)
+    json.dump(out, open("build/difftest_wasm.json" if DTW else "build/difftest_host.json" if HOSTFN else "census/difftest.json", "w"), indent=1)
 print(json.dumps({k: out[k] for k in ("gate", "functions", "functions_finished", "crashed", "never_compared_by_kind", "cases", "compared_stop_kinds", "functions_compared",
                                     "functions_all_match", "functions_with_mismatch")}))
 print("mismatch funcs:", out["mismatch_funcs"][:30])

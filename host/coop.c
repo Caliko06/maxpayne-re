@@ -619,28 +619,44 @@ static float distance2_3d(const float a[3], const float b[3]) {
 // Maps point `in` from the frame of room record `from_db` to that of `to_db` (records = [room+8]). Exits: L = GM+0x104,
 // vector [L+0x82]..[L+0x86], exit X, record E = [X+0xb]; owner/destination records [E+0x7c]/[E+0x80]; 3x4 transform
 // E+0x24 (R row-major, t at E+0x48) applied as p' = p.x*R0 + p.y*R1 + p.z*R2 + t, the form 0x646020 uses to carry a point
-// into the destination room (host/gamestate.c rooms_portals). Breadth first, carrying the point itself: no matrix products.
+// into the destination room (host/gamestate.c rooms_portals). Breadth first, composing 3x4 affine transforms and caching
+// the 2 hottest (gm, from_db, to_db) room pairs for 60 frames so cam_room != own never thrashes and walking partners
+// transform in O(1) instead of running a 64-room x 1024-exit BFS at 60 Hz.
 #define BFS_ROOMS 64
 #define BFS_DEPTH 12
 #define BFS_EXITS 1024u
 extern void coop_cam_set_view(const float v[16]); // host/d3d8.c: exact PlayerCamera View matrix (e2_d3d8 leaves D3DTS_VIEW=I)
 static int portal_map(Ctx *c, uint32_t gm, uint32_t from_db, uint32_t to_db, const float in[3], float out[3]) {
-    static uint32_t c_from, c_to;
-    static float c_in[3], c_out[3];
-    static int c_ok;
+    static struct { uint32_t gm, from, to, frame; float xf[12]; int ok; } cache[2];
+    static unsigned cache_rr;
     if (from_db == to_db) { memcpy(out, in, 12); return 1; }
-    if (c_ok && c_from == from_db && c_to == to_db && distance2_3d(c_in, in) < .01f) { memcpy(out, c_out, 12); return 1; }
+    for (int s = 0; s < 2; ++s) {
+        if (cache[s].ok && cache[s].gm == gm && cache[s].from == from_db && cache[s].to == to_db &&
+            last_frame - cache[s].frame < 60u) {
+            const float *M = cache[s].xf;
+            for (int i = 0; i < 3; ++i) out[i] = in[0] * M[i] + in[1] * M[3 + i] + in[2] * M[6 + i] + M[9 + i];
+            return 1;
+        }
+    }
     uint32_t b = get(c, gm + 0x104 + 0x82), e = get(c, gm + 0x104 + 0x86);
     if (!from_db || !to_db || e < b || e - b > 4 * BFS_EXITS) return 0;
     uint32_t node[BFS_ROOMS];
     uint8_t depth[BFS_ROOMS];
-    float pt[BFS_ROOMS][3];
+    float xf[BFS_ROOMS][12];
     unsigned n = 1;
-    node[0] = from_db; depth[0] = 0; memcpy(pt[0], in, 12);
+    node[0] = from_db; depth[0] = 0;
+    static const float id12[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    memcpy(xf[0], id12, sizeof id12);
     for (unsigned k = 0; k < n; ++k) {
         if (node[k] == to_db) {
-            memcpy(out, pt[k], 12);
-            c_from = from_db; c_to = to_db; memcpy(c_in, in, 12); memcpy(c_out, out, 12); c_ok = 1;
+            const float *M = xf[k];
+            for (int i = 0; i < 3; ++i) out[i] = in[0] * M[i] + in[1] * M[3 + i] + in[2] * M[6 + i] + M[9 + i];
+            unsigned slot = (cache[0].ok && cache[0].gm == gm && cache[0].from == from_db && cache[0].to == to_db) ? 0u
+                          : (cache[1].ok && cache[1].gm == gm && cache[1].from == from_db && cache[1].to == to_db) ? 1u
+                          : (cache_rr++ & 1u);
+            cache[slot].gm = gm; cache[slot].from = from_db; cache[slot].to = to_db;
+            cache[slot].frame = last_frame; cache[slot].ok = 1;
+            memcpy(cache[slot].xf, M, sizeof cache[slot].xf);
             return 1;
         }
         if (depth[k] >= BFS_DEPTH) continue;
@@ -655,7 +671,13 @@ static int portal_map(Ctx *c, uint32_t gm, uint32_t from_db, uint32_t to_db, con
             float M[12];
             memcpy(M, c->mem + E + 0x24, sizeof M);
             if (!to || j < n || !finite_vec(M, 12, 1e5f)) continue;
-            for (int i = 0; i < 3; ++i) pt[n][i] = pt[k][0] * M[i] + pt[k][1] * M[3 + i] + pt[k][2] * M[6 + i] + M[9 + i];
+            const float *A = xf[k];
+            float *D = xf[n];
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 3; ++col)
+                    D[r * 3 + col] = A[r * 3 + 0] * M[col] + A[r * 3 + 1] * M[3 + col] + A[r * 3 + 2] * M[6 + col];
+            for (int col = 0; col < 3; ++col)
+                D[9 + col] = A[9] * M[col] + A[10] * M[3 + col] + A[11] * M[6 + col] + M[9 + col];
             node[n] = to; depth[n++] = depth[k] + 1;
         }
     }
@@ -693,12 +715,13 @@ static float aim(Ctx *c, uint32_t ch, float yaw, float pitch, float gain, float 
 static void read_peer(void) {
     uint32_t seq = __atomic_load_n(&box.rx_seq, __ATOMIC_ACQUIRE);
     if (!seq || (seq & 1) || seq == rx_seen) return;
-    CoopBox snapshot = {0};
-    memcpy(&snapshot.rx_session, &box.rx_session, sizeof(CoopBox) - offsetof(CoopBox, rx_session));
+    enum { RX_OFF = offsetof(CoopBox, rx_session), RX_LEN = sizeof(CoopBox) - RX_OFF };
+    uint8_t snap[RX_LEN];
+    memcpy(snap, (const uint8_t *)&box + RX_OFF, RX_LEN);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&box.rx_seq, __ATOMIC_RELAXED) != seq) return;
     rx_seen = seq;
-    rx = snapshot;
+    memcpy((uint8_t *)&rx + RX_OFF, snap, RX_LEN);
 }
 
 static float input_float(Ctx *c, uint32_t input, unsigned slot) {
@@ -727,6 +750,8 @@ static unsigned drain_rx_events(CoopEvent out[COOP_MAX_EVTS]) {
 // included: e2_d3d8 leaves D3DTS_VIEW = I. GM+0x1074 -> +0x30 rot3x3, +0x54 pos, +0x60 room (rea/map/player.md). Returns the
 // camera's room (the frame of the view), or `own` when the camera has none.
 static uint32_t cam_view(Ctx *c, uint32_t gm, uint32_t own) {
+    static float prev_R[9], prev_cp[3];
+    static int prev_ok;
     uint32_t cam = gm ? get(c, gm + 0x1074) : 0, cam_room = own;
     if (!span_ok(c, cam, 0x90)) return cam_room;
     float R[9], cp[3];
@@ -735,16 +760,21 @@ static uint32_t cam_view(Ctx *c, uint32_t gm, uint32_t own) {
     uint32_t cr = get(c, cam + 0x60);
     if (span_ok(c, cr, 16) && get(c, cr + 8)) cam_room = cr;
     if (finite_vec(R, 9, 1.05f) && finite_vec(cp, 3, 1e5f)) {
-        float V[16] = {
-            R[0], R[3], R[6], 0,
-            R[1], R[4], R[7], 0,
-            R[2], R[5], R[8], 0,
-            -(cp[0] * R[0] + cp[1] * R[1] + cp[2] * R[2]),
-            -(cp[0] * R[3] + cp[1] * R[4] + cp[2] * R[5]),
-            -(cp[0] * R[6] + cp[1] * R[7] + cp[2] * R[8]),
-            1.f,
-        };
-        coop_cam_set_view(V);
+        if (!prev_ok || memcmp(R, prev_R, sizeof R) != 0 || memcmp(cp, prev_cp, sizeof cp) != 0) {
+            memcpy(prev_R, R, sizeof R);
+            memcpy(prev_cp, cp, sizeof cp);
+            prev_ok = 1;
+            float V[16] = {
+                R[0], R[3], R[6], 0,
+                R[1], R[4], R[7], 0,
+                R[2], R[5], R[8], 0,
+                -(cp[0] * R[0] + cp[1] * R[1] + cp[2] * R[2]),
+                -(cp[0] * R[3] + cp[1] * R[4] + cp[2] * R[5]),
+                -(cp[0] * R[6] + cp[1] * R[7] + cp[2] * R[8]),
+                1.f,
+            };
+            coop_cam_set_view(V);
+        }
     }
     return cam_room;
 }
@@ -781,11 +811,14 @@ void coop_poll(Ctx *c) {
             hold_release(c, pwh && pwh == player_wrapper ? get(c, pwh + 8) : 0);
         }
         if (hud.valid) hud_publish(0, NULL, 0);
-        if (!c->halt && !c->skipped) {   // Solo: the view for web/hint.js
+        if (!c->halt && !c->skipped) {   // Solo: the view for web/hint.js (at most once per game frame)
             uint32_t m1, f1, fr1; int up1 = 0, ct1 = 0; const char *lv1 = "";
             gamestate_view(&m1, &f1, &up1, &ct1, &lv1, &fr1);
-            uint32_t ms1 = get(c, 0x8a6338 + 0xc8), gm1 = get(c, ms1 + 0x80);
-            if (up1 && span_ok(c, gm1, GM_SPAN)) cam_view(c, gm1, 0);
+            if (fr1 != last_frame) {
+                last_frame = fr1;
+                uint32_t ms1 = get(c, 0x8a6338 + 0xc8), gm1 = get(c, ms1 + 0x80);
+                if (up1 && span_ok(c, gm1, GM_SPAN)) cam_view(c, gm1, 0);
+            }
         }
         // Clean mid-level drop-out back to Solo: restore any client-frozen enemy AI, retarget enemies off P2, and park P2 once.
         if (client_froze_ai || p2 || last_session) {
@@ -1364,8 +1397,13 @@ publish:
             if (raw_room && finite_vec(raw, 3, 1e5f)) {
                 valid = (raw_room == cam_room) ? (memcpy(at, raw, 12), 1)
                       : portal_map(c, gm, get(c, raw_room + 8), get(c, cam_room + 8), raw, at);
-                dist_ok = (raw_room == own) ? (memcpy(at_own, raw, 12), 1)
-                        : portal_map(c, gm, get(c, raw_room + 8), get(c, own + 8), raw, at_own);
+                if (cam_room == own) {
+                    memcpy(at_own, at, 12);
+                    dist_ok = valid;
+                } else {
+                    dist_ok = (raw_room == own) ? (memcpy(at_own, raw, 12), 1)
+                            : portal_map(c, gm, get(c, raw_room + 8), get(c, own + 8), raw, at_own);
+                }
             }
             valid = valid && finite_vec(at, 3, 1e5f);
             dist_ok = dist_ok && finite_vec(at_own, 3, 1e5f);

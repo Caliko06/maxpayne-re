@@ -5,12 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same PR supersedes the running check; main keeps every run.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   contracts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # Both come from the runner's tool cache (0.1 s and 0.2 s); they pin the versions the checks need
+      # (Node 22: global WebSocket in tools/check_coop.mjs).
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -19,11 +26,18 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Repo contracts (opsec, docs, hygiene, coop, pool, telemetry)
-        run: python3 tools/check_contracts.py --only telemetry,assets,editions,coop,pool,publish,hygiene,opsec,docs
-
-      - name: Crash worker tests
-        run: node tools/crash/test_worker.mjs
-
-      - name: Recompiler Python syntax
-        run: python3 -m py_compile tools/recomp/*.py
+      # The checks share no state: run them side by side, print each log in its own group, fail if any fails.
+      - name: Contracts, crash worker tests, recompiler syntax
+        run: |
+          log="$RUNNER_TEMP/checks"; mkdir -p "$log"
+          python3 tools/check_contracts.py --only telemetry,assets,editions,coop,pool,publish,hygiene,opsec,docs > "$log/contracts" 2>&1 & p1=$!
+          node tools/crash/test_worker.mjs > "$log/crash-worker" 2>&1 & p2=$!
+          python3 -m py_compile tools/recomp/*.py > "$log/recomp-syntax" 2>&1 & p3=$!
+          node tools/video_options_test.mjs > "$log/video-options" 2>&1 & p4=$!
+          fail=0
+          for job in contracts:$p1 crash-worker:$p2 recomp-syntax:$p3 video-options:$p4; do
+            name=${job%%:*}; rc=0; wait "${job#*:}" || rc=$?
+            echo "::group::$name (exit $rc)"; cat "$log/$name"; echo "::endgroup::"
+            [ "$rc" -eq 0 ] || { echo "::error::$name failed (exit $rc)"; fail=1; }
+          done
+          exit $fail

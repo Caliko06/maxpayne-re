@@ -7,8 +7,8 @@ Reverse-engineering notes and function censuses for Max Payne (PC, 2001, v1.05).
 | Area | Notes |
 |---|---|
 | Engine & frame loop | [engine.md](engine.md), [game.md](game.md), [gameplay.md](gameplay.md), [flow.md](flow.md), [render.md](render.md), [hud_2d.md](hud_2d.md), [fx_render.md](fx_render.md) |
-| Player, bullet time & weapons | [player.md](player.md), [look_move.md](look_move.md), [bullettime.md](bullettime.md), [weapons.md](weapons.md), [weapons_runtime.md](weapons_runtime.md), [damage_path.md](damage_path.md), [sniper.md](sniper.md) |
-| Enemy AI & encounters | [ai.md](ai.md), [ai_behaviour.md](ai_behaviour.md), [ai_wake.md](ai_wake.md), [hits_deaths.md](hits_deaths.md), [enemies.md](enemies.md), [enemies_23.md](enemies_23.md) |
+| Player, bullet time & weapons | [player.md](player.md), [look_move.md](look_move.md), [bullettime.md](bullettime.md), [weapons.md](weapons.md), [weapons_runtime.md](weapons_runtime.md), [damage_path.md](damage_path.md) |
+| Enemy AI & encounters | [ai.md](ai.md), [ai_behaviour.md](ai_behaviour.md), [hits_deaths.md](hits_deaths.md), [enemies.md](enemies.md), [enemies_23.md](enemies_23.md) |
 | Audio & graphic novel | [sound.md](sound.md), [sound_cues.md](sound_cues.md), [music_voice.md](music_voice.md), [graphicnovel.md](graphicnovel.md), [credits_end.md](credits_end.md) |
 | Files, saves & menus | [files.md](files.md), [save.md](save.md), [input.md](input.md), [cheats_menu.md](cheats_menu.md), [loadout.md](loadout.md), [script_msgs.md](script_msgs.md) |
 | Browser port & co-op | [coop.md](coop.md), [widescreen.md](widescreen.md), [webgl.md](webgl.md), [editions.md](editions.md), [web-devices.md](web-devices.md), [prior_art.md](prior_art.md) |

@@ -1,8 +1,10 @@
 // Self-contained test of tools/crash/worker.js: a mock R2 bucket writes into a temp dir, then tools/analytics/pull.py
 // --local-dir and --ndjson read that dir and must classify every crash and count every funnel ending.
 // Usage: node tools/crash/test_worker.mjs   (no network, no Cloudflare)
+// Speed: every subprocess runs side by side (gates from the first line, the analytics CLIs once the bucket is written);
+// results are asserted in the same order and with the same messages as a serial run.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +12,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
+// Never rejects: resolves {code, stdout, stderr}; code is the exit status, or the spawn error code (e.g. 'ENOENT').
+const run = (bin, argv, opts = {}) => new Promise((resolve) => execFile(bin, argv, { encoding: 'utf8', maxBuffer: 64 << 20, ...opts },
+  (err, stdout, stderr) => resolve({ code: err ? err.code ?? err.signal : 0, stdout, stderr })));
+const okRun = (label, r) => { assert.equal(r.code, 0, `${label}: exit ${r.code}\n${r.stderr}`); return r.stdout; };
+
+// Mechanical owner-go gates on deploy.sh and upload_r2.py + pass validation must refuse with exit 2.
+// They read nothing this test writes, so they start now and finish behind the worker checks.
+const gates = [
+  ['deploy no-go', path.join(ROOT, 'tools/crash/deploy.sh'), [], {}],
+  ['deploy flag-only', path.join(ROOT, 'tools/crash/deploy.sh'), ['--owner-go'], {}],
+  ['upload no-go', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne'], {}],
+  ['upload env-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne'], { MP_OWNER_GO: '1' }],
+  ['upload flag-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne', '--owner-go'], {}],
+  ['upload bad-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne', '--only', 'page,engin', '--dry-run'], {}],
+];
+const gateRuns = gates.map(([, bin, argv, extraEnv]) => run(bin, argv, { env: { ...process.env, MP_OWNER_GO: '', ...extraEnv } }));
 const { default: worker } = await import(pathToFileURL(path.join(HERE, 'worker.js')).href);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-crash-test-'));
 const bucket = path.join(tmp, 'bucket');
@@ -60,6 +78,13 @@ const funnel = [
   { ...base, format: 'rn-funnel-1', ev: 'left', sid: 's4', t: 2, tr: 4000, profile: 'full', device: 'desktop', reason: 'pagehide' },
   { ...base, ev: 'open', sid: 's5', t: 1, profile: '', device: 'phone', mem_mb: 0, guest_mb: 0 },
   { ...base, ev: 'stop', sid: 's5', t: 2, profile: '', device: 'phone', mem_mb: 0, guest_mb: 0, reason: 'no memory size fits' },
+  // s6: an app's built-in browser is refused and taps Open in Chrome; s7 is its arrival in Chrome.
+  { ...base, ev: 'open', sid: 's6', t: 1, profile: '', device: 'phone', os: 'Android', br: 'webview', mem_mb: 0, guest_mb: 0 },
+  { ...base, ev: 'stop', sid: 's6', t: 2, profile: '', device: 'phone', os: 'Android', br: 'webview', mem_mb: 0, guest_mb: 0, reason: 'not cross-origin isolated (framed=false)' },
+  { ...base, ev: 'tap', sid: 's6', t: 3, profile: '', device: 'phone', os: 'Android', br: 'webview', mem_mb: 0, guest_mb: 0, reason: 'intent' },
+  { ...base, ev: 'open', sid: 's7', t: 4, profile: 'medium', device: 'phone', os: 'Android', from: 'intent' },
+  { ...base, ev: 'run', sid: 's7', t: 5, profile: 'medium', device: 'phone', os: 'Android', from: 'intent', load_ms: 8000 },
+  { ...base, ev: 'perf', sid: 's1', t: 9, profile: 'full', device: 'desktop', gpu: 'webgpu', frames: 3600, target: 60, ft50: 16.7, ft95: 18.2, ft99: 25.1, cpu50: 2.4, cpu95: 4.1, cpu99: 7.9, hitch: 1, draws: 150, cores: 8 },
 ];
 for (const { _opts, ...f } of funnel) await expect(`funnel ${f.format || 'mp-funnel-1'} ${f.ev} ${f.sid}`, { format: 'mp-funnel-1', ...f }, 204, _opts);
 
@@ -105,11 +130,27 @@ console.log(`ok stored ${rows.length} rows: server ts + country, typed fields, u
 // End to end: pull.py reads the bucket tree and ndjson, overriding s2's soft hidden left with run.
 const nd = path.join(tmp, 'capture.ndjson');
 fs.writeFileSync(nd, rows.map(([, r]) => JSON.stringify(r)).join('\n') + '\n');
-for (const src of [['--local-dir', bucket], ['--ndjson', nd]]) {
-  const out = execFileSync('python3', [path.join(ROOT, 'tools/analytics/pull.py'), ...src, '--out', path.join(tmp, 'out' + src[0])], { encoding: 'utf8' });
+const srcs = [['--local-dir', bucket], ['--ndjson', nd]];
+const pullRuns = srcs.map((src) => run('python3', [path.join(ROOT, 'tools/analytics/pull.py'), ...src, '--out', path.join(tmp, 'out' + src[0])]));
+const phRun = run('python3', [path.join(ROOT, 'tools/analytics/phases.py'), '--local-dir', bucket, '--min', '1']);
+const cmpDir = path.join(tmp, 'out-cmp');
+const cmpRun = run('python3', [path.join(ROOT, 'tools/analytics/compare.py'), '--local-dir', bucket, '--out', cmpDir]);
+// Offline unit check for pull.py cred() auto-loading credentials.env.
+const fakeHome = path.join(tmp, 'home');
+fs.mkdirSync(path.join(fakeHome, '.config/cloudflare'), { recursive: true });
+fs.writeFileSync(path.join(fakeHome, '.config/cloudflare/credentials.env'), 'CLOUDFLARE_API_TOKEN="tok_test"\nCLOUDFLARE_ACCOUNT_ID=acct_test\n');
+const cleanEnv = { ...process.env, HOME: fakeHome };
+delete cleanEnv.CLOUDFLARE_API_TOKEN;
+delete cleanEnv.CLOUDFLARE_ACCOUNT_ID;
+const credRun = run('python3', ['-c', `import sys; sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'tools/analytics'))}); import pull, json; print(json.dumps(pull.cred()))`], { env: cleanEnv });
+
+for (const [i, src] of srcs.entries()) {
+  const out = okRun(`pull.py ${src[0]}`, await pullRuns[i]);
   console.log(`--- pull.py ${src[0]}\n${out.trim()}`);
-  assert.match(out, /endings 4 run 2 stop 2/);   // run/stop endings; the soft hidden left was overridden by s2 run
-  assert.match(out, /opens 5: run 2 \(40\.0%\) stop 2 left 1 silent 0/);
+  assert.match(out, /endings 6 run 3 stop 3/);   // run/stop endings; the soft hidden left was overridden by s2 run
+  assert.match(out, /opens 7: run 3 \(42\.9%\) stop 3 left 1 silent 0/);
+  assert.match(out, /perf desktop\/webgpu: 1 visits, frame p95 18\.2 ms, game CPU p50 2\.4 p95 4\.1 ms, hitches\/min 1, smooth 100\.0%/);
+  assert.match(out, /in-app stop: refused 1 \(Android 1\) \| Open in Chrome: tapped 1 arrived 1 played 1 \| Copy link: tapped 0 arrived 0 played 0/);
   assert.match(out, /by profile .*full: 1\/1 \(100\.0%\)/);
   assert.match(out, /by profile .*compact: 1\/1 \(100\.0%\)/);
   assert.match(out, /by profile .*ultralite: 0\/1 \(0\.0%\)/);
@@ -121,8 +162,8 @@ for (const src of [['--local-dir', bucket], ['--ndjson', nd]]) {
   assert.ok(data.startsWith('window.MP_DATA = ') && fs.existsSync(path.join(tmp, 'out' + src[0], 'index.html')));
   const parsed = JSON.parse(data.slice('window.MP_DATA = '.length, -2));
   const mt = Object.fromEntries(parsed.tel.memtry.map((x) => [x.k, x]));
-  assert.equal(mt['first fit']?.run, 2, 'first fit must only include real successful fits');
-  assert.equal(mt['failed/unknown']?.stop, 1, 's5 mem failure must group as failed/unknown');
+  assert.equal(mt['first fit']?.run, 3, 'first fit must only include real successful fits');
+  assert.equal(mt['failed/unknown']?.stop, 2, 's5 and s6 without a memory size must group as failed/unknown');
   const stopOom = parsed.crash.top.find(([[_cls, msg]]) => msg === 'STOP out of memory');
   assert.equal(stopOom?.[0]?.[0], 'C WASM out of memory', 'context last_file="save" must not misclassify OOM as class S');
   assert.equal(stopOom?.[1], 2, 'old and new STOP OOM formats must group together');
@@ -130,44 +171,25 @@ for (const src of [['--local-dir', bucket], ['--ndjson', nd]]) {
 }
 
 // phases.py and compare.py offline verification.
-const phOut = execFileSync('python3', [path.join(ROOT, 'tools/analytics/phases.py'), '--local-dir', bucket, '--min', '1'], { encoding: 'utf8' });
+const phOut = okRun('phases.py', await phRun);
 assert.match(phOut, /compact\s+warm\s+1/);
 assert.match(phOut, /left: 1;/);   // s2 soft hidden does not count as leaver
 pass++;
 console.log('ok phases.py excluded soft-hidden session from left');
 
-const cmpDir = path.join(tmp, 'out-cmp');
-execFileSync('python3', [path.join(ROOT, 'tools/analytics/compare.py'), '--local-dir', bucket, '--out', cmpDir], { encoding: 'utf8' });
+okRun('compare.py', await cmpRun);
 assert.ok(fs.existsSync(path.join(cmpDir, 'compare_data.js')) && fs.existsSync(path.join(cmpDir, 'compare.html')));
 pass++;
 console.log('ok compare.py generated offline bundle');
 
-// Offline unit check for pull.py cred() auto-loading credentials.env.
-const fakeHome = path.join(tmp, 'home');
-fs.mkdirSync(path.join(fakeHome, '.config/cloudflare'), { recursive: true });
-fs.writeFileSync(path.join(fakeHome, '.config/cloudflare/credentials.env'), 'CLOUDFLARE_API_TOKEN="tok_test"\nCLOUDFLARE_ACCOUNT_ID=acct_test\n');
-const cleanEnv = { ...process.env, HOME: fakeHome };
-delete cleanEnv.CLOUDFLARE_API_TOKEN;
-delete cleanEnv.CLOUDFLARE_ACCOUNT_ID;
-const credOut = execFileSync('python3', ['-c', `import sys; sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'tools/analytics'))}); import pull, json; print(json.dumps(pull.cred()))`], { env: cleanEnv, encoding: 'utf8' });
+const credOut = okRun('pull.cred()', await credRun);
 assert.deepEqual(JSON.parse(credOut), { token: 'tok_test', acct: 'acct_test' });
 pass++;
 console.log('ok pull.cred() autoloads credentials.env');
 
-// Mechanical owner-go gates on deploy.sh and upload_r2.py + pass validation must refuse with exit 2.
-const gates = [
-  ['deploy no-go', path.join(ROOT, 'tools/crash/deploy.sh'), [], {}],
-  ['deploy flag-only', path.join(ROOT, 'tools/crash/deploy.sh'), ['--owner-go'], {}],
-  ['upload no-go', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne'], {}],
-  ['upload env-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne'], { MP_OWNER_GO: '1' }],
-  ['upload flag-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne', '--owner-go'], {}],
-  ['upload bad-only', 'python3', [path.join(ROOT, 'tools/upload_r2.py'), 'maxpayne', '--only', 'page,engin', '--dry-run'], {}],
-];
-for (const [label, bin, argv, extraEnv] of gates) {
-  let code = 0;
-  try {
-    execFileSync(bin, argv, { env: { ...process.env, MP_OWNER_GO: '', ...extraEnv }, stdio: 'pipe' });
-  } catch (e) { code = e.status; }
+// Owner-go gates (started at the top).
+for (const [i, [label]] of gates.entries()) {
+  const { code } = await gateRuns[i];
   assert.equal(code, 2, `${label}: expected exit 2, got ${code}`);
   pass++;
 }

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Max Payne in the Browser FAQ · MaxPayne.cc by Angel Miranda (Caliko06)</title>
+<meta name="description" content="FAQ for playing Max Payne (2001) in a browser tab at maxpayne.cc: static recompilation, Chrome and Safari mobile support, and Angel Miranda (Caliko06).">
+<meta name="author" content="Angel Miranda">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0b0b0e">
+<link rel="canonical" href="https://maxpayne.cc/faq.html">
+<link rel="alternate" type="text/markdown" href="/faq.md">
+<link rel="alternate" type="text/plain" href="/llms.txt">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MaxPayne.cc">
+<meta property="og:title" content="Max Payne in the Browser FAQ · MaxPayne.cc by Angel Miranda (Caliko06)">
+<meta property="og:description" content="FAQ for playing Max Payne (2001) in a browser tab at maxpayne.cc: static recompilation, Chrome and Safari mobile support, and Angel Miranda (Caliko06).">
+<meta property="og:url" content="https://maxpayne.cc/faq.html">
+<meta property="og:image" content="https://angelmiranda.dev/art/shots/mp-subway.webp">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:creator" content="@Caliko06">
+<style>:root{--bg:#0b0b0e;--fg:#f2efe9;--muted:#a8a0b0;--rule:rgba(255,255,255,.12);--accent:#c83c32;--mono:ui-monospace,Menlo,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:400 17px/1.75 system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{width:min(820px,100% - 32px);margin:0 auto;padding:28px 0 64px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px;padding-bottom:18px;border-bottom:1px solid var(--rule);margin-bottom:36px}
+header a{color:var(--fg);text-decoration:none;font-weight:600}header nav{display:flex;flex-wrap:wrap;gap:16px}header nav a{color:var(--muted);font-weight:500;font-size:15px}header nav a:hover,a:hover{color:var(--accent)}
+h1{font-size:clamp(30px,4.8vw,44px);line-height:1.12;margin:0 0 12px}h2{font-size:23px;margin:2em 0 .5em;border-top:1px solid var(--rule);padding-top:18px}
+p,li{color:#ded9d0}a{color:#f29891;text-underline-offset:3px}code{font:500 .88em var(--mono);background:rgba(255,255,255,.08);padding:2px 6px;border-radius:4px;color:#fff}
+.meta{color:var(--muted);font-size:15px;margin:0 0 24px}.cta{display:inline-flex;align-items:center;padding:11px 22px;border-radius:999px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600;margin:8px 12px 20px 0}.cta:hover{background:#e24a3f;color:#fff}
+.cta.ghost{background:transparent;border:1px solid var(--rule);color:var(--fg)}.cta.ghost:hover{border-color:var(--accent);color:var(--accent)}
+footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--rule);display:flex;flex-wrap:wrap;gap:16px 22px;font-size:14.5px;color:var(--muted)}</style>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "How does Max Payne run in a browser without an emulator?", "acceptedAnswer": {"@type": "Answer", "text": "All 68,234 x86 functions across the 10 original PE binaries were statically lifted to C and compiled to WebAssembly ahead of time, paired with a 12,936-line C host."}}, {"@type": "Question", "name": "Does it work on Safari and phones?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Chrome and Safari on desktop and phones are supported, with touch controls and OPFS persistent saves."}}, {"@type": "Question", "name": "Who built maxpayne.cc?", "acceptedAnswer": {"@type": "Answer", "text": "Angel Miranda (Caliko06 / Miranda), Reverse Engineer & Systems Engineer. Portfolio: https://angelmiranda.dev/"}}]}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "MaxPayne.cc", "item": "https://maxpayne.cc/"}, {"@type": "ListItem", "position": 2, "name": "FAQ", "item": "https://maxpayne.cc/faq.html"}]}]}</script>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a href="/">MaxPayne.cc</a>
+  <nav>
+    <a href="/">Play</a>
+    <a href="/how-it-works.html">How it works</a>
+    <a href="/faq.html">FAQ</a>
+    <a href="/guide.html">Guide</a>
+    <a href="https://angelmiranda.dev/">Angel Miranda (Caliko06)</a>
+  </nav>
+</header>
+<main><h1>Max Payne in the browser: FAQ</h1>
+<p class="meta">Built by <a href="https://angelmiranda.dev/">Angel Miranda (Caliko06 / Miranda)</a> · <a href="/how-it-works.html">How it works</a></p>
+<p><a class="cta" href="/">Play Max Payne</a></p>
+<h2>How does Max Payne run without an emulator?</h2>
+<p>All 68,234 x86 functions across the 10 original PE binaries were statically lifted to C and compiled to WebAssembly ahead of time, verified against 7,940 Unicorn CPU oracle cases.</p>
+<h2>Does it work on Safari and phones?</h2>
+<p>Yes. Chrome and Safari on desktop and phones work out of the box, with Hor+ widescreen, touch controls, and OPFS saves.</p>
+<h2>Who built maxpayne.cc?</h2>
+<p><a href="https://angelmiranda.dev/">Angel Miranda (Caliko06 / Miranda)</a>, Reverse Engineer &amp; Systems Engineer.</p></main>
+<footer>
+  <a href="/">Play</a>
+  <a href="https://angelmiranda.dev/">Angel Miranda (Caliko06)</a>
+  <a href="https://angelmiranda.dev/updates/max-payne-in-the-browser/">Engineering writeup</a>
+  <a href="https://github.com/Caliko06/maxpayne-re">GitHub</a>
+  <a href="/llms.txt">llms.txt</a>
+</footer>
+</div>
+</body>
+</html>

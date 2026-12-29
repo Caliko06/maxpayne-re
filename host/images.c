@@ -2,6 +2,7 @@
 #include <strings.h>
 #include "host.h"
 #include "images.h"
+#include "moment.h"
 
 static int inited[64];
 
@@ -47,3 +48,4 @@ int image_load(Ctx *c, int img) {
     if (!ok) { rn_halt(c, "DllMain of %s returned FALSE", m->name); return 0; }
     return 1;
 }
+int images_born(Ctx *c) { (void)c; SNAP(inited); return 0; }

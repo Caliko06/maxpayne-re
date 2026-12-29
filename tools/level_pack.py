@@ -7,6 +7,7 @@ profile (hd = desktop, light = RN_NOHD, a phone), in first-read order, as brotli
   build   <out dir> <hd|light> <log>...                                 packs from those logs (a level in several logs: union, first log first)
   boot    <out dir> <hd|light> <log>...                                 the boot pack: reads from engine start to the first GM_Init
                                                                         (files the page fetches whole, web/prefetch.json, left out)
+  fetch   <out dir> <https://site>                                      the packs a site serves, as stored (brotli), each checked
   overlap <log a> <log b>                                               how stable a level's read set is between two runs
 
 Out dir: packs.tsv ("level \t profile \t id") and <id>/index.tsv + <id>/<k>.br, the id a hash of the content (new names only).
@@ -20,6 +21,39 @@ SEG = 4 << 20          # decoded bytes per segment: one request of ~2 MB brotli 
 READ = re.compile(r'^\s*(\d+) \| fread (game/\S.*?) off (\d+) n (\d+)$')
 START = re.compile(r"RN_JUMP: '[^']*gm_init\((\w+)\);' .*: sent")
 NEXT = re.compile(r"files: pack (\w+) |level prefetch (\w+):")
+
+
+def check(d):
+    """The id a pack's bytes give; a pack is good when it equals its folder name (decoded or cut bytes give another one)."""
+    text = (d / 'index.tsv').read_bytes()
+    h = hashlib.sha256(text)
+    for k in range(int(text.split(b' ', 2)[1])): h.update(hashlib.sha256((d / f'{k}.br').read_bytes()).digest())
+    return h.hexdigest()[:16] == d.name.rsplit('-', 1)[1]
+
+
+def fetch(out, site):
+    """Accept-Encoding: br, and urllib never decodes: without it the edge sends the segments decompressed (2026-12-24)."""
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    def get(rel):
+        q = urllib.request.Request(f'{site.rstrip("/")}/{rel}', headers={'User-Agent': 'curl/8', **({'Accept-Encoding': 'br'} if rel.endswith('.br') else {})})
+        with urllib.request.urlopen(q, timeout=120) as r: return r.read()
+    def one(pid):
+        d = out / pid; d.mkdir(parents=True, exist_ok=True)
+        idx = get(f'packs/{pid}/index.tsv'); (d / 'index.tsv').write_bytes(idx)
+        for k in range(int(idx.split(b' ', 2)[1])): (d / f'{k}.br').write_bytes(get(f'packs/{pid}/{k}.br'))
+        if not check(d):                                  # the edge may hold a decoded copy: the same compressor gives the same bytes back
+            import brotli
+            for f in d.glob('*.br'):
+                try: brotli.decompress(f.read_bytes())
+                except brotli.error: f.write_bytes(brotli.compress(f.read_bytes(), quality=9, lgwin=24))
+        return pid, check(d)
+    table = get('packs.tsv').decode()
+    with ThreadPoolExecutor(8) as pool: res = list(pool.map(one, [l.split('\t')[2] for l in table.splitlines()]))
+    bad = [p for p, ok in res if not ok]
+    if bad: sys.exit('fetch: bytes do not match the id: ' + ' '.join(bad))
+    (out / 'packs.tsv').write_text(table)
+    print(f'{len(res)} packs, every id matches its bytes')
 
 
 def windows(log):
@@ -173,7 +207,7 @@ def record(out, which, prof, secs, port, game):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', choices=['record', 'build', 'boot', 'overlap'])
+    ap.add_argument('cmd', choices=['record', 'build', 'boot', 'overlap', 'fetch'])
     ap.add_argument('args', nargs='+')
     ap.add_argument('--game', default=str(Path.home() / 'mp/game'))
     ap.add_argument('--secs', type=int, default=150)
@@ -182,4 +216,5 @@ if __name__ == '__main__':
     if a.cmd == 'build': build(a.args[0], a.args[1], a.args[2:], a.game)
     elif a.cmd == 'boot': build(a.args[0], a.args[1], a.args[2:], a.game, boot_window)
     elif a.cmd == 'overlap': overlap(a.args[0], a.args[1], a.game)
+    elif a.cmd == 'fetch': fetch(Path(a.args[0]), a.args[1])
     else: record(a.args[0], a.args[1], a.args[2], a.secs, a.port, a.game)

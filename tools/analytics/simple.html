@@ -62,6 +62,9 @@ ${W ? `<section class="panel"><h2>Visits</h2><p class="sub">${fmt(visits)} visit
   <div class="cols"><div>${bars(W.countryName.slice(0, 6).map((r) => [r.k, r.visits]), visits)}</div><div>${bars(W.deviceType.map((r) => [r.k, r.visits]), visits)}</div></div></section>` : ''}
 <section class="panel"><h2>Why it fails</h2><p class="sub">${fmt(C.total)} crash reports by class (tools/analytics/pull.py klass).</p>
   <div class="fails">${C.cls.map((c) => `<div class="fail"><div class="num">${fmt(c.n)}<small>${fmt(per(c.n, C.total))}%</small></div><strong>${esc(c.k.slice(2))}</strong></div>`).join('') || '<p>No crash reports.</p>'}</div></section>
+<section class="panel"><h2>Ways out of the in-app browser stop</h2><p class="sub">${fmt(T.button.refused)} page loads refused (${fmt(T.button.android)} on Android, the only ones offered Open in Chrome). A copied link also counts when someone else opens it.</p><div class="tw"><table>
+  <tr><th>button</th><th>tapped</th><th>arrived</th><th>reached play</th></tr>
+  ${[['Open in Chrome', T.button.intent], ['Copy link', T.button.copy]].map(([n, b]) => `<tr><td>${n}</td><td>${fmt(b.tap)}</td><td>${fmt(b.open)}</td><td>${fmt(b.run)}</td></tr>`).join('')}</table></div></section>
 <section class="cols">${Object.entries(T.dims).map(([k, rows]) => dimPanel(k, rows)).join('')}</section>
 <section class="panel"><h2>Where load time goes</h2><p class="sub">p50 over runs, ms</p><div class="tw"><table>
   <tr><th>load</th><th>wasm cold</th><th>wasm warm</th><th>images</th><th>ff</th><th>fe</th></tr>

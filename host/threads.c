@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <time.h>
 #include "host.h"
+#include "moment.h"
 
 #define PROCESS_ID 0x8
 #define WAIT_TIMEOUT 0x102u
@@ -26,49 +27,109 @@ static Thread *threads[64];
 static int nthreads;
 
 static pthread_mutex_t gm = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gcv = PTHREAD_COND_INITIALIZER;   // GIL turn changed
 static pthread_cond_t scv = PTHREAD_COND_INITIALIZER;   // some object changed state
 static unsigned long next_ticket, serving, gen;
 
+// Per-thread FIFO GIL waiter (Mafia II M2-GIL-HERD-01): signals only the head waiter instead of broadcast thundering herd.
+typedef struct GilWaiter {
+    pthread_cond_t *cv;
+    int granted;
+    struct GilWaiter *next;
+} GilWaiter;
+static GilWaiter *gil_head, *gil_tail;
+static int gil_held;
+static __thread pthread_cond_t tls_cv;
+static __thread int tls_cv_init;
+static pthread_cond_t *my_cv(void) {
+    if (!tls_cv_init) { pthread_cond_init(&tls_cv, NULL); tls_cv_init = 1; }
+    return &tls_cv;
+}
+static void gil_hand_off(void) {
+    serving++;
+    if (gil_head) {
+        GilWaiter *w = gil_head;
+        gil_head = w->next;
+        if (!gil_head) gil_tail = NULL;
+        w->granted = 1;
+        pthread_cond_signal(w->cv);
+    } else {
+        gil_held = 0;
+    }
+}
+
 static uint64_t slice_start, hold_start;
 static __thread int is_main;
+double rn_bp[BP_N];
+static int bp_cur; static uint64_t bp_t;
+int bp_in(int b) {
+    if (!is_main) return -1;
+    uint64_t t = now_us(); int p = bp_cur;
+    if (bp_t) rn_bp[p] += (double)(t - bp_t) / 1000;
+    bp_t = t; bp_cur = b;
+    return p;
+}
+void bp_out(int p) { if (p >= 0) bp_in(p); }
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE uint32_t rn_bootprof_addr(void) { return (uint32_t)(uintptr_t)rn_bp; }
+#endif
 int rn_gil_off;
 static __thread Thread *self;           // this guest thread (NULL: the main thread)
 // A suspended thread (SuspendThread) runs no guest code: when its GIL turn comes it hands the turn on and waits
 // until ResumeThread brings its count to 0. Only the GIL holder runs guest code, so it stops between APIs.
 void gil_acquire(void) {
     if (rn_gil_off) return;
-    uint64_t t0 = now_us();
     pthread_mutex_lock(&gm);
+    int contended = gil_held || (self && self->suspended);
+    uint64_t t0 = contended ? now_us() : 0;
     for (;;) {
-        unsigned long t = next_ticket++;
-        while (t != serving) pthread_cond_wait(&gcv, &gm);
+        next_ticket++;
+        if (!gil_held) {
+            gil_held = 1;
+        } else {
+            GilWaiter w = {my_cv(), 0, NULL};
+            if (gil_tail) gil_tail->next = &w; else gil_head = &w;
+            gil_tail = &w;
+            while (!w.granted) pthread_cond_wait(w.cv, &gm);
+        }
         if (!self || !self->suspended) break;
-        serving++;
-        pthread_cond_broadcast(&gcv);
+        gil_hand_off();
         while (self->suspended) pthread_cond_wait(&scv, &gm);
     }
+    int has_waiter = gil_head != NULL;
     pthread_mutex_unlock(&gm);
-    slice_start = hold_start = now_us();
-    *(is_main ? &rn_telem.gil_main_ms : &rn_telem.gil_other_ms) += (double)(slice_start - t0) / 1000;
+    if (contended || has_waiter) {
+        uint64_t t1 = now_us();
+        slice_start = hold_start = t1;
+        if (contended) *(is_main ? &rn_telem.gil_main_ms : &rn_telem.gil_other_ms) += (double)(t1 - t0) / 1000.0;
+    } else {
+        slice_start = hold_start = 0;
+    }
 }
 // Windows preempts a thread when its quantum (about 20 ms on XP) ends. A guest that polls for work
 // done by another thread relies on it. The GIL holder gives its turn away at the next API call
 // once it has run a quantum (since it got the GIL) while another thread waits for the GIL.
-// This runs at every API call (thousands per frame): with no waiter it reads no clock (a clock read
-// is a call out to JS on the web), and with one it reads the clock every 16th call.
+// Zero clock calls when uncontended; when a waiter exists, polls every 256th API call (Mafia II threads.c).
 #define QUANTUM_US 20000
 static unsigned slice_calls;
 void gil_slice(void) {
+#ifdef RN_LITE
+    rn_co_slice();     // host/coro.c: the quantum preemption of the lite build (no GIL: one coroutine runs at a time)
+    return;
+#endif
     if (rn_gil_off) return;
-    if (__atomic_load_n(&next_ticket, __ATOMIC_RELAXED) == __atomic_load_n(&serving, __ATOMIC_RELAXED) + 1) return;
-    if (++slice_calls & 15 || now_us() - slice_start < QUANTUM_US) return;
+    if (!__atomic_load_n(&gil_head, __ATOMIC_RELAXED)) return;
+    if (++slice_calls & 255) return;
+    uint64_t now = now_us();
+    if (!slice_start) { slice_start = hold_start = now; return; }
+    if (now - slice_start < QUANTUM_US) return;
     gil_release();
     gil_acquire();
 }
 void rn_spin(void) { gil_release(); sched_yield(); gil_acquire(); }
 static void count_hold(void) {
-    double held = (double)(now_us() - hold_start) / 1000, *m = is_main ? &rn_telem.hold_main_max_ms : &rn_telem.hold_other_max_ms;
+    if (!hold_start) return;
+    double held = (double)(now_us() - hold_start) / 1000.0, *m = is_main ? &rn_telem.hold_main_max_ms : &rn_telem.hold_other_max_ms;
     if (held > *m) *m = held;
     // RN_HOLD=<ms>: who ended a long main-thread hold, and how many API calls it spanned with a waiter queued (debug)
     static int hold_log = -1;
@@ -83,8 +144,7 @@ void gil_release(void) {
     if (rn_gil_off) return;
     count_hold();
     pthread_mutex_lock(&gm);
-    serving++;
-    pthread_cond_broadcast(&gcv);
+    gil_hand_off();
     pthread_mutex_unlock(&gm);
 }
 static void notify(void) {
@@ -99,8 +159,7 @@ static void wait_change(uint64_t deadline) {
     count_hold();
     pthread_mutex_lock(&gm);
     unsigned long g = gen;
-    serving++;
-    pthread_cond_broadcast(&gcv);
+    gil_hand_off();
     while (gen == g) {
         uint64_t now = now_us();
         if (deadline && now >= deadline) break;
@@ -111,8 +170,10 @@ static void wait_change(uint64_t deadline) {
         ts.tv_sec += ns / 1000000000ull;
         ts.tv_nsec = ns % 1000000000ull;
         pthread_cond_timedwait(&scv, &gm, &ts);
+        win32_clock_sync();
     }
     pthread_mutex_unlock(&gm);
+    win32_clock_sync();
     if (is_main) rn_telem.idle_main_ms += (double)(now_us() - t0) / 1000;   // before the GIL is back: this thread's field
     gil_acquire();
 }
@@ -132,6 +193,9 @@ static void teb_init(Ctx *c, uint32_t teb, uint32_t lo, uint32_t hi, uint32_t id
 }
 
 void threads_init(Ctx *c) {
+#ifdef RN_LITE
+    rn_gil_off = 1;    // host/coro.c runs one coroutine at a time: the GIL has nothing to guard
+#endif
     teb_init(c, TEB_ADDR, STACK_LO, STACK_HI, 0xc);
     is_main = 1;
     gil_acquire();
@@ -200,7 +264,7 @@ static void *run_timer(void *arg) {
 static void start_fn(Thread *t, void *(*fn)(void *)) {
     pthread_attr_t a;
     pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, getenv("RN_LOWMEM") ? (4u << 20) : (16u << 20));   // lifted guest calls are host calls; 4 MB on phone 640 MB profile
+    pthread_attr_setstacksize(&a, getenv("RN_COMPACT") ? (2u << 20) : getenv("RN_LOWMEM") ? (4u << 20) : (16u << 20));   // lifted guest calls are host calls; 2 MB compact, 4 MB lowmem
     t->state = T_RUNNING;
     rn_threads_live(1, t->is_timer ? "timer" : "guest");     // before: a short thread may end before pthread_create returns
     int err = pthread_create(&t->pt, &a, fn, t);
@@ -249,8 +313,10 @@ static Thread *new_thread(Ctx *c, uint32_t size) {
             if (!cand->is_timer && cand->state == T_DONE && cand->refs == 0) { t = cand; break; }
         }
         if (t) {
+            uint32_t old_stack = t->stack_base;
             uint32_t stack = virtual_reserve(c, reserve);
             if (!stack) { set_error(c, 8); return NULL; }
+            if (old_stack) virtual_free(old_stack);
             uint32_t teb = t->teb;
             memset(t, 0, sizeof *t);
             t->stack_base = stack; t->stack_size = reserve; t->teb = teb;
@@ -442,6 +508,7 @@ static uint32_t Sleep_(Ctx *c) {
     gil_release();
     if (ms) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); }
     else sched_yield();
+    win32_clock_sync();
     if (is_main) rn_telem.idle_main_ms += (double)(now_us() - t0) / 1000;
     gil_acquire();
     (void)c;
@@ -531,6 +598,121 @@ static uint32_t LeaveCriticalSection_(Ctx *c) {
     return 0;
 }
 static uint32_t DeleteCriticalSection_(Ctx *c) { (void)c; return 0; }
+
+// ---- moment (host/moment.c) ------------------------------------------------------------------
+// The other guest threads stand in a host call (the caller holds the GIL). Their wasm frames cannot go back, so a restore
+// asks each running one to stand at the same call with the same stack as at the save.
+typedef struct { Thread t; uint32_t *stack, words; } MomThread;
+static MomThread mom_t[64];
+static int mom_n;
+static uint32_t mom_next_tid, mom_next_timer;
+int threads_moment(Ctx *c, int op) {
+    if (op == MOM_CHECK_SAVE) {
+        for (int k = 0; k < nthreads; k++) if (threads[k]->state == T_NEW) return MOM_THREAD;
+        return 0;
+    }
+    if (op == MOM_SAVE) {
+        for (int k = 0; k < mom_n; k++) { free(mom_t[k].stack); mom_t[k].stack = NULL; }
+        mom_n = nthreads; mom_next_tid = next_tid; mom_next_timer = next_timer_id;
+        for (int k = 0; k < nthreads; k++) {
+            MomThread *m = &mom_t[k]; Thread *t = threads[k];
+            m->t = *t; m->words = 0;
+            if (t->state != T_RUNNING) continue;
+            uint32_t esp = t->ctx.r[ESP], top = t->stack_base + t->stack_size;
+            m->words = (top - esp) / 4;
+            m->stack = malloc(4 * m->words + 4);
+            if (m->stack) memcpy(m->stack, G(esp), 4 * m->words); else m->words = 0;
+            rn_log("moment: thread %x start %08x timer %d esp %08x ret %08x, %u stack words", t->id, t->start, t->is_timer, esp, ld(c, esp, 4), m->words);
+        }
+    }
+    if (op == MOM_CHECK) {
+        for (int k = 0; k < nthreads; k++) {
+            Thread *t = threads[k];
+            if (k >= mom_n) { if (t->state == T_RUNNING || t->state == T_NEW) return MOM_THREAD; continue; }
+            MomThread *m = &mom_t[k];
+            if (m->t.state == T_RUNNING && t->state != T_RUNNING) return MOM_THREAD_GONE;
+            if (m->t.state != T_RUNNING && t->state == T_RUNNING) return MOM_THREAD;
+            if (t->state != T_RUNNING) continue;
+            if (t->start != m->t.start || t->id != m->t.id) return MOM_THREAD_GONE;
+            static unsigned said;
+            if (t->ctx.r[ESP] != m->t.ctx.r[ESP]) { if (said++ < 20) rn_log("moment: thread %x esp %08x, saved %08x", t->id, t->ctx.r[ESP], m->t.ctx.r[ESP]); return MOM_THREAD; }
+            for (uint32_t w = 0; w < m->words; w++) {
+                uint32_t now = ld(c, t->ctx.r[ESP] + 4 * w, 4);
+                if (now != m->stack[w]) { if (said++ < 20) rn_log("moment: thread %x stack +%x: saved %08x now %08x", t->id, 4 * w, m->stack[w], now); return MOM_THREAD; }
+            }
+        }
+    }
+    if (op == MOM_RESTORE) {
+        for (int k = 0; k < mom_n; k++) {
+            pthread_t pt = threads[k]->pt; int state = threads[k]->state; uint8_t *mem = threads[k]->ctx.mem;
+            *threads[k] = mom_t[k].t;
+            threads[k]->pt = pt; threads[k]->state = state; threads[k]->ctx.mem = mem;
+        }
+        // Threads made since: ended or parked. A parked one keeps its host thread, so its entry stays with a new stack.
+        int n = mom_n;
+        for (int k = mom_n; k < nthreads; k++) {
+            Thread *t = threads[k];
+            if (t->state == T_DONE) continue;                        // its host thread has ended: the entry goes
+            t->stack_base = virtual_reserve(c, t->stack_size); t->teb = guest_alloc(0x1000);
+            teb_init(&t->ctx, t->teb, t->stack_base, t->stack_base + t->stack_size, t->id);
+            t->stack_top = t->stack_base + t->stack_size - 16;
+            threads[n++] = t;
+        }
+        nthreads = n;
+        if (next_tid < mom_next_tid) next_tid = mom_next_tid;
+        if (next_timer_id < mom_next_timer) next_timer_id = mom_next_timer;
+    }
+    return 0;
+}
+
+// The other guest threads in another process: their wasm frames do not exist there. The game has one in play, the sound tick
+// (sndmfc 0x10303360: for (;;) { wait on the stop event for the tick; 0x10302d70 }), so it enters that procedure again on its own stack,
+// at the depth it was called at. Any other running thread: no save (MOM_THREAD).
+void threads_main(void) {
+#ifdef RN_LITE
+    rn_gil_off = 1;
+#endif
+    is_main = 1; gil_acquire();
+}
+#define SND_RET 0x1030338bu
+#define SND_PROC 0x10303360u
+int thread_index(Thread *t) { for (int k = 0; t && k < nthreads; k++) if (threads[k] == t) return k; return -1; }
+Thread *thread_at(int k) { return k >= 0 && k < nthreads ? threads[k] : NULL; }
+int threads_born(Ctx *c) {
+    int n = nthreads;
+    SNAP(n); SNAP(next_tid); SNAP(next_timer_id); SNAP(named);
+    for (int k = 0; k < n; k++) {
+        if (!rn_born_load && (threads[k]->state == T_NEW || (threads[k]->state == T_RUNNING && !threads[k]->is_timer && ld(c, threads[k]->ctx.r[ESP], 4) != SND_RET))) {
+            rn_log("born: thread %x is in another place (start %08x, ret %08x)", threads[k]->id, threads[k]->start, ld(c, threads[k]->ctx.r[ESP], 4));
+            return MOM_THREAD;
+        }
+        if (rn_born_load && !(threads[k] = calloc(1, sizeof(Thread)))) return MOM_MEMORY;
+        Thread *t = threads[k];
+        SNAP(*t);
+        if (!rn_born_load) continue;
+        nthreads = k + 1;
+        t->ctx.mem = c->mem; t->ctx.mb = c->mb;
+        if (t->state == T_PARKED) { t->state = T_DONE; t->is_timer = 0; t->refs = 0; }     // its host thread is gone: the entry serves the next one
+    }
+    return 0;
+}
+static void *run_born(void *arg) {
+    Thread *t = arg;
+    self = t;
+    gil_acquire();
+    Ctx *c = &t->ctx;
+    c->r[ESP] += 4 + 8 + 4 + 4;                 // the wait's return address and arguments, esi, and the return address of the procedure
+    call_guest(c, SND_PROC, 0, NULL);
+    if (c->halt) rn_stop(c);
+    t->state = T_DONE;
+    notify();
+    gil_release();
+    return NULL;
+}
+void threads_go(Ctx *c) {
+    (void)c;
+    for (int k = 0; k < nthreads; k++) if (threads[k]->state == T_RUNNING) start_fn(threads[k], threads[k]->is_timer ? run_timer : run_born);
+}
 
 #define T(name, n) {"kernel32.dll", #name, n, name##_}
 const Api thread_apis[] = {

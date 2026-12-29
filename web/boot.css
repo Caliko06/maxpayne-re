@@ -1,0 +1,122 @@
+/* The first paint: the tokens, the loading page (#boot), the join gate and the kept world's gate (#borngate). A package carries this file inside index.html
+   (tools/build_public.py), so a slow line shows them with the page itself, one round trip before any style or script. No url() here. */
+:root {
+  --u: clamp(12px, min(1.05vw, 2.05vh), 22px);
+  --font: "Barlow Condensed", "Arial Narrow", sans-serif-condensed, sans-serif;   /* web/fonts, OFL */
+  --rest: #a3a8ae; --on: #f3efe6; --red: #b52a21; --paper2: #e9e4d8; --micro: #b3b9c0; --cap: #7a8087;
+  --ink: #0b0b0b; --ink2: #c9ccce; --hair: #ffffff40; --red-deep: #8e1b14; --red-label: #e04a3d;
+  --font-body: "Barlow", "Helvetica Neue", Arial, sans-serif;
+  --bg: var(--ink); --fg: var(--on); --dim: var(--micro); --ok: var(--paper2); --stop: var(--red-label);
+  --left: clamp(24px, 4.6vw, 72px); --foot: 88px;
+  --E-out: cubic-bezier(.16, 1, .3, 1); --E-std: cubic-bezier(.2, .8, .2, 1);
+}
+html.mpl-on, html.mpl-on body { background: #000; }
+
+
+/* ---- #boot: a page of the game's own graphic novel. Black gutter, the chapter's cover as the panel, caption boxes in slate newsprint
+   (ink #10110f, 2px near-black border, 4px crimson rule, hard 3px offset shadow). Real percentage only (web/index.html bootUI). ---- */
+#boot { position: fixed; inset: 0; z-index: 25; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  box-sizing: border-box; background: #000; color: #b5c0be;
+  font: 700 13px / 1.4 "Courier New", Courier, "American Typewriter", ui-monospace, monospace;
+  padding: max(18px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); }
+#boot *, #boot *::before, #boot *::after { box-sizing: border-box; }
+#boot .bootframe { width: min(760px, 92vw, calc(56dvh * 2)); display: flex; flex-direction: column; align-items: stretch; }
+#boot .bootpanel { position: relative; width: 100%; aspect-ratio: 2 / 1; background: #0b0c0e; overflow: hidden;
+  border: 2px solid #b5c0be; box-shadow: 5px 5px 0 #3a1010; }
+#boot .bootart { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+/* The cover pages paint MAX PAYNE and the chapter in the picture; the DOM word shows only when the picture is missing. */
+#boot .bootword { display: none; position: absolute; left: 4%; top: 50%; transform: translateY(-50%); margin: 0;
+  font: 800 clamp(32px, 7vw, 72px) / .92 var(--font); letter-spacing: .02em; text-transform: uppercase; color: #c40000; text-shadow: 3px 3px 0 #000; }
+#boot.noart .bootword { display: block; }
+#boot .bootwhere, #boot .bootcoop { position: relative; z-index: 1; background: #b5c0be; color: #10110f; border: 2px solid #08090a; border-left: 4px solid #c40000;
+  box-shadow: 3px 3px 0 #000; text-transform: uppercase; letter-spacing: .04em; }
+#boot .bootwhere[hidden], #boot .bootcoop[hidden] { display: none; }
+#boot .bootwhere { align-self: flex-start; max-width: calc(100% - 16px); margin: -15px 0 0 14px; padding: 5px 12px 6px; }
+#boot .bootchap { display: block; font: 800 clamp(15px, 2.1vw, 20px) / 1.1 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; white-space: nowrap; }
+#boot .boottitle { display: block; margin-top: 2px; font: 700 clamp(10px, 1.3vw, 12px) / 1.2 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; color: #2b302f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#boot .boottitle:empty { display: none; }
+#boot .bootcoop { align-self: flex-end; max-width: calc(100% - 16px); margin: 10px 0 0; padding: 6px 12px 7px; }
+#boot .bootcoop .bc-head { display: block; font: 800 13px / 1.2 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; }
+#boot .bootcoop .bc-line { display: block; margin-top: 2px; font: 700 11px / 1.25 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; color: #2b302f; }
+#boot .bootcoop .bc-line[hidden] { display: none; }
+#boot .bootstat { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 14px; }
+#boot #bootmsg { display: block; min-height: 1.4em; text-align: left; color: #b5c0be; letter-spacing: .05em; text-transform: uppercase;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#boot #bootpct { flex: 0 0 auto; min-width: 3.2em; text-align: right; color: #f3efe6; font-variant-numeric: tabular-nums; letter-spacing: .06em; }
+#boot .bootbar { position: relative; width: 100%; height: 6px; margin-top: 7px; background: #15181a; border: 1px solid #3b4244; overflow: hidden; }
+#boot .bootbar i { display: block; height: 100%; width: 100%; background: #c40000; transform: scaleX(var(--p, 0)); transform-origin: left; transition: transform 120ms linear; }
+/* A phase with no counter: its name and a moving block, no number. */
+#boot .bootbar.ind i { width: 34%; transform: none; transition: none; animation: boot-ind 1.2s ease-in-out infinite; }
+@keyframes boot-ind { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+#boot .bootfoot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; margin-top: 11px; }
+#boot .bootnote { display: block; font-size: 11px; font-weight: 700; color: #8c9695; letter-spacing: .04em; text-transform: uppercase; }
+#boot .bootlinks { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+#boot .bootsep { color: #545d5c; }
+#boot .bootnotice { display: inline-flex; align-items: center; min-height: 28px; font: 700 11px / 1.3 var(--font); letter-spacing: .1em; text-transform: uppercase;
+  color: #a9b5b3; text-decoration: none; border-bottom: 1px solid rgba(169, 181, 179, .32); transition: color 120ms linear, border-color 120ms linear; }
+#boot .bootnotice:hover { color: #f3efe6; border-bottom-color: #c40000; }
+#boot .bootnotice:focus-visible { outline: 2px solid #b5c0be; outline-offset: 3px; color: #fff; }
+html.mpl-on #boot .bootnote, #boot.quiet .bootnote { display: none; }
+
+/* The join gate (web/index.html joinGate): the one action of a joiner's loading page, in the same caption-box language as .bootwhere / #mp-pick. */
+#boot .bootjoin { position: relative; z-index: 1; align-self: flex-end; display: block; max-width: calc(100% - 16px); min-height: 44px; margin: 10px 0 0; padding: 8px 16px 9px;
+  background: #b5c0be; color: #10110f; border: 2px solid #08090a; border-left: 4px solid #c40000; box-shadow: 3px 3px 0 #000; text-align: left; cursor: pointer;
+  font: 800 clamp(15px, 2.1vw, 19px) / 1.2 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; letter-spacing: .06em; text-transform: uppercase;
+  transition: transform 110ms ease-out, background-color 120ms linear; }
+#boot .bootjoin[hidden] { display: none; }
+#boot .bootjoin:hover { background: #c8d2d0; }
+#boot .bootjoin:focus-visible { outline: 2px solid #f3efe6; outline-offset: 4px; }
+#boot .bootjoin:active { transform: scale(.97); }
+#boot .bootjoin[aria-busy] { cursor: progress; background: #9aa5a3; }
+html[data-device="phone"] #boot .bootjoin { margin-top: 7px; padding: 5px 12px 6px; font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { #boot .bootjoin { transition: none; } #boot .bootjoin:active { transform: none; } }
+#mp-pick { display: inline-block; min-height: 44px; padding: 10px 18px; border: 2px solid #08090a; border-left: 4px solid #c40000;
+  background: #b5c0be; color: #10110f; box-shadow: 3px 3px 0 #000; font: 700 15px / 1.3 var(--font); letter-spacing: .06em; text-transform: uppercase;
+  cursor: pointer; transition: transform 110ms var(--E-out), background-color 120ms linear; }
+#mp-pick:hover { background: #c8d2d0; }
+#mp-pick:focus-visible { outline: 2px solid #b5c0be; outline-offset: 4px; }
+#mp-pick:active { transform: scale(.97); }
+#mp-pick:disabled { opacity: .6; cursor: wait; }
+#mp-pickmsg { display: block; margin-top: 12px; }
+@media (prefers-reduced-motion: reduce) { #boot .bootbar.ind i { animation: none; width: 100%; opacity: .45; } #boot .bootbar i, #boot .bootnotice, #mp-pick { transition: none; }
+  #mp-pick:active { transform: none; } }
+
+/* ---- Phone (html[data-device="phone"], web/index.html): landscape only, laid out like a mobile game's menu. The menu column
+   sits under a small wordmark on the left, the card of the focused row on the right, Back and sound in the bottom-right
+   corner; heights follow the viewport, since a landscape phone under Safari's bars is 320-430 CSS px tall. ---- */
+html[data-device="phone"] #boot { padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); font-size: 11px; }
+html[data-device="phone"] #boot .bootframe { width: min(460px, calc(50dvh * 2), calc(100vw - 32px)); }
+html[data-device="phone"] #boot.has-coop .bootframe { width: min(460px, calc(40dvh * 2), calc(100vw - 32px)); }
+html[data-device="phone"] #boot .bootpanel { box-shadow: 4px 4px 0 #3a1010; }
+html[data-device="phone"] #boot .bootwhere { margin-top: -12px; padding: 3px 9px 4px; }
+html[data-device="phone"] #boot .bootchap { font-size: 13px; }
+html[data-device="phone"] #boot .boottitle { font-size: 10px; }
+html[data-device="phone"] #boot .bootcoop { margin-top: 7px; padding: 4px 9px 5px; }
+html[data-device="phone"] #boot .bootcoop .bc-head { font-size: 11px; }
+html[data-device="phone"] #boot .bootcoop .bc-line { font-size: 10px; margin-top: 1px; }
+html[data-device="phone"] #boot .bootstat { margin-top: 8px; }
+html[data-device="phone"] #boot .bootbar { margin-top: 5px; }
+html[data-device="phone"] #boot .bootfoot { margin-top: 2px; justify-content: center; }
+html[data-device="phone"] #boot .bootnote { display: none; }
+html[data-device="phone"] #boot .bootlinks { margin-left: 0; gap: 10px; }
+html[data-device="phone"] #boot .bootnotice { min-height: 44px; padding: 0 6px; border-bottom: 0; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: rgba(169, 181, 179, .42); }
+
+/* The world as it was left (web/born.js): the last picture, standing still, and one action. */
+#borngate { position: fixed; inset: 0; z-index: 54; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-end; gap: 10px; box-sizing: border-box; padding: 0 0 25vh clamp(24px, 5vw, 80px); cursor: pointer;
+  background: linear-gradient(to right, rgb(8 9 10 / .72), rgb(8 9 10 / 0) 52%); }      /* above the game's own health and ammo */
+#borngate[hidden] { display: none; }
+/* Before the world is there: the picture kept with it, and how far the reading is. */
+#borngate.waking { background: #000; }
+#borngate .pic { position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; object-fit: contain; }
+#borngate.waking::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(to right, rgb(8 9 10 / .72), rgb(8 9 10 / 0) 52%); }
+#borngate .bornbar { display: none; width: clamp(150px, 16vw, 220px); height: 4px; background: rgb(21 24 26 / .8); overflow: hidden; }
+#borngate.waking .bornbar { display: block; } #borngate .bornbar::after { content: ""; display: block; height: 100%; background: #c40000; transform: scaleX(var(--p, .03)); transform-origin: left; transition: transform 200ms linear; }
+#borngate .go[aria-busy] { cursor: progress; background: #9aa5a3; }
+#borngate .bornwhere { color: #f3efe6; font: 700 clamp(14px, 1.6vw, 18px) / 1.3 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; text-shadow: 0 1px 3px #000; }
+#borngate button { min-height: 44px; cursor: pointer; font: 800 clamp(16px, 2.1vw, 21px) / 1.2 "Courier New", Courier, "American Typewriter", ui-monospace, monospace; letter-spacing: .06em; text-transform: uppercase; transition: transform 110ms ease-out, background-color 120ms linear; }
+#borngate .go { padding: 10px 22px 11px 16px; background: #b5c0be; color: #10110f; border: 2px solid #08090a; border-left: 4px solid #c40000; box-shadow: 3px 3px 0 #000; }
+#borngate .menu { padding: 6px 2px; background: none; color: #d9d4c8; border: 0; font-size: 15px; text-shadow: 0 1px 3px #000; }
+#borngate .go:hover { background: #c8d2d0; } #borngate .menu:hover { color: #fff; text-decoration: underline; }
+#borngate button:focus-visible { outline: 2px solid #f3efe6; outline-offset: 4px; }
+#borngate button:active { transform: scale(.97); }
+@media (prefers-reduced-motion: reduce) { #borngate button { transition: none; } #borngate button:active { transform: none; } }

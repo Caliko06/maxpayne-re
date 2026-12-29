@@ -6,6 +6,7 @@
 // input_poll() hands new events to the key state, the DirectInput devices and the window messages.
 #include <strings.h>
 #include "host.h"
+#include "moment.h"
 
 // DirectInput key codes (scan codes; 0x80 = the 0xE0-prefixed extended keys), US layout.
 typedef struct { uint8_t dik, vk; char ch, shift_ch; const char *name; } Key;
@@ -65,17 +66,20 @@ static const Name names[] = {
 };
 
 static uint8_t down[256];      // by DIK
+static uint8_t key_latch[256]; // latched keydown since last GetAsyncKeyState / key query (never drop brief taps)
 static uint8_t vk_down[256], vk_toggle[256];
 
 // VK state for GetAsyncKeyState/GetKeyState: the generic VK and the left/right ones.
 static void set_vk(uint8_t vk, int d) {
-    if (d && !vk_down[vk]) vk_toggle[vk] ^= 1;
+    if (d && !vk_down[vk]) { vk_toggle[vk] ^= 1; key_latch[vk] = 1; }
     vk_down[vk] = (uint8_t)d;
 }
 uint32_t input_vk_state(uint32_t vk) {
     input_poll();
     if (vk > 255) return 0;
-    return (vk_down[vk] ? 0x8000u : 0) | vk_toggle[vk];
+    uint32_t latch = key_latch[vk];
+    key_latch[vk] = 0;
+    return ((vk_down[vk] || latch) ? 0x8000u : 0) | vk_toggle[vk];
 }
 int input_shift(void) { return vk_down[0x10]; }
 int input_caps(void) { return vk_toggle[0x14]; }
@@ -122,6 +126,23 @@ static void key_event(uint8_t dik, int d) {
     dinput8_key(dik, d);
     user32_key(dik, k ? k->vk : 0, d);
 }
+// host/moment.c: a key that changed since the save tells the restored game so (W held at the save, up now: Max must not walk on).
+static uint8_t mom_down[256];
+int input_born(Ctx *c) {            // the player's keys are all up in the new page: input_moment tells the game so
+    (void)c;
+    if (!rn_born_load) memcpy(mom_down, down, sizeof down);
+    SNAP(mom_down); SNAP(vk_toggle);
+    return 0;
+}
+void input_moment(int op) {
+    uint8_t *sv = mom_down;
+    if (op == MOM_SAVE) { memcpy(sv, down, sizeof down); return; }
+    for (int k = 0; k < 256; k++) if (sv[k] != down[k]) {
+        const Key *q = key_of((uint8_t)k);
+        dinput8_key((uint8_t)k, down[k]);
+        user32_key((uint8_t)k, q ? q->vk : 0, down[k]);
+    }
+}
 static void button_event(int b, int d) {
     if (b < 0 || b > 7) return;
     static const uint8_t vk[] = {0x01, 0x02, 0x04, 0x05, 0x06, 0, 0, 0};    // VK_LBUTTON, RBUTTON, MBUTTON, X1, X2
@@ -147,11 +168,12 @@ void input_exclusive(int on) { __atomic_store_n(&ring[5], (uint32_t)on, __ATOMIC
 // [6] = 1 + x*16, [7] = y*16: where the page's pointer is in the menu's 640x480 space (web/input.js, menu mode only).
 // The game's own cursor is set there (host/gamestate.c), so the two never drift: the menu moves its cursor by counts
 // x frame time x 500 (0x6313e0), which no fixed count scale tracks. Taken once per write; 0 = no new position.
+// Bit 16 of [6]: a finger put it there; returns 2, and host/cheats.c finger_row() takes the whole row of a menu line for the line.
 int input_menu_abs(float *x, float *y) {
     uint32_t ax = __atomic_exchange_n(&ring[6], 0, __ATOMIC_ACQ_REL);
     if (!ax) return 0;
-    *x = (float)(ax - 1) / 16.f; *y = (float)__atomic_load_n(&ring[7], __ATOMIC_ACQUIRE) / 16.f;
-    return 1;
+    *x = (float)((ax & 0xffffu) - 1) / 16.f; *y = (float)__atomic_load_n(&ring[7], __ATOMIC_ACQUIRE) / 16.f;
+    return ax & 0x10000u ? 2 : 1;
 }
 void input_poll(void) {
     uint32_t head = __atomic_load_n(&ring[0], __ATOMIC_ACQUIRE), tail = ring[1];
@@ -168,7 +190,8 @@ void input_poll(void) {
     if (dx || dy || dz) dinput8_motion(dx, dy, dz);
 }
 #else
-void input_exclusive(int on) { (void)on; }
+static uint32_t nring[8 + 1024];
+void input_exclusive(int on) { __atomic_store_n(&nring[5], (uint32_t)on, __ATOMIC_RELEASE); }
 int input_menu_abs(float *x, float *y) { (void)x; (void)y; return 0; }
 typedef struct { uint64_t at_us; uint8_t dik; } Tap;
 static Tap taps[256];
@@ -203,9 +226,30 @@ static void read_script(void) {
         while (*m == ',' || *m == ' ') m++;
     }
 }
+// host/window.c (main thread) -> game thread: the same ring layout as the web build.
+#define NRING 1024
+static uint32_t nring[8 + NRING];
+static void npush(uint32_t e) { uint32_t h = __atomic_load_n(&nring[0], __ATOMIC_RELAXED); nring[8 + h % NRING] = e; __atomic_store_n(&nring[0], h + 1, __ATOMIC_RELEASE); }
+void input_native_key(uint8_t dik, int d) { npush((d ? 0x100u : 0) | dik); }
+void input_native_button(int b, int d) { npush(0x80000000u | (d ? 0x100u : 0) | (uint32_t)b); }
+void input_native_motion(int dx, int dy, int dz) { __atomic_add_fetch(&nring[2], (uint32_t)dx, __ATOMIC_ACQ_REL); __atomic_add_fetch(&nring[3], (uint32_t)dy, __ATOMIC_ACQ_REL); __atomic_add_fetch(&nring[4], (uint32_t)dz, __ATOMIC_ACQ_REL); }
+int input_native_exclusive(void) { return (int)__atomic_load_n(&nring[5], __ATOMIC_ACQUIRE); }
+static void npoll(void) {
+    uint32_t head = __atomic_load_n(&nring[0], __ATOMIC_ACQUIRE), tail = nring[1];
+    for (; tail != head; tail++) {
+        uint32_t e = nring[8 + tail % NRING];
+        if (e & 0x80000000u) button_event(e & 0xff, (e >> 8) & 1); else key_event(e & 0xff, (e >> 8) & 1);
+    }
+    nring[1] = tail;
+    int32_t dx = (int32_t)__atomic_exchange_n(&nring[2], 0, __ATOMIC_ACQ_REL);
+    int32_t dy = (int32_t)__atomic_exchange_n(&nring[3], 0, __ATOMIC_ACQ_REL);
+    int32_t dz = (int32_t)__atomic_exchange_n(&nring[4], 0, __ATOMIC_ACQ_REL);
+    if (dx || dy || dz) dinput8_motion(dx, dy, dz);
+}
 // Each tap is a down event at its time and an up event 100 ms later, in time order.
 void input_poll(void) {
     if (!script_read) read_script();
+    npoll();
     uint64_t now = now_us();
     while (next_tap < 2u * (unsigned)ntaps) {
         unsigned k = next_tap / 2;

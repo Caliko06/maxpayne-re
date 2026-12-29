@@ -9,7 +9,7 @@
 (() => {
   const STUCK_S = 45, TICK_MS = 250, FIGHT_M = 20, CAPTION_MS = 6000;
   const MODE_GAME = 3, GSF_PLAYER = 2, GSF_DEAD = 4, GSE_DEAD = 1, GSE_AI_ACTIVE = 2;
-  const CAPTION = 'LOST? FOLLOW THE MARKER', CAPTION_USE = 'LOST? FOLLOW THE MARKER · THEN USE';
+  const CAPTION = () => T('LOST? FOLLOW THE MARKER'), CAPTION_USE = () => T('LOST? FOLLOW THE MARKER · THEN USE');
 
   // One named state, one writer (tick): off (not eligible), counting, shown.
   const h = { state: 'off', level: '', steps: [], done: -1, seenOn: new Set(), idle: 0, target: null, rooms: null, navAsked: 0, mk: null, raf: 0, caption: '', captionTimer: 0 };
@@ -176,7 +176,7 @@
     if (h.idle < STUCK_S || !h.rooms) { setState('counting'); return; }
     if (h.state !== 'shown') {
       h.mk ||= window.MPHud.marker('hint');
-      h.caption = h.target.use ? CAPTION_USE : CAPTION;
+      h.caption = h.target.use ? CAPTION_USE() : CAPTION();
       window.MPHud.caption(h.caption, CAPTION_MS);
       if (h.captionTimer) clearTimeout(h.captionTimer);
       h.captionTimer = setTimeout(() => { h.captionTimer = 0; if (h.caption) h.caption = ''; }, CAPTION_MS);
@@ -191,7 +191,7 @@
     if (h.state !== 'shown' || !h.target || !h.view) return;
     const t = h.target, v = h.view, at = inRoom(t.pos, t.room, v.camRoom), mine = inRoom(t.pos, t.room, v.room);
     const d = mine ? Math.hypot(mine[0] - v.me[0], mine[1] - v.me[1], mine[2] - v.me[2]) : 0;
-    window.MPHud.place(h.mk, at && window.MPHud.project(at[0], at[1], at[2]), d > 3 ? `${Math.round(d)}M` : t.use ? 'USE' : 'HERE');
+    window.MPHud.place(h.mk, at && window.MPHud.project(at[0], at[1], at[2]), d > 3 ? `${Math.round(d)}M` : t.use ? T('USE') : T('HERE'));
     h.raf = requestAnimationFrame(frame);
   }
   setInterval(tick, TICK_MS);

@@ -6,13 +6,16 @@
 //  3. Live Node relay (tools/coop_relay.mjs) <-> Durable Object (tools/coop/worker.js) protocol parity & edge cases.
 //  4. Live web/coop.js seqlock safety, burst event-ring preservation, chapter follow()/retry, and HUD honesty.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { setTimeout as sleep } from 'node:timers/promises';
+const execFileP = promisify(execFile);
 import { startRelay } from './coop_relay.mjs';
 import { CoopRoom, CoopDirectory } from './coop/worker.js';
 
@@ -28,14 +31,56 @@ let PARSED_MB = null;
 let PARSED_MCMD = null;
 
 // ---- 1. C <-> JS ABI parity via real C compilation ------------------------------------------------------------------
-function checkAbi() {
-  const mDef = coopC.match(/(#define COOP_MAGIC[\s\S]*?#define COOP_MAX_EVTS[^\n]*)/);
-  const mStructs = coopC.match(/(typedef struct \{\s*uint32_t id;[\s\S]*?\} CoopBox;)/);
-  assert(mDef && mStructs, 'could not extract CoopBox structs from host/coop.c');
+const isFile = f => { try { return statSync(f).isFile(); } catch { return false; } };
+// The compiler that `cc` runs: its path plus size/mtime stamps (on macOS /usr/bin/cc is an xcrun shim, so the active developer
+// dir's clang too). File stats only: `cc --version` costs ~0.4 s through the shim.
+function ccIdentity() {
+  const stamp = f => { try { const st = statSync(f); return `${realpathSync(f)}:${st.size}:${st.mtimeMs}`; } catch { return `${f}:-`; } };
+  const id = [process.platform, process.arch, process.env.CC || '', process.env.DEVELOPER_DIR || '', process.env.SDKROOT || ''];
+  const cc = (process.env.PATH || '').split(delimiter).map(d => join(d, 'cc')).find(isFile);
+  id.push(cc ? stamp(cc) : 'cc:none');
+  if (process.platform === 'darwin') {
+    let dev = process.env.DEVELOPER_DIR || '/Library/Developer/CommandLineTools';
+    try { dev = realpathSync('/var/db/xcode_select_link'); } catch {}
+    id.push(stamp(join(dev, 'usr/bin/clang')), stamp(join(dev, 'Toolchains/XcodeDefault.xctoolchain/usr/bin/clang')));
+  }
+  return id.join('|');
+}
+
+// The probe's output is a pure function of its source (the structs extracted from host/coop.c) and the compiler: keep it in
+// os.tmpdir() keyed by the SHA-256 of both, so an unchanged layout skips cc and any struct edit compiles real C again.
+async function probeCAbi(probeSrc) {
+  const key = createHash('sha256').update(probeSrc).update('\0').update(ccIdentity()).digest('hex');
+  const dir = join(tmpdir(), 'mp-coop-abi-cache'), hit = join(dir, `${key}.json`);
+  try {
+    const cAbi = JSON.parse(readFileSync(hit, 'utf8'));
+    if (cAbi && typeof cAbi.O === 'object' && Number.isInteger(cAbi.boxSize)) return { cAbi, cached: true };
+  } catch {}
   const tmp = mkdtempSync(join(tmpdir(), 'mp-coop-abi-'));
   try {
     const src = join(tmp, 'probe.c'), bin = join(tmp, 'probe');
-    writeFileSync(src, `
+    writeFileSync(src, probeSrc);
+    await execFileP('cc', ['-std=c11', '-O0', src, '-o', bin]);
+    const { stdout } = await execFileP(bin, { encoding: 'utf8' });
+    const cAbi = JSON.parse(stdout);
+    try {   // one entry: write it whole, then drop every other key so the cache never grows
+      mkdirSync(dir, { recursive: true });
+      const part = join(dir, `${key}.${process.pid}.part`);
+      writeFileSync(part, stdout);
+      renameSync(part, hit);
+      for (const f of readdirSync(dir)) if (f !== `${key}.json` && f.endsWith('.json')) rmSync(join(dir, f), { force: true });
+    } catch {}   // a run beside this one pruned the dir: the next run compiles again
+    return { cAbi, cached: false };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async function checkAbi() {
+  const mDef = coopC.match(/(#define COOP_MAGIC[\s\S]*?#define COOP_MAX_EVTS[^\n]*)/);
+  const mStructs = coopC.match(/(typedef struct \{\s*uint32_t id;[\s\S]*?\} CoopBox;)/);
+  assert(mDef && mStructs, 'could not extract CoopBox structs from host/coop.c');
+  const probe = probeCAbi(`
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -64,25 +109,7 @@ int main(void) {
   return 0;
 }
 `);
-    execFileSync('cc', ['-std=c11', '-O0', src, '-o', bin], { stdio: 'pipe' });
-    const cAbi = JSON.parse(execFileSync(bin, { encoding: 'utf8' }));
-    const mJs = coopJS.match(/const MAGIC =[\s\S]*?const COOP_F_MASK = [^;]+;/);
-    assert(mJs, 'could not extract layout constants from web/coop.js');
-    const jsAbi = JSON.parse(vm.runInNewContext(`${mJs[0]}; JSON.stringify({ MAGIC, VERSION, O, TX_CORE, PLAYER, EN, MAXEN, EVT, MAXEVTS, EVTS_BYTES, HDR, P_TX, P_LEVEL, P_EVTS, P_EN, COOP_F_MASK })`));
-    assert.equal(jsAbi.MAGIC, cAbi.magic, 'MAGIC mismatch');
-    assert.equal(jsAbi.VERSION, cAbi.ver, 'VERSION mismatch');
-    assert.equal(jsAbi.EN, cAbi.enSize, 'CoopEnemy size mismatch');
-    assert.equal(jsAbi.EVT, cAbi.evtSize, 'CoopEvent size mismatch');
-    assert.equal(jsAbi.MAXEN, cAbi.maxEn, 'MAXEN mismatch');
-    assert.equal(jsAbi.MAXEVTS, cAbi.maxEvts, 'MAXEVTS mismatch');
-  assert.equal(jsAbi.COOP_F_MASK, 31, 'COOP_F_DOWNED must survive relay packet masking');
-    assert.equal(jsAbi.TX_CORE, cAbi.txCore, 'TX_CORE size mismatch');
-    assert.equal(jsAbi.PLAYER, cAbi.player, 'PLAYER size mismatch');
-    assert.equal(cAbi.statSize, 40, 'stat block size must stay 40 bytes');
-    assert.deepEqual(jsAbi.O, cAbi.O, 'CoopBox O offset map mismatch between host/coop.c and web/coop.js');
-    assert.equal(jsAbi.P_LEVEL, jsAbi.P_TX + jsAbi.TX_CORE, 'P_LEVEL packet offset mismatch');
-    assert.equal(jsAbi.P_EVTS, jsAbi.P_LEVEL + 32, 'P_EVTS packet offset mismatch');
-    assert.equal(jsAbi.P_EN, jsAbi.P_EVTS + jsAbi.EVTS_BYTES, 'P_EN packet offset mismatch');
+  // The JS/cheats.c half needs no compiler: it runs (and sets PARSED_MB for the harness) while cc works.
   // Verify EVT_* enum values in host/coop.c are unique positive integers (prevents silent collision when adding events).
   const mEvt = coopC.match(/enum\s*\{\s*(EVT_[^}]+)\}/);
   assert(mEvt, 'could not find EVT_* enum in host/coop.c');
@@ -93,24 +120,24 @@ int main(void) {
     evtVals.set(n, name);
   }
   assert(evtVals.size >= 3, 'expected at least 3 EVT_* kinds in host/coop.c');
-  // Verify MenuBridge v3 full C <-> JS parity (all 25 struct offsets and all 11 MCMD values).
+  // Verify MenuBridge v3 full C <-> JS parity (all 26 struct offsets and all 11 MCMD values).
   const mbC = new Map();
   for (const m of cheatsC.matchAll(/offsetof\(MenuBridge,\s*(\w+)\)\s*==\s*(\d+)/g)) mbC.set(m[1], Number(m[2]));
-  assert(/sizeof\(MenuBridge\)\s*==\s*1496/.test(cheatsC), 'host/cheats.c missing sizeof(MenuBridge) == 1496');
+  assert(/sizeof\(MenuBridge\)\s*==\s*1500/.test(cheatsC), 'host/cheats.c missing sizeof(MenuBridge) == 1500');
   const mMb = coopJS.match(/const MB_MAGIC =[\s\S]*?const MCMD = \{[\s\S]*?\};/);
   assert(mMb, 'could not extract MB / MCMD constants from web/coop.js');
   const jsMbMod = JSON.parse(vm.runInNewContext(`${mMb[0]}; JSON.stringify({ MB_MAGIC, MB_VER, MB, MCMD })`));
   assert.equal(jsMbMod.MB_MAGIC, 0x554E454D, 'MB_MAGIC mismatch');
   assert.equal(jsMbMod.MB_VER, 3, 'MB_VER mismatch');
-  assert.equal(jsMbMod.MB.size, 1496, 'web/coop.js MB.size mismatch');
+  assert.equal(jsMbMod.MB.size, 1500, 'web/coop.js MB.size mismatch');
   const mbMap = {
-    magic: 'magic', version: 'ver', ui_gen: 'uiGen', cmd_head: 'cmdHead', cmd_tail: 'cmdTail',
+    magic: 'magic', version: 'ver', ui_gen: 'uiGen', cmd_head: 'cmdHead', cmd_tail: 'cmdTail', subs: 'subs',
     role: 'role', peer_connected: 'peerConn', peer_ready: 'peerReady', local_ready: 'localReady',
     is_public: 'isPublic', afk_kick: 'afkKick', share_cheats: 'shareCheats', cheats_mask: 'cheatsMask',
     effective_cheats: 'effectiveCheats', lobby_count: 'lobbyCount', cmd_type: 'cmdType', cmd_arg: 'cmdArg',
     lobby_enabled: 'lobbyEnabled', status_text: 'statusText', action_text: 'actionText',
     lobby_text: 'lobbyText', status_tip: 'statusTip', action_tip: 'actionTip',
-    chapter_tip: 'chapterTip', lobby_tip: 'lobbyTip',
+    chapter_tip: 'chapterTip', lobby_tip: 'lobbyTip', online: 'online',
   };
   assert.equal(mbC.size, Object.keys(mbMap).length, `host/cheats.c MenuBridge offset count mismatch (${mbC.size} vs ${Object.keys(mbMap).length})`);
   assert.equal(Object.keys(jsMbMod.MB).length, Object.keys(mbMap).length + 1, `web/coop.js MB key count mismatch (${Object.keys(jsMbMod.MB).length} vs ${Object.keys(mbMap).length + 1})`);
@@ -127,14 +154,29 @@ int main(void) {
     if (name === 'MCMD_NONE' && n === 0) continue;
     cMcmd[name.slice(5)] = n;
   }
-  assert.equal(Object.keys(cMcmd).length, 11, `expected 11 MCMD_* entries in host/cheats.c, got ${Object.keys(cMcmd).length}`);
+  assert.equal(Object.keys(cMcmd).length, 12, `expected 12 MCMD_* entries in host/cheats.c, got ${Object.keys(cMcmd).length}`);
   assert.deepEqual(jsMbMod.MCMD, cMcmd, 'MCMD enum mismatch between host/cheats.c and web/coop.js');
   PARSED_MB = jsMbMod.MB;
   PARSED_MCMD = jsMbMod.MCMD;
-  console.log(`PASS abi: CoopBox v${cAbi.ver} (${cAbi.boxSize} B, ${Object.keys(cAbi.O).length} offsets) + MenuBridge v3 (1496 B, ${mbC.size}/${Object.keys(mbMap).length} offsets, ${Object.keys(cMcmd).length}/${Object.keys(cMcmd).length} MCMD exact C<->JS match), ${evtVals.size} unique EVT_* kinds`);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  const { cAbi, cached } = await probe;
+  const mJs = coopJS.match(/const MAGIC =[\s\S]*?const COOP_F_MASK = [^;]+;/);
+  assert(mJs, 'could not extract layout constants from web/coop.js');
+  const jsAbi = JSON.parse(vm.runInNewContext(`${mJs[0]}; JSON.stringify({ MAGIC, VERSION, O, TX_CORE, PLAYER, EN, MAXEN, EVT, MAXEVTS, EVTS_BYTES, HDR, P_TX, P_LEVEL, P_EVTS, P_EN, COOP_F_MASK })`));
+  assert.equal(jsAbi.MAGIC, cAbi.magic, 'MAGIC mismatch');
+  assert.equal(jsAbi.VERSION, cAbi.ver, 'VERSION mismatch');
+  assert.equal(jsAbi.EN, cAbi.enSize, 'CoopEnemy size mismatch');
+  assert.equal(jsAbi.EVT, cAbi.evtSize, 'CoopEvent size mismatch');
+  assert.equal(jsAbi.MAXEN, cAbi.maxEn, 'MAXEN mismatch');
+  assert.equal(jsAbi.MAXEVTS, cAbi.maxEvts, 'MAXEVTS mismatch');
+  assert.equal(jsAbi.COOP_F_MASK, 31, 'COOP_F_DOWNED must survive relay packet masking');
+  assert.equal(jsAbi.TX_CORE, cAbi.txCore, 'TX_CORE size mismatch');
+  assert.equal(jsAbi.PLAYER, cAbi.player, 'PLAYER size mismatch');
+  assert.equal(cAbi.statSize, 40, 'stat block size must stay 40 bytes');
+  assert.deepEqual(jsAbi.O, cAbi.O, 'CoopBox O offset map mismatch between host/coop.c and web/coop.js');
+  assert.equal(jsAbi.P_LEVEL, jsAbi.P_TX + jsAbi.TX_CORE, 'P_LEVEL packet offset mismatch');
+  assert.equal(jsAbi.P_EVTS, jsAbi.P_LEVEL + 32, 'P_EVTS packet offset mismatch');
+  assert.equal(jsAbi.P_EN, jsAbi.P_EVTS + jsAbi.EVTS_BYTES, 'P_EN packet offset mismatch');
+  console.log(`PASS abi: CoopBox v${cAbi.ver} (${cAbi.boxSize} B, ${Object.keys(cAbi.O).length} offsets) + MenuBridge v3 (1500 B, ${mbC.size}/${Object.keys(mbMap).length} offsets, ${Object.keys(cMcmd).length}/${Object.keys(cMcmd).length} MCMD exact C<->JS match), ${evtVals.size} unique EVT_* kinds (C probe ${cached ? 'cached' : 'compiled'})`);
 }
 
 // ---- 2. Wiring & damage hooks -------------------------------------------------------------
@@ -156,23 +198,15 @@ function checkWiring() {
 }
 
 // ---- 3. Node Relay <-> Cloudflare Durable Object protocol parity ----------------------------------------------------
-async function checkNodeRelay() {
+// One relay per room scenario, run side by side: rooms never interact, and a lane's own relay keeps its /ws/lobbies and
+// socket counts exact. Returns the lane's clean-shutdown time.
+async function relayLane(run) {
   const server = await startRelay(0, { quiet: true });
   const port = server.address().port;
-  { // a reserved opcode (3) is refused with 1002 and never reaches the partner (it would kill the partner's socket)
-    const net = await import('node:net');
-    const peer = new WebSocket(`ws://127.0.0.1:${port}/ws/rsv?role=client`); peer.binaryType = 'arraybuffer';
-    const got = []; peer.onmessage = e => got.push(e.data); await new Promise(r => { peer.onopen = r; });
-    const raw = net.connect(port, '127.0.0.1'); let rx = Buffer.alloc(0); raw.on('data', d => { rx = Buffer.concat([rx, d]); });
-    raw.write('GET /ws/rsv?role=host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
-    await sleep(100);
-    raw.write(Buffer.from([0x83, 0x80, 0, 0, 0, 0])); // FIN + opcode 3, masked, empty payload
-    await sleep(150);
-    const close = rx.indexOf(Buffer.from([0x88]));
-    assert(close >= 0 && rx.readUInt16BE(close + 2) === 1002, 'relay must close a reserved-opcode sender with 1002');
-    assert(peer.readyState === 1 && got.every(d => typeof d === 'string'), 'reserved opcode must not reach the partner');
-    raw.destroy(); peer.close();
-  }
+  // No fixed sleeps: every wait ends on the event it waits for (a frame, a close, a pong) or fails after 1.5 s.
+  let upgraded = 0;   // relay-side WebSocket sockets not yet closed
+  server.on('upgrade', (req, sock) => { upgraded++; sock.once('close', () => { upgraded--; }); });
+  const socks = [];
   const open = (room, role = '', cid = '') => new Promise((ok, bad) => {
     const p = new URLSearchParams();
     if (role) p.set('role', role);
@@ -181,216 +215,274 @@ async function checkNodeRelay() {
     const ws = new WebSocket(u);
     ws.binaryType = 'arraybuffer';
     ws.msgs = [];
+    ws.waits = new Set();
+    ws.pongs = [];   // resolvers of settled()'s own pings: their pongs never reach msgs, so leak checks still see every other one
     ws.closed = new Promise(res => ws.addEventListener('close', e => res({ code: e.code, reason: e.reason })));
-    ws.onmessage = e => ws.msgs.push(typeof e.data === 'string' ? JSON.parse(e.data) : new Uint8Array(e.data));
+    ws.onmessage = e => {
+      const m = typeof e.data === 'string' ? JSON.parse(e.data) : new Uint8Array(e.data);
+      if (m.type === 'pong' && ws.pongs.length) return ws.pongs.shift()();
+      ws.msgs.push(m);
+      for (const w of ws.waits) w(m);
+    };
     ws.onopen = () => ok(ws);
     ws.onerror = () => {};
+    socks.push(ws);
   });
-  const waitMsg = async (ws, pred, ms = 1500) => {
-    const t0 = performance.now();
-    while (performance.now() - t0 < ms) {
-      const m = ws.msgs.find(pred);
-      if (m) return m;
-      await sleep(10);
-    }
-    throw new Error(`timeout waiting for msg; got ${JSON.stringify(ws.msgs)}`);
+  const waitMsg = (ws, pred, ms = 1500) => {
+    const hit = ws.msgs.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((ok, bad) => {
+      const w = m => { if (pred(m)) { clearTimeout(t); ws.waits.delete(w); ok(m); } };
+      const t = setTimeout(() => { ws.waits.delete(w); bad(new Error(`timeout waiting for msg; got ${JSON.stringify(ws.msgs)}`)); }, ms);
+      ws.waits.add(w);
+    });
   };
-
-  // Auto-role, host level sticky while live, explicit role collision (4002), full room (4001) without peer_left leak.
-  const h1 = await open('R1');
-  const wH1 = await waitMsg(h1, m => m.type === 'welcome');
-  assert.equal(wH1.role, 'host'); assert.equal(wH1.epoch, 1); assert.equal(wH1.level, ''); assert.equal(wH1.levelEpoch, 0);
-  h1.send(JSON.stringify({ type: 'level', level: 'part1_level1', epoch: wH1.epoch, levelEpoch: 2, diff: (1 << 16) | 3 }));
-  await sleep(30);
-
-  // Explicit role=host while host present -> rejected 4002 (NOT flipped to client!).
-  const dupHost = await open('R1', 'host');
-  const rejRole = await waitMsg(dupHost, m => m.type === 'role_taken');
-  assert.equal(rejRole.role, 'host');
-  assert.equal((await dupHost.closed).code, 4002);
-
-  // Client auto-joins and receives host's live level + epoch + levelEpoch.
-  const c1 = await open('R1');
-  const wC1 = await waitMsg(c1, m => m.type === 'welcome');
-  assert.equal(wC1.role, 'client'); assert.equal(wC1.level, 'part1_level1'); assert.equal(wC1.epoch, 1); assert.equal(wC1.levelEpoch, 2);
-  await waitMsg(h1, m => m.type === 'peer_joined' && m.role === 'client');
-
-  // JSON keepalive ping -> local pong reply, NEVER forwarded to peer!
-  c1.send(JSON.stringify({ type: 'ping' }));
-  await waitMsg(c1, m => m.type === 'pong');
-  await sleep(30);
-  assert(!h1.msgs.some(m => m.type === 'ping' || m.type === 'pong'), 'Node relay leaked keepalive ping/pong to peer');
-
-  // 3rd peer rejected with 4001 and must NOT emit peer_left to h1 or c1.
-  const third = await open('R1');
-  await waitMsg(third, m => m.type === 'full');
-  assert.equal((await third.closed).code, 4001);
-
-  // A peer's text is only ping, host level (<256B), or WebRTC signaling (rtc_offer/rtc_answer/rtc_ice, <=20 KiB).
-  c1.send(JSON.stringify({ type: 'welcome', role: 'client', epoch: 99, peers: 2 }));
-  h1.send(JSON.stringify({ type: 'level', level: 'x);|player->c_kill(1', epoch: wH1.epoch }));
-  h1.send(JSON.stringify({ type: 'level', level: 'part1_level2', epoch: wH1.epoch, levelEpoch: -1 }));
-  h1.send(JSON.stringify({ type: 'level', level: 'part1_level2', pad: 'a'.repeat(520) })); // >=512 B ctrl rejected
-  // Strict WebRTC signaling: role enforcement, field whitelisting, and size caps.
-  h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0\r\no=host', extra: 'strip-me' }));
-  c1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0\r\no=forged-client' })); // client cannot send offer
-  h1.send(JSON.stringify({ type: 'rtc_offer', sdp: '' })); // empty SDP rejected
-  h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'x'.repeat(16385) })); // >16 KiB SDP rejected
-  c1.send(JSON.stringify({ type: 'rtc_answer', sdp: 'v=0\r\no=client', extra: 'strip-me' }));
-  h1.send(JSON.stringify({ type: 'rtc_answer', sdp: 'v=0\r\no=forged-host' })); // host cannot send answer
-  h1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: 'candidate:1 1 UDP 1 1.2.3.4 9 typ host', sdpMid: '0', sdpMLineIndex: 0, evil: 1 } }));
-  c1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: '', sdpMid: 'm'.repeat(90), sdpMLineIndex: 'bad' } }));
-  c1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: 'c'.repeat(1025), sdpMid: '0', sdpMLineIndex: 0 } })); // >1024 B ICE rejected
-  h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0', pad: 'p'.repeat(20500) })); // >20 KiB text rejected
-  const rxOffer = await waitMsg(c1, m => m.type === 'rtc_offer');
-  assert.deepEqual(rxOffer, { type: 'rtc_offer', sdp: 'v=0\r\no=host', epoch: 1 });
-  const rxAnswer = await waitMsg(h1, m => m.type === 'rtc_answer');
-  assert.deepEqual(rxAnswer, { type: 'rtc_answer', sdp: 'v=0\r\no=client', epoch: 1 });
-  const rxIceC = await waitMsg(c1, m => m.type === 'rtc_ice');
-  assert.deepEqual(rxIceC, { type: 'rtc_ice', cand: { candidate: 'candidate:1 1 UDP 1 1.2.3.4 9 typ host', sdpMid: '0', sdpMLineIndex: 0 }, epoch: 1 });
-  const rxIceH = await waitMsg(h1, m => m.type === 'rtc_ice');
-  assert.deepEqual(rxIceH, { type: 'rtc_ice', cand: { candidate: '', sdpMid: 'm'.repeat(64), sdpMLineIndex: null }, epoch: 1 });
-  await sleep(60);
-  assert(!h1.msgs.some(m => m.type === 'welcome' && m.epoch === 99), 'relay forwarded a forged welcome to the host');
-  assert(!c1.msgs.some(m => m.type === 'level' && /\|/.test(m.level)), 'relay forwarded a level with a jump-line separator');
-  assert(!c1.msgs.some(m => m.type === 'level' && m.levelEpoch === -1), 'relay forwarded negative levelEpoch');
-  assert(!c1.msgs.some(m => m.type === 'level' && m.level === 'part1_level2'), 'relay forwarded >=512 B level message');
-  assert.equal(h1.msgs.filter(m => m.type === 'rtc_offer').length, 0, 'relay allowed client to send rtc_offer');
-  assert.equal(c1.msgs.filter(m => m.type === 'rtc_answer').length, 0, 'relay allowed host to send rtc_answer');
-  assert.equal(c1.msgs.filter(m => m.type === 'rtc_offer').length, 1, 'relay forwarded oversized/empty rtc_offer');
-  assert.equal(h1.msgs.filter(m => m.type === 'rtc_ice').length, 1, 'relay forwarded >1024 B rtc_ice');
-  await sleep(40);
-  assert(!h1.msgs.some(m => m.type === 'peer_left'), 'rejected 3rd peer leaked peer_left to host');
-  assert(!c1.msgs.some(m => m.type === 'peer_left'), 'rejected 3rd peer leaked peer_left to client');
-
-  // Host leaves -> client gets peer_left AND level + levelEpoch are cleared for next host!
-  h1.close(4000, 'bye');
-  assert.equal((await h1.closed).code, 4000, 'relay must echo client close code');
-  await waitMsg(c1, m => m.type === 'peer_left' && m.role === 'host');
-
-  const h2 = await open('R1', 'host');
-  const wH2 = await waitMsg(h2, m => m.type === 'welcome');
-  assert.equal(wH2.role, 'host'); assert.equal(wH2.epoch, 2); assert.equal(wH2.level, '', 'stale level survived old host'); assert.equal(wH2.levelEpoch, 0, 'stale levelEpoch survived old host');
-
-  // Public lobby directory + AFK kick (4003) -> room re-appears 1/2 in /ws/lobbies -> 3rd peer joins immediately!
-  h2.send(JSON.stringify({ type: 'lobby', isPublic: true, afkKick: true, shareCheats: false, hostCheats: 1, level: 'part1_level1' }));
-  await waitMsg(c1, m => m.type === 'lobby' && m.isPublic === true);
-  let lob = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
-  assert.equal(lob.lobbies.length, 0, '2/2 full room must not appear in /ws/lobbies');
-  h2.send(JSON.stringify({ type: 'kick', reason: 'afk' }));
-  assert.equal((await c1.closed).code, 4003, 'Node relay kick did not close client with 4003');
-  await waitMsg(h2, m => m.type === 'peer_left' && m.role === 'client');
-  lob = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
-  assert.equal(lob.lobbies.length, 1, '1/2 public room did not reappear in /ws/lobbies after AFK kick');
-  assert.equal(lob.lobbies[0].room, 'R1');
-  const c2 = await open('R1');
-  const wC2 = await waitMsg(c2, m => m.type === 'welcome');
-  assert.equal(wC2.role, 'client');
-  assert.equal(wC2.peers, 2);
-
-  // Wave 3A (room R2): manual kick bans the visitor cid, AFK kick does not, client host_end is ignored,
-  // host host_end clears the room from /ws/lobbies plus bans/level with no peer_left leak.
-  const h3 = await open('R2', 'host');
-  await waitMsg(h3, m => m.type === 'welcome');
-  const v1 = await open('R2', 'client', 'VISITOR1');
-  await waitMsg(v1, m => m.type === 'welcome');
-  h3.send(JSON.stringify({ type: 'lobby', isPublic: true, afkKick: true }));
-  await waitMsg(v1, m => m.type === 'lobby' && m.isPublic === true);
-  h3.send(JSON.stringify({ type: 'level', level: 'part1_level1', epoch: 1 }));
-
-  // Manual host kick: kicked(reason host) + close 4003, peer_left, and the public room reappears 1/2 in /ws/lobbies.
-  h3.send(JSON.stringify({ type: 'kick', reason: 'host' }));
-  const kickedV1 = await waitMsg(v1, m => m.type === 'kicked');
-  assert.equal(kickedV1.reason, 'host');
-  assert.equal((await v1.closed).code, 4003, 'relay manual kick did not close client with 4003');
-  await waitMsg(h3, m => m.type === 'peer_left' && m.role === 'client');
-  let lob2 = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
-  assert.equal(lob2.lobbies.length, 1, 'kicked-open public room did not reappear in /ws/lobbies');
-  assert.equal(lob2.lobbies[0].room, 'R2');
-  assert.equal(lob2.lobbies[0].peers, 1);
-
-  // Same cid rejoin is refused with banned + 4005 BEFORE admission: the host hears NOTHING.
-  const h3Lefts = h3.msgs.filter(m => m.type === 'peer_left').length;
-  const h3Joins = h3.msgs.filter(m => m.type === 'peer_joined').length;
-  const v1b = await open('R2', 'client', 'VISITOR1');
-  const bannedMsg = await waitMsg(v1b, m => m.type === 'banned');
-  assert.equal(bannedMsg.room, 'R2');
-  assert.equal((await v1b.closed).code, 4005, 'banned cid rejoin did not close with 4005');
-  await sleep(60);
-  assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts, 'banned rejoin leaked peer_left to host');
-  assert.equal(h3.msgs.filter(m => m.type === 'peer_joined').length, h3Joins, 'banned rejoin leaked peer_joined to host');
-
-  // A different cid (VISITOR2 = Player C) joins the reopened slot cleanly.
-  const v2 = await open('R2', 'client', 'VISITOR2');
-  const wV2 = await waitMsg(v2, m => m.type === 'welcome');
-  assert.equal(wV2.role, 'client');
-  assert.equal(wV2.peers, 2);
-  await waitMsg(h3, m => m.type === 'peer_joined' && m.role === 'client');
-
-  // A client's host_end is ignored: no host_ended/kicked reply, both sockets stay open.
-  v2.send(JSON.stringify({ type: 'host_end' }));
-  await sleep(80);
-  assert(!v2.msgs.some(m => m.type === 'host_ended' || m.type === 'kicked'), 'client host_end was answered');
-  assert(v2.readyState === 1, 'client host_end closed its own socket');
-  assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts, 'client host_end disturbed the host');
-
-  // AFK kick does NOT ban the cid: the same VISITOR2 rejoins immediately.
-  h3.send(JSON.stringify({ type: 'kick', reason: 'afk' }));
-  const afkKick = await waitMsg(v2, m => m.type === 'kicked');
-  assert.equal(afkKick.reason, 'afk');
-  assert.equal((await v2.closed).code, 4003);
-  await waitMsg(h3, m => m.type === 'peer_left' && m.role === 'client');
-  const v2b = await open('R2', 'client', 'VISITOR2');
-  assert.equal((await waitMsg(v2b, m => m.type === 'welcome')).role, 'client', 'AFK kick banned the visitor cid');
-
-  // Host host_end: room leaves /ws/lobbies, client gets host_ended + 4006 (no peer_left leak), bans + level cleared.
-  const h3Lefts2 = h3.msgs.filter(m => m.type === 'peer_left').length;
-  h3.send(JSON.stringify({ type: 'host_end' }));
-  await waitMsg(v2b, m => m.type === 'host_ended');
-  assert.equal((await v2b.closed).code, 4006, 'host_end did not close client with 4006');
-  await sleep(60);
-  assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts2, 'host_end leaked peer_left to host');
-  lob2 = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
-  assert(!lob2.lobbies.some(l => l.room === 'R2'), 'room stayed listed in /ws/lobbies after host_end');
-  const v3 = await open('R2', 'client', 'VISITOR1'); // host_end cleared the kick-bans
-  const wV3 = await waitMsg(v3, m => m.type === 'welcome');
-  assert.equal(wV3.role, 'client');
-  assert.equal(wV3.level, '', 'host_end kept a stale level for the next client');
-
-  // FIFO 32-entry ban cap + new host epoch clearing bans (Node parity).
-  const h4 = await open('R3', 'host');
-  await waitMsg(h4, m => m.type === 'welcome');
-  for (let i = 0; i < 33; i++) {
-    const cli = await open('R3', 'client', `B${i}`);
-    await waitMsg(cli, m => m.type === 'welcome');
-    h4.send(JSON.stringify({ type: 'kick', reason: 'host' }));
-    assert.equal((await cli.closed).code, 4003);
-    await waitMsg(h4, m => m.type === 'peer_left' && m.role === 'client');
-  }
-  const b32Rej = await open('R3', 'client', 'B32');
-  assert.equal((await waitMsg(b32Rej, m => m.type === 'banned')).room, 'R3');
-  assert.equal((await b32Rej.closed).code, 4005, '32-entry ban cap lost newest ban B32');
-  const b0Ok = await open('R3', 'client', 'B0');
-  assert.equal((await waitMsg(b0Ok, m => m.type === 'welcome')).role, 'client', 'FIFO 32 ban cap did not evict oldest ban B0');
-  h4.close();
-  await h4.closed;
-  await waitMsg(b0Ok, m => m.type === 'peer_left' && m.role === 'host');
-  const h4b = await open('R3', 'host');
-  assert.equal((await waitMsg(h4b, m => m.type === 'welcome')).epoch, 2);
-  b0Ok.close();
-  await b0Ok.closed;
-  await waitMsg(h4b, m => m.type === 'peer_left' && m.role === 'client');
-  const b32Clear = await open('R3', 'client', 'B32');
-  assert.equal((await waitMsg(b32Clear, m => m.type === 'welcome')).role, 'client', 'new host epoch did not clear kick-bans');
-
-  h2.close(); c2.close(); h3.close(); v3.close(); h4b.close(); b32Clear.close();
-  await Promise.all([h2.closed, c2.closed, h3.closed, v3.closed, h4b.closed, b32Clear.closed]);
+  // Proof that a frame did NOT arrive, without sleeping. At delay 0 the relay forwards inside the handler of the frame that
+  // caused it, so a ping's pong on each sender means the relay handled all it sent before, and a second ping's pong on each
+  // observer arrives after everything the relay queued to it before (delivered). settled() also waits until the relay holds
+  // no socket for a client that saw its close, so every teardown handler (peer_left, lobby updates) ran too. A refused socket
+  // lingers ~200 ms there (coop_relay.mjs close(): undici never ends its side, the relay's destroy timer does): only leak
+  // checks after a close pay that.
+  const ping = ws => ws.readyState !== 1 ? null : new Promise(r => { ws.pongs.push(r); ws.send('{"type":"ping"}'); ws.closed.then(r); });
+  const delivered = async (...obs) => {
+    await Promise.all(obs.map(ping));
+    await Promise.all(obs.map(ping));
+  };
+  const settled = async (...obs) => {
+    await Promise.all(obs.map(ping));
+    for (const end = performance.now() + 1500; upgraded > socks.filter(w => w.readyState !== 3).length; await sleep(1))
+      if (performance.now() > end) throw new Error(`relay kept ${upgraded} sockets for ${socks.filter(w => w.readyState !== 3).length} open clients`);
+    await new Promise(r => setImmediate(r));
+    await Promise.all(obs.map(ping));
+  };
+  await run({ port, open, waitMsg, delivered, settled });
+  await Promise.all(socks.map(ws => { ws.close(); return ws.closed; }));
   const tClose = performance.now();
   await new Promise((ok, bad) => {
     const t = setTimeout(() => bad(new Error('server.close() hung (>500ms)')), 500);
     server.close(() => { clearTimeout(t); ok(); });
   });
-  console.log(`PASS relay (Node): role/epoch/levelEpoch/ping-pong/full/4002/level-clear/close-code/cid kick-ban 4003+4005/AFK no-ban/host_end 4006/clean-shutdown (${Math.round(performance.now() - tClose)}ms)`);
+  return performance.now() - tClose;
+}
+
+async function checkNodeRelay() {
+  const closeMs = await Promise.all([
+    relayLane(async ({ port, open, delivered }) => {
+      // A reserved opcode (3) is refused with 1002 and never reaches the partner (it would kill the partner's socket).
+      const net = await import('node:net');
+      const peer = await open('rsv', 'client');
+      const raw = net.connect(port, '127.0.0.1'); let rx = Buffer.alloc(0); raw.on('data', d => { rx = Buffer.concat([rx, d]); });
+      const rawWait = (pred, what) => new Promise((ok, bad) => {
+        const t = setTimeout(() => bad(new Error(`raw relay socket: no ${what}; got ${JSON.stringify(rx.toString('latin1'))}`)), 1500);
+        const f = () => { if (pred()) { clearTimeout(t); raw.off('data', f); ok(); } };
+        raw.on('data', f); f();
+      });
+      raw.write('GET /ws/rsv?role=host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+      await rawWait(() => rx.includes('\r\n\r\n'), 'upgrade response');
+      raw.write(Buffer.from([0x83, 0x80, 0, 0, 0, 0])); // FIN + opcode 3, masked, empty payload
+      await rawWait(() => { const i = rx.indexOf(0x88); return i >= 0 && rx.length >= i + 4; }, 'close frame');
+      const close = rx.indexOf(Buffer.from([0x88]));
+      assert(close >= 0 && rx.readUInt16BE(close + 2) === 1002, 'relay must close a reserved-opcode sender with 1002');
+      raw.destroy();
+      await delivered(peer);
+      assert(peer.readyState === 1 && peer.msgs.every(m => !(m instanceof Uint8Array)), 'reserved opcode must not reach the partner');
+      peer.close();
+      await peer.closed;
+    }),
+    relayLane(async ({ open, waitMsg, delivered, settled, port }) => {
+      // Auto-role, host level sticky while live, explicit role collision (4002), full room (4001) without peer_left leak.
+      const h1 = await open('R1');
+      const wH1 = await waitMsg(h1, m => m.type === 'welcome');
+      assert.equal(wH1.role, 'host'); assert.equal(wH1.epoch, 1); assert.equal(wH1.level, ''); assert.equal(wH1.levelEpoch, 0);
+      h1.send(JSON.stringify({ type: 'level', level: 'part1_level1', epoch: wH1.epoch, levelEpoch: 2, diff: (1 << 16) | 3 }));
+      await delivered(h1);
+
+      // Explicit role=host while host present -> rejected 4002 (NOT flipped to client!).
+      const dupHost = await open('R1', 'host');
+      const rejRole = await waitMsg(dupHost, m => m.type === 'role_taken');
+      assert.equal(rejRole.role, 'host');
+      assert.equal((await dupHost.closed).code, 4002);
+
+      // Client auto-joins and receives host's live level + epoch + levelEpoch.
+      const c1 = await open('R1');
+      const wC1 = await waitMsg(c1, m => m.type === 'welcome');
+      assert.equal(wC1.role, 'client'); assert.equal(wC1.level, 'part1_level1'); assert.equal(wC1.epoch, 1); assert.equal(wC1.levelEpoch, 2);
+      await waitMsg(h1, m => m.type === 'peer_joined' && m.role === 'client');
+
+      // JSON keepalive ping -> local pong reply, NEVER forwarded to peer!
+      c1.send(JSON.stringify({ type: 'ping' }));
+      await waitMsg(c1, m => m.type === 'pong');
+      await delivered(c1, h1);
+      assert(!h1.msgs.some(m => m.type === 'ping' || m.type === 'pong'), 'Node relay leaked keepalive ping/pong to peer');
+
+      // 3rd peer rejected with 4001 and must NOT emit peer_left to h1 or c1.
+      const third = await open('R1');
+      await waitMsg(third, m => m.type === 'full');
+      assert.equal((await third.closed).code, 4001);
+
+      // A peer's text is only ping, host level (<256B), or WebRTC signaling (rtc_offer/rtc_answer/rtc_ice, <=20 KiB).
+      c1.send(JSON.stringify({ type: 'welcome', role: 'client', epoch: 99, peers: 2 }));
+      h1.send(JSON.stringify({ type: 'level', level: 'x);|player->c_kill(1', epoch: wH1.epoch }));
+      h1.send(JSON.stringify({ type: 'level', level: 'part1_level2', epoch: wH1.epoch, levelEpoch: -1 }));
+      h1.send(JSON.stringify({ type: 'level', level: 'part1_level2', pad: 'a'.repeat(520) })); // >=512 B ctrl rejected
+      // Strict WebRTC signaling: role enforcement, field whitelisting, and size caps.
+      h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0\r\no=host', extra: 'strip-me' }));
+      c1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0\r\no=forged-client' })); // client cannot send offer
+      h1.send(JSON.stringify({ type: 'rtc_offer', sdp: '' })); // empty SDP rejected
+      h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'x'.repeat(16385) })); // >16 KiB SDP rejected
+      c1.send(JSON.stringify({ type: 'rtc_answer', sdp: 'v=0\r\no=client', extra: 'strip-me' }));
+      h1.send(JSON.stringify({ type: 'rtc_answer', sdp: 'v=0\r\no=forged-host' })); // host cannot send answer
+      h1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: 'candidate:1 1 UDP 1 1.2.3.4 9 typ host', sdpMid: '0', sdpMLineIndex: 0, evil: 1 } }));
+      c1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: '', sdpMid: 'm'.repeat(90), sdpMLineIndex: 'bad' } }));
+      c1.send(JSON.stringify({ type: 'rtc_ice', cand: { candidate: 'c'.repeat(1025), sdpMid: '0', sdpMLineIndex: 0 } })); // >1024 B ICE rejected
+      h1.send(JSON.stringify({ type: 'rtc_offer', sdp: 'v=0', pad: 'p'.repeat(20500) })); // >20 KiB text rejected
+      const rxOffer = await waitMsg(c1, m => m.type === 'rtc_offer');
+      assert.deepEqual(rxOffer, { type: 'rtc_offer', sdp: 'v=0\r\no=host', epoch: 1 });
+      const rxAnswer = await waitMsg(h1, m => m.type === 'rtc_answer');
+      assert.deepEqual(rxAnswer, { type: 'rtc_answer', sdp: 'v=0\r\no=client', epoch: 1 });
+      const rxIceC = await waitMsg(c1, m => m.type === 'rtc_ice');
+      assert.deepEqual(rxIceC, { type: 'rtc_ice', cand: { candidate: 'candidate:1 1 UDP 1 1.2.3.4 9 typ host', sdpMid: '0', sdpMLineIndex: 0 }, epoch: 1 });
+      const rxIceH = await waitMsg(h1, m => m.type === 'rtc_ice');
+      assert.deepEqual(rxIceH, { type: 'rtc_ice', cand: { candidate: '', sdpMid: 'm'.repeat(64), sdpMLineIndex: null }, epoch: 1 });
+      await delivered(h1, c1);
+      assert(!h1.msgs.some(m => m.type === 'welcome' && m.epoch === 99), 'relay forwarded a forged welcome to the host');
+      assert(!c1.msgs.some(m => m.type === 'level' && /\|/.test(m.level)), 'relay forwarded a level with a jump-line separator');
+      assert(!c1.msgs.some(m => m.type === 'level' && m.levelEpoch === -1), 'relay forwarded negative levelEpoch');
+      assert(!c1.msgs.some(m => m.type === 'level' && m.level === 'part1_level2'), 'relay forwarded >=512 B level message');
+      assert.equal(h1.msgs.filter(m => m.type === 'rtc_offer').length, 0, 'relay allowed client to send rtc_offer');
+      assert.equal(c1.msgs.filter(m => m.type === 'rtc_answer').length, 0, 'relay allowed host to send rtc_answer');
+      assert.equal(c1.msgs.filter(m => m.type === 'rtc_offer').length, 1, 'relay forwarded oversized/empty rtc_offer');
+      assert.equal(h1.msgs.filter(m => m.type === 'rtc_ice').length, 1, 'relay forwarded >1024 B rtc_ice');
+      await settled(h1, c1);
+      assert(!h1.msgs.some(m => m.type === 'peer_left'), 'rejected 3rd peer leaked peer_left to host');
+      assert(!c1.msgs.some(m => m.type === 'peer_left'), 'rejected 3rd peer leaked peer_left to client');
+
+      // Host leaves -> client gets peer_left AND level + levelEpoch are cleared for next host!
+      h1.close(4000, 'bye');
+      assert.equal((await h1.closed).code, 4000, 'relay must echo client close code');
+      await waitMsg(c1, m => m.type === 'peer_left' && m.role === 'host');
+
+      const h2 = await open('R1', 'host');
+      const wH2 = await waitMsg(h2, m => m.type === 'welcome');
+      assert.equal(wH2.role, 'host'); assert.equal(wH2.epoch, 2); assert.equal(wH2.level, '', 'stale level survived old host'); assert.equal(wH2.levelEpoch, 0, 'stale levelEpoch survived old host');
+
+      // Public lobby directory + AFK kick (4003) -> room re-appears 1/2 in /ws/lobbies -> 3rd peer joins immediately!
+      h2.send(JSON.stringify({ type: 'lobby', isPublic: true, afkKick: true, shareCheats: false, hostCheats: 1, level: 'part1_level1' }));
+      await waitMsg(c1, m => m.type === 'lobby' && m.isPublic === true);
+      let lob = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
+      const beat = async p => (await (await fetch(`http://127.0.0.1:${port}/ws/lobbies?p=${p}`)).json()).online;
+      assert.deepEqual([lob.online, await beat('pageAAAA1'), await beat('pageBBBB2'), await beat('pageAAAA1'), await beat('bad%20id!'), await beat('x')], [0, 1, 2, 2, 2, 2], 'relay online count');
+      assert.equal(lob.lobbies.length, 0, '2/2 full room must not appear in /ws/lobbies');
+      h2.send(JSON.stringify({ type: 'kick', reason: 'afk' }));
+      assert.equal((await c1.closed).code, 4003, 'Node relay kick did not close client with 4003');
+      await waitMsg(h2, m => m.type === 'peer_left' && m.role === 'client');
+      lob = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
+      assert.equal(lob.lobbies.length, 1, '1/2 public room did not reappear in /ws/lobbies after AFK kick');
+      assert.equal(lob.lobbies[0].room, 'R1');
+      const c2 = await open('R1');
+      const wC2 = await waitMsg(c2, m => m.type === 'welcome');
+      assert.equal(wC2.role, 'client');
+      assert.equal(wC2.peers, 2);
+    }),
+    relayLane(async ({ open, waitMsg, delivered, settled, port }) => {
+      // Wave 3A (room R2): manual kick bans the visitor cid, AFK kick does not, client host_end is ignored,
+      // host host_end clears the room from /ws/lobbies plus bans/level with no peer_left leak.
+      const h3 = await open('R2', 'host');
+      await waitMsg(h3, m => m.type === 'welcome');
+      const v1 = await open('R2', 'client', 'VISITOR1');
+      await waitMsg(v1, m => m.type === 'welcome');
+      h3.send(JSON.stringify({ type: 'lobby', isPublic: true, afkKick: true }));
+      await waitMsg(v1, m => m.type === 'lobby' && m.isPublic === true);
+      h3.send(JSON.stringify({ type: 'level', level: 'part1_level1', epoch: 1 }));
+
+      // Manual host kick: kicked(reason host) + close 4003, peer_left, and the public room reappears 1/2 in /ws/lobbies.
+      h3.send(JSON.stringify({ type: 'kick', reason: 'host' }));
+      const kickedV1 = await waitMsg(v1, m => m.type === 'kicked');
+      assert.equal(kickedV1.reason, 'host');
+      assert.equal((await v1.closed).code, 4003, 'relay manual kick did not close client with 4003');
+      await waitMsg(h3, m => m.type === 'peer_left' && m.role === 'client');
+      let lob2 = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
+      assert.equal(lob2.lobbies.length, 1, 'kicked-open public room did not reappear in /ws/lobbies');
+      assert.equal(lob2.lobbies[0].room, 'R2');
+      assert.equal(lob2.lobbies[0].peers, 1);
+
+      // Same cid rejoin is refused with banned + 4005 BEFORE admission: the host hears NOTHING.
+      const h3Lefts = h3.msgs.filter(m => m.type === 'peer_left').length;
+      const h3Joins = h3.msgs.filter(m => m.type === 'peer_joined').length;
+      const v1b = await open('R2', 'client', 'VISITOR1');
+      const bannedMsg = await waitMsg(v1b, m => m.type === 'banned');
+      assert.equal(bannedMsg.room, 'R2');
+      assert.equal((await v1b.closed).code, 4005, 'banned cid rejoin did not close with 4005');
+      await settled(h3);
+      assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts, 'banned rejoin leaked peer_left to host');
+      assert.equal(h3.msgs.filter(m => m.type === 'peer_joined').length, h3Joins, 'banned rejoin leaked peer_joined to host');
+
+      // A different cid (VISITOR2 = Player C) joins the reopened slot cleanly.
+      const v2 = await open('R2', 'client', 'VISITOR2');
+      const wV2 = await waitMsg(v2, m => m.type === 'welcome');
+      assert.equal(wV2.role, 'client');
+      assert.equal(wV2.peers, 2);
+      await waitMsg(h3, m => m.type === 'peer_joined' && m.role === 'client');
+
+      // A client's host_end is ignored: no host_ended/kicked reply, both sockets stay open.
+      v2.send(JSON.stringify({ type: 'host_end' }));
+      await delivered(v2, h3);
+      assert(!v2.msgs.some(m => m.type === 'host_ended' || m.type === 'kicked'), 'client host_end was answered');
+      assert(v2.readyState === 1, 'client host_end closed its own socket');
+      assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts, 'client host_end disturbed the host');
+
+      // AFK kick does NOT ban the cid: the same VISITOR2 rejoins immediately.
+      h3.send(JSON.stringify({ type: 'kick', reason: 'afk' }));
+      const afkKick = await waitMsg(v2, m => m.type === 'kicked');
+      assert.equal(afkKick.reason, 'afk');
+      assert.equal((await v2.closed).code, 4003);
+      await waitMsg(h3, m => m.type === 'peer_left' && m.role === 'client');
+      const v2b = await open('R2', 'client', 'VISITOR2');
+      assert.equal((await waitMsg(v2b, m => m.type === 'welcome')).role, 'client', 'AFK kick banned the visitor cid');
+
+      // Host host_end: room leaves /ws/lobbies, client gets host_ended + 4006 (no peer_left leak), bans + level cleared.
+      const h3Lefts2 = h3.msgs.filter(m => m.type === 'peer_left').length;
+      h3.send(JSON.stringify({ type: 'host_end' }));
+      await waitMsg(v2b, m => m.type === 'host_ended');
+      assert.equal((await v2b.closed).code, 4006, 'host_end did not close client with 4006');
+      await settled(h3);
+      assert.equal(h3.msgs.filter(m => m.type === 'peer_left').length, h3Lefts2, 'host_end leaked peer_left to host');
+      lob2 = await (await fetch(`http://127.0.0.1:${port}/ws/lobbies`)).json();
+      assert(!lob2.lobbies.some(l => l.room === 'R2'), 'room stayed listed in /ws/lobbies after host_end');
+      const v3 = await open('R2', 'client', 'VISITOR1'); // host_end cleared the kick-bans
+      const wV3 = await waitMsg(v3, m => m.type === 'welcome');
+      assert.equal(wV3.role, 'client');
+      assert.equal(wV3.level, '', 'host_end kept a stale level for the next client');
+    }),
+    relayLane(async ({ open, waitMsg }) => {
+      // FIFO 32-entry ban cap + new host epoch clearing bans (Node parity).
+      const h4 = await open('R3', 'host');
+      await waitMsg(h4, m => m.type === 'welcome');
+      for (let i = 0; i < 33; i++) {
+        const cli = await open('R3', 'client', `B${i}`);
+        await waitMsg(cli, m => m.type === 'welcome');
+        h4.send(JSON.stringify({ type: 'kick', reason: 'host' }));
+        assert.equal((await cli.closed).code, 4003);
+        await waitMsg(h4, m => m.type === 'peer_left' && m.role === 'client');
+      }
+      const b32Rej = await open('R3', 'client', 'B32');
+      assert.equal((await waitMsg(b32Rej, m => m.type === 'banned')).room, 'R3');
+      assert.equal((await b32Rej.closed).code, 4005, '32-entry ban cap lost newest ban B32');
+      const b0Ok = await open('R3', 'client', 'B0');
+      assert.equal((await waitMsg(b0Ok, m => m.type === 'welcome')).role, 'client', 'FIFO 32 ban cap did not evict oldest ban B0');
+      h4.close();
+      await h4.closed;
+      await waitMsg(b0Ok, m => m.type === 'peer_left' && m.role === 'host');
+      const h4b = await open('R3', 'host');
+      assert.equal((await waitMsg(h4b, m => m.type === 'welcome')).epoch, 2);
+      b0Ok.close();
+      await b0Ok.closed;
+      await waitMsg(h4b, m => m.type === 'peer_left' && m.role === 'client');
+      const b32Clear = await open('R3', 'client', 'B32');
+      assert.equal((await waitMsg(b32Clear, m => m.type === 'welcome')).role, 'client', 'new host epoch did not clear kick-bans');
+    }),
+  ]);
+  console.log(`PASS relay (Node): role/epoch/levelEpoch/ping-pong/full/4002/level-clear/close-code/cid kick-ban 4003+4005/AFK no-ban/host_end 4006/clean-shutdown (${Math.round(Math.max(...closeMs))}ms)`);
 }
 
 async function checkWorkerDO() {
@@ -433,7 +525,7 @@ async function checkWorkerDO() {
       return sockets[idx];
     };
     const h1 = await join();
-    const defLobby = { isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false };
+    const defLobby = { isPublic: false, afkKick: true, shareCheats: false, hostCheats: 0, diff: -1, peerReady: false, quick: false };
     assert.deepEqual(h1.sent[0], { type: 'welcome', role: 'host', room: 'R1', epoch: 1, peers: 1, level: '', levelEpoch: 0, lobby: defLobby });
     assert.equal(alarmAt, 16000, 'DO did not schedule 15s heartbeat alarm on join');
     await room.webSocketMessage(h1, JSON.stringify({ type: 'level', level: 'part1_level1', epoch: 1, levelEpoch: 2, diff: (1 << 16) | 3 }));
@@ -600,6 +692,8 @@ async function checkWorkerDO() {
         body: JSON.stringify({ room: `PUB${i}`, seq: 1, level: 'part1_level1', diff: 65539, afkKick: true, shareCheats: false, peers: 1, inGame: true }),
       }));
     }
+    const beat = async p => (await (await dir.fetch(new Request(`https://lobbies/ws/lobbies?p=${p}`))).json()).online;
+    assert.deepEqual([await beat('pageAAAA1'), await beat('pageBBBB2'), await beat('pageAAAA1'), await beat('x')], [1, 2, 2, 2], 'CoopDirectory online count');
     const list1 = await (await dir.fetch(new Request('https://lobbies/ws/lobbies'))).json();
     assert.equal(list1.lobbies.length, 24);
     assert.equal(listCalls, 1, 'initial CoopDirectory GET did not call storage.list');
@@ -815,7 +909,7 @@ async function checkWebCoopHarness() {
     };
     class FakeWS {
       constructor(u) { this.url = String(u); this.readyState = 1; this.bufferedAmount = 0; this.out = []; sock = this; }
-      send(d) { this.out.push(d); }
+      send(d) { this.out.push(d instanceof Uint8Array ? d.slice() : d); }
       close(code = 1000, reason = '') { this.readyState = 3; this.closed = { code, reason }; }
       emitText(o) { this.onmessage?.({ data: JSON.stringify(o) }); }
       emitBin(u8) { this.onmessage?.({ data: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) }); }
@@ -844,14 +938,16 @@ async function checkWebCoopHarness() {
     if (opts.fetch) ctx.fetch = opts.fetch;
     if (opts.localStorage) ctx.localStorage = opts.localStorage;
     if (opts.sessionStorage) ctx.sessionStorage = opts.sessionStorage;
+    if (opts.back) ctx.MPResume = { back: opts.back };
     ctx.window = ctx;
     vm.runInNewContext(coopJS, ctx);
-    const cap = divs[0], hpBar = divs[1], coopPill = divs[2], coopLobby = divs[3];
+    const cap = divs[0], hpBar = divs[1];
+    const mbText = (off, n) => { let t = ''; for (let i = 0; i < n && HEAPU8[MB_BASE + off + i]; i++) t += String.fromCharCode(HEAPU8[MB_BASE + off + i]); return t; };
     const tick = intervals.find(i => i.ms === 33 || i.ms === 66).fn;
     const draw = intervals.find(i => i.ms === 200).fn;
     const keepalive = intervals.find(i => i.ms === 10000).fn;
     const stepRaf = () => { const fn = rafs.shift(); if (fn) fn(); };
-    return { ctx, sock: () => sock, timers, tick, draw, keepalive, stepRaf, rafCount: () => rafs.length, cap, hpBar, pill: hpBar, pillEls: hpBar._qMap, coopPill, coopPillEls: coopPill._qMap, coopLobby, coopLobbyEls: coopLobby._qMap, wpRoot, wpEls: wpRoot._qMap,
+    return { ctx, sock: () => sock, timers, tick, draw, keepalive, stepRaf, rafCount: () => rafs.length, cap, hpBar, pill: hpBar, pillEls: hpBar._qMap, mbText, divs, wpRoot, wpEls: wpRoot._qMap,
       HEAPU8, HEAPU32, HEAPF32, BASE, GS_BASE, CAM_BASE, HUD_BASE, MB_BASE,
       setNow: v => { now = v; }, setDocHidden: v => { doc.hidden = !!v; }, setFfOk: v => { ffOk = v; }, setFfMode: v => { ffMode = v; },
       setFfLevel: v => { ffLevel = v; }, setFfFlags: v => { ffFlags = v; }, ffSends,
@@ -1247,13 +1343,61 @@ async function checkWebCoopHarness() {
   assert.equal(p2pC.ctx.__mpCoop.p2pRx, 1, 'client did not receive K_STATE over P2P DataChannel');
   assert.equal(p2pH.ctx.__mpCoop.wsTx, wsTxBefore, 'host duplicated P2P packet onto WS');
   assert.equal(p2pC.ctx.__mpCoop.wsRx, wsRxBefore, 'client wsRx incremented for P2P packet');
-  // Instant zero-glitch failover via _dropP2p(): suppresses P2P and immediately resumes over WS.
+  // P2P backpressure (>=16 KiB): must drop stale K_STATE instead of poisoning TCP WS!
+  const dropBefore = p2pH.ctx.__mpCoop.droppedPackets;
+  hostPc.dc.bufferedAmount = 16384;
+  p2pH.tick();
+  assert.equal(p2pH.ctx.__mpCoop.droppedPackets, dropBefore + 1, 'P2P backpressure did not drop stale snapshot');
+  assert.equal(p2pH.ctx.__mpCoop.p2pTx, 1, 'P2P sent despite bufferedAmount >= 16384');
+  assert.equal(p2pH.ctx.__mpCoop.wsTx, wsTxBefore, 'P2P backpressure leaked stale snapshot onto TCP WS');
+  hostPc.dc.bufferedAmount = 0;
+  // Transient P2P drop (not _dropP2p): reverts to WS immediately, then auto-renegotiates P2P after 5s backoff.
+  const rtcBeforeRetry = rtcInstances.length;
+  hostPc.dc.close();
+  assert.equal(p2pH.ctx.__mpCoop.transport, 'ws', 'dc.close did not revert transport to ws');
+  p2pH.setNow(6999); p2pH.tick();
+  assert.equal(rtcInstances.length, rtcBeforeRetry, 'P2P retried before 5s backoff elapsed');
+  p2pH.setNow(7001); p2pH.tick();
+  await flushMicrotasks();
+  assert.equal(rtcInstances.length, rtcBeforeRetry + 1, 'Host did not auto-renegotiate P2P after 5s backoff');
+  const hostPc2 = rtcInstances[rtcInstances.length - 1];
+  // Instant zero-glitch failover via _dropP2p(): suppresses P2P and immediately resumes over WS (no auto-retry).
+  const wsTxBeforeDrop = p2pH.ctx.__mpCoop.wsTx;
   p2pH.ctx.__mpCoop._dropP2p();
   assert.equal(p2pH.ctx.__mpCoop.transport, 'ws', '_dropP2p did not revert transport to ws');
-  assert(hostPc.closed, '_dropP2p did not close RTCPeerConnection');
+  assert(hostPc2.closed, '_dropP2p did not close RTCPeerConnection');
   p2pH.tick();
-  assert.equal(p2pH.ctx.__mpCoop.wsTx, wsTxBefore + 1, 'host did not immediately resume binary TX over WS after _dropP2p');
+  assert.equal(p2pH.ctx.__mpCoop.wsTx, wsTxBeforeDrop + 1, 'host did not immediately resume binary TX over WS after _dropP2p');
   assert.equal(p2pH.ctx.__mpCoop.p2pTx, 1, 'p2pTx kept incrementing after _dropP2p');
+  p2pH.setNow(50000); p2pH.tick();
+  assert.equal(rtcInstances.length, rtcBeforeRetry + 1, '_dropP2p suppression was violated by auto-retry');
+  // WS binary backpressure (>=16 KiB) drops K_STATE while keeping 48 KiB headroom for control JSON (<64 KiB).
+  const wsDropBefore = p2pH.ctx.__mpCoop.droppedPackets, wsTxBeforeBp = p2pH.ctx.__mpCoop.wsTx;
+  p2pH.sock().bufferedAmount = 20000;
+  p2pH.tick();
+  assert.equal(p2pH.ctx.__mpCoop.droppedPackets, wsDropBefore + 1, 'WS >=16KiB did not drop K_STATE');
+  assert.equal(p2pH.ctx.__mpCoop.wsTx, wsTxBeforeBp, 'WS sent K_STATE despite bufferedAmount >= 16384');
+  const outBeforeCtrl = p2pH.sock().out.length;
+  assert.equal(p2pH.ctx.__mpCoop.kickPartner(), true, 'control JSON was blocked below 64 KiB');
+  assert.equal(p2pH.sock().out.length, outBeforeCtrl + 1, 'control JSON did not send with 20 KiB buffered');
+  p2pH.sock().bufferedAmount = 0;
+  // 10,000-tick sustained zero-leak stress test (host <-> client binary exchange + clean disconnect).
+  const stressH = makePeer('?coop=STRS&coop_role=host&coop_p2p=0');
+  const stressC = makePeer('?coop=STRS&coop_role=client&coop_p2p=0');
+  stressH.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 2, level: '' });
+  stressC.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: '' });
+  for (let i = 1; i <= 10000; i++) {
+    stressH.setNow(i * 33); stressC.setNow(i * 33);
+    stressH.tick();
+    const pkt = stressH.sock().out.pop();
+    assert(pkt instanceof Uint8Array, `stress tick ${i} did not emit binary K_STATE`);
+    stressC.sock().emitBin(pkt);
+  }
+  assert.equal(stressH.ctx.__mpCoop.txPackets, 10000, '10k stress txPackets mismatch');
+  assert.equal(stressC.ctx.__mpCoop.rxPackets, 10000, '10k stress rxPackets mismatch');
+  assert.equal(stressH.ctx.__mpCoop.droppedPackets, 0, '10k stress unexpected drops');
+  stressC.sock().emitClose(4006, 'host_ended');
+  assert.equal(stressC.ctx.__mpCoop.linkState, 'off', 'clean disconnect after 10k ticks did not reach off');
   // Watchdog: client on P2P with no P2P RX for >1500ms reverts cleanly to WS.
   p2pC.setNow(3600);
   p2pC.tick();
@@ -1367,7 +1511,6 @@ async function checkWebCoopHarness() {
   const solo = makePeer('?coop_afk_ms=4000');
   assert.equal(solo.ctx.__mpCoop.room, '', 'solo boot must not auto-join a room');
   assert.equal(solo.sock(), null, 'solo boot must not open WebSocket before opt-in');
-  assert.equal(solo.coopPill.hasAttribute('data-show'), false, '#coop-pill must stay hidden in Solo');
   assert.equal(solo.rafCount(), 0, 'wpLoop must not schedule rAF while Solo');
   solo.tick();
   assert.equal(solo.ctx.__mpCoop.menuBridge, true, 'MenuBridge v2 not detected');
@@ -1439,37 +1582,22 @@ async function checkWebCoopHarness() {
   assert.equal(typoJoin.ctx.__mpCoop.room, '', '4004 no_host kept stale room');
   assert.equal(typoJoin.cap._qMap['.cc-txt'].textContent, 'GAME NOT FOUND');
 
-  // (o) Minimalist #coop-pill states (Menu mode 1 only!) + strict zero-gameplay-bloat (mode 3 hides BOTH overlays)
+  // (o) The state a room shows is the text of native lines (MenuBridge): 100 at +152, 101 at +216, tooltips +632, +728, +824. No page overlay.
   //     + mid-level join sync (never skip gm_init when GSF_LEVEL already active at WELCOME).
-  const pHost = makePeer('?coop=PILL1&coop_role=host');
-  pHost.setGsMode(1); // native Co-op menu page open (gamestate mode 1)
-  pHost.draw();
-  assert.equal(pHost.coopPill.hasAttribute('data-show'), true, '#coop-pill hidden while linking');
-  assert.equal(pHost.coopPillEls['.cp-st'].textContent, 'LINKING');
+  const pHost = makePeer('?coop=ROOM1&coop_role=host');
+  const lines = p => [p.mbText(152, 64), p.mbText(216, 32), p.mbText(824, 96)];
+  pHost.setGsMode(1); // the menu is on screen
+  pHost.tick();
   pHost.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 1, level: '' });
-  pHost.draw();
-  assert.equal(pHost.coopPillEls['.cp-code'].textContent, 'PILL1');
-  assert.equal(pHost.coopPillEls['.cp-st'].textContent, '1/2 OPEN');
-  assert.equal(pHost.coopPill.classList.contains('wait'), true, '1/2 OPEN pill should have crimson wait accent');
-  assert.equal(pHost.rafCount(), 0, 'wpLoop must not run while waiting in 1/2 OPEN');
-  assert.equal(pHost.coopLobby.hasAttribute('data-show'), false, '#coop-lobby must hide while in a room');
+  assert.deepEqual(lines(pHost), ['Invite ROOM1', 'End Co-op', 'Invite a friend or start playing - they join you']);
+  assert.equal(pHost.rafCount(), 0, 'wpLoop must not run while waiting 1/2');
   pHost.sock().emitText({ type: 'peer_joined', role: 'client', epoch: 1 });
-  pHost.draw();
-  assert.equal(pHost.coopPillEls['.cp-st'].textContent, '2/2');
-  assert.equal(pHost.coopPill.classList.contains('wait'), false, '2/2 pill should drop crimson wait accent');
-  assert.notEqual(pHost.coopPillEls['.cp-kick'].style.display, 'none', 'connected host pill missing KICK');
-  assert.equal(pHost.coopPillEls['.cp-leave'].textContent, 'END');
+  assert.deepEqual(lines(pHost), ['Game ROOM1', 'End Co-op', 'Partner joined - waiting for Ready']);
   pHost.sock().emitText({ type: 'ready', ready: true });
-  pHost.draw();
-  assert.equal(pHost.coopPillEls['.cp-st'].textContent, '2/2 READY');
-  // Zero-gameplay-bloat contract: in LIVE GAMEPLAY (mode 3) both #coop-pill and #coop-lobby must be gone.
-  pHost.setGsMode(3);
-  pHost.draw();
-  assert.equal(pHost.coopPill.hasAttribute('data-show'), false, '#coop-pill leaked into live gameplay');
-  assert.equal(pHost.coopLobby.hasAttribute('data-show'), false, '#coop-lobby leaked into live gameplay');
-  pHost.setGsMode(1);
+  assert.equal(lines(pHost)[2], 'Partner ready - pick a chapter or New Game');
   pHost.ctx.__mpCoop.leaveRoom(true);
-  assert.equal(pHost.coopPill.hasAttribute('data-show'), false, '#coop-pill did not hide after leaveRoom');
+  assert.deepEqual(lines(pHost).slice(0, 2), ['Quick Join', 'Host Game']);
+  assert(!/coop-pill/.test(coopJS), 'a room\'s state belongs to the native menu, not to a page overlay');
 
   const midJoin = makePeer('');
   midJoin.setFfFlags(3); // GSF_LEVEL | GSF_PLAYER already active (mid-level Solo/Pause)
@@ -1493,20 +1621,25 @@ async function checkWebCoopHarness() {
   const privBoot = makePeer('?coop=PRIV1');
   assert.equal(privBoot.ctx.__mpCoop.isPublic, false, '?coop= invite boot must stay private');
   soloPub.setGsMode(1); // Menu
-  soloPub.draw();
-  assert.equal(soloPub.coopLobby.hasAttribute('data-show'), true, '#coop-lobby did not show in Menu solo');
-  assert.equal(soloPub.coopLobbyEls['.cl-cnt'].textContent, '0 OPEN', 'empty lobby browser count wrong');
-  await new Promise(r => setImmediate(r)); // drawLobby's refreshLobbies poll settles
-  assert.equal(lobPolls, 1, 'lobby browser did not poll /ws/lobbies');
-  assert.equal(soloPub.coopLobbyEls['.cl-cnt'].textContent, '1 OPEN', 'lobby browser did not expand with open games');
-  assert(soloPub.coopLobbyEls['.cl-list'].innerHTML.includes('data-room="OPEN01"'), 'lobby list did not render OPEN01');
-  assert(soloPub.coopLobby.classList.contains('has-games'), 'lobby browser missing has-games accent');
-  soloPub.setGsMode(3); // LIVE GAMEPLAY: strict zero-gameplay-bloat
-  soloPub.draw();
-  assert.equal(soloPub.coopLobby.hasAttribute('data-show'), false, '#coop-lobby leaked into live gameplay');
-  soloPub.setGsMode(1);
-  soloPub.draw();
-  assert.equal(soloPub.coopLobby.hasAttribute('data-show'), true, '#coop-lobby did not return in Menu');
+  soloPub.draw(); soloPub.tick();
+  await new Promise(r => setImmediate(r));
+  const card = soloPub.divs.find(d => d.id === 'coop-lobby'), q$ = s => card._qMap[s];
+  assert.equal(lobPolls, 1, 'the open-games card did not ask for the games');
+  assert.equal(card.hasAttribute('data-show'), true, 'the open-games card is not on the menu');
+  assert.equal(q$('.cl-cnt').textContent, '1 OPEN');
+  assert(q$('.cl-list').innerHTML.includes('data-room="OPEN01"'), 'the open game has no JOIN');
+  soloPub.setGsMode(3); soloPub.draw();
+  assert.equal(card.hasAttribute('data-show'), false, 'the card leaked into play');
+  soloPub.setGsMode(1); soloPub.draw();
+  await new Promise(r => setImmediate(r));
+  lobPolls = 0;
+  soloPub.HEAPU32[(soloPub.MB_BASE + PARSED_MB.cmdType) >>> 2] = PARSED_MCMD.OPEN_LOBBIES;
+  soloPub.setNow(20000);
+  Atomics.store(soloPub.HEAPU32, (soloPub.MB_BASE + PARSED_MB.cmdHead) >>> 2, 1);
+  soloPub.tick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(lobPolls, 1, 'MCMD_OPEN_LOBBIES did not poll /ws/lobbies');
+  assert.equal(soloPub.mbText(248, 64), 'Part I - Ch. 1 [Playing]', 'the open game is not the first line of Open Games');
 
   // (q) quickJoin(): prefers an inGame:true lobby and skips rooms banned by a previous 4003 manual kick.
   const ssQj = storeMock();
@@ -1528,6 +1661,31 @@ async function checkWebCoopHarness() {
   await qj.ctx.__mpCoop.quickJoin();
   assert(qj.sock().url.includes('/ws/GAME01'), `quickJoin rejoined a 4003-banned room: ${qj.sock().url}`);
   assert(!qj.sock().url.includes('GAME02'), 'quickJoin URL referenced the banned room');
+
+  // (q2) Online count and Quick Join with nobody waiting: a relay without the count shows none, the count needs 2, two quick rooms meet.
+  const qmUrls = [];
+  let qmAnswer = { ok: true, lobbies: [] };
+  const qm = makePeer('', { fetch: async u => { qmUrls.push(String(u)); return { ok: true, json: async () => qmAnswer }; }, sessionStorage: storeMock() });
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+  qm.setFfLevel(''); qm.setGsMode(1); qm.tick(); await qm.ctx.__mpCoop.refreshLobbies(); await settle();
+  assert(/^\/ws\/lobbies\?p=[\w-]{16}$/.test(qmUrls[0]), `the menu poll carries no page id: ${qmUrls[0]}`);
+  assert.equal(qm.ctx.__mpCoop.online, 0, 'an answer without online must stay unknown');
+  const shown = () => qm.HEAPU32[(qm.MB_BASE + 1496) >>> 2];   // MenuBridge.online; host/cheats.c shows it from 2 up
+  qmAnswer = { ok: true, lobbies: [], online: 1 };
+  await qm.ctx.__mpCoop.refreshLobbies(); assert.equal(shown(), 1);
+  qmAnswer = { ok: true, lobbies: [], online: 7 };
+  await qm.ctx.__mpCoop.refreshLobbies(); assert.equal(shown(), 7);
+  await qm.ctx.__mpCoop.quickJoin();
+  const own = qm.ctx.__mpCoop.room;
+  assert(own && qm.ctx.__mpCoop.role === 'host' && qm.ctx.__mpCoop.isPublic, 'Quick Join with no games did not open a public one');
+  const mineRow = { room: own, level: '', inGame: false, quick: true, since: 200 };
+  qmAnswer = { ok: true, online: 7, lobbies: [mineRow, { room: 'NEWER1', level: '', inGame: false, quick: true, since: 300 }] };
+  await qm.ctx.__mpCoop.refreshLobbies(); qm.draw();
+  assert.equal(qm.ctx.__mpCoop.room, own, 'the older quick room must stay');
+  qmAnswer = { ok: true, online: 7, lobbies: [mineRow, { room: 'OLDER1', level: '', inGame: false, quick: true, since: 100 }] };
+  await qm.ctx.__mpCoop.refreshLobbies(); qm.draw();
+  assert.equal(qm.ctx.__mpCoop.room, 'OLDER1', 'the newer quick room did not go to the older one');
+  assert.equal(qm.ctx.__mpCoop.role, 'client');
 
   // (r) 2-game split: Client-side drops reload the live chapter solo via MPFF; the Host side sends host_end and never touches MPFF.
   const lvCli = makePeer('?coop=LEAVE1&coop_role=client'); // mid-level by default (ffLevel=part1_level1)
@@ -1597,9 +1755,8 @@ async function checkWebCoopHarness() {
   ringSolo.tick();
   await new Promise(r => setImmediate(r)); // quickJoin's async refresh settles
   assert.equal(ringSolo.HEAPU32[(ringSolo.MB_BASE + PARSED_MB.cmdTail) >>> 2], 2, 'cmd ring tail did not drain QUICK_JOIN/KICK_PARTNER');
-  assert.equal(ringSolo.ctx.__mpCoop.room, '', 'QUICK_JOIN opened a room with no open games');
-  assert.equal(ringSolo.sock(), null, 'QUICK_JOIN opened a WebSocket with no open games');
-  assert.equal(ringSolo.cap._qMap['.cc-txt'].textContent, 'NO OPEN GAMES · PRESS HOST TO OPEN');
+  assert(ringSolo.ctx.__mpCoop.room && ringSolo.ctx.__mpCoop.role === 'host', 'QUICK_JOIN with no open games did not open one');
+  assert.equal(ringSolo.cap._qMap['.cc-txt'].textContent, 'Game open - waiting for a player');
   const ringHost = makePeer('?coop=KP1&coop_role=host');
   ringHost.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 2, level: '' });
   ringHost.HEAPU32[(ringHost.MB_BASE + PARSED_MB.cmdType) >>> 2] = PARSED_MCMD.KICK_PARTNER;
@@ -1614,27 +1771,23 @@ async function checkWebCoopHarness() {
     fetch: async () => { tPolls++; return { ok: true, json: async () => ({ ok: true, lobbies: [{ room: 'POLL1', level: 'part1_level1', inGame: true, shareCheats: false }] }) }; },
   });
   bgPoll.setGsMode(1);
-  bgPoll.setNow(5000);
-  bgPoll.draw();
-  await new Promise(r => setImmediate(r));
-  assert.equal(tPolls, 1, 'initial drawLobby did not poll');
-  bgPoll.setNow(6000);
-  bgPoll.HEAPU32[(bgPoll.MB_BASE + PARSED_MB.cmdType) >>> 2] = PARSED_MCMD.OPEN_LOBBIES; // within 3.5s window
-  Atomics.store(bgPoll.HEAPU32, (bgPoll.MB_BASE + PARSED_MB.cmdHead) >>> 2, 1);
-  bgPoll.tick();
-  await new Promise(r => setImmediate(r));
-  assert.equal(tPolls, 1, 'background MCMD_OPEN_LOBBIES bypassed 3.5s throttle');
+  let asked = 0;
+  const menuAsks = async at => {       // host/cheats.c: on page entry and every 4 s on Root, Co-op and Open Games
+    bgPoll.setNow(at);
+    bgPoll.HEAPU32[(bgPoll.MB_BASE + PARSED_MB.cmdType + 4 * (asked % 8)) >>> 2] = PARSED_MCMD.OPEN_LOBBIES;
+    Atomics.store(bgPoll.HEAPU32, (bgPoll.MB_BASE + PARSED_MB.cmdHead) >>> 2, ++asked);
+    bgPoll.tick();
+    await new Promise(r => setImmediate(r));
+  };
+  await menuAsks(5000);
+  assert.equal(tPolls, 1, 'the menu asked for the lobbies and the page did not poll');
+  await menuAsks(5900);
+  assert.equal(tPolls, 1, 'MCMD_OPEN_LOBBIES bypassed its 1 s throttle');
   bgPoll.setDocHidden(true);
-  bgPoll.setNow(11000);
-  bgPoll.draw();
-  bgPoll.HEAPU32[(bgPoll.MB_BASE + PARSED_MB.cmdType + 4) >>> 2] = PARSED_MCMD.OPEN_LOBBIES; // while hidden
-  Atomics.store(bgPoll.HEAPU32, (bgPoll.MB_BASE + PARSED_MB.cmdHead) >>> 2, 2);
-  bgPoll.tick();
-  await new Promise(r => setImmediate(r));
+  await menuAsks(11000);
   assert.equal(tPolls, 1, 'background poll fired while document.hidden === true');
   bgPoll.setDocHidden(false);
-  bgPoll.draw();
-  await new Promise(r => setImmediate(r));
+  await menuAsks(15000);
   assert.equal(tPolls, 2, 'background poll did not resume when tab became visible');
   await bgPoll.ctx.__mpCoop.refreshLobbies(false);
   assert.equal(tPolls, 3, 'explicit refreshLobbies(false) was throttled');
@@ -1678,6 +1831,13 @@ async function checkWebCoopHarness() {
     const PREFETCH_BUF = 9472, SNAP_BUF = 9728;
     const rawSave = new Uint8Array(6000);
     for (let i = 0; i < rawSave.length; i++) rawSave[i] = (i & 63) < 48 ? 0x41 : (i & 255); // compressible
+    // web/coop.js timers are faked here (they never fire), so what is still in flight is Promise and zlib work (deflate-raw,
+    // rnSave). Wait for its effect instead of a fixed 120 ms, then 5 ms more so a late duplicate reply still shows up.
+    const settle = async done => {
+      for (const end = performance.now() + 1500; !done() && performance.now() < end;) await new Promise(r => setImmediate(r));
+      await sleep(5);
+    };
+    const isSnap = f => f instanceof Uint8Array && f[0] === 5;
     const mkInPlacePeer = (search, opts = {}) => {
       const p = makePeer(search, opts);
       p.ctx.CompressionStream = globalThis.CompressionStream;
@@ -1719,7 +1879,7 @@ async function checkWebCoopHarness() {
     cHost.sock().emitBin(req1);
     await new Promise(r => setImmediate(r));
     await cHost.ctx.RN_M.rnSave('PUT', 'Max Payne Savegames/savegame000.mps', 0, rawSave);
-    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    await settle(() => cHost.sock().out.slice(hostOut0).some(isSnap));
     const zFrames = cHost.sock().out.slice(hostOut0).filter(f => f instanceof Uint8Array && f[0] === 5);
     assert.equal(zFrames.length, 1, `expected compressed K_SNAP (1 chunk), got ${zFrames.length}`);
     assert(zFrames[0].length - 20 < rawSave.length, 'compressed K_SNAP payload was not smaller than rawSave');
@@ -1731,13 +1891,13 @@ async function checkWebCoopHarness() {
     const hostOut1 = cHost.sock().out.length;
     cHost.setNow(2500);
     cHost.sock().emitBin(req2);
-    for (let i = 0; i < 6; i++) await new Promise(r => setTimeout(r, 5));
+    await settle(() => cHost.sock().out.slice(hostOut1).some(isSnap));
     assert.equal(cHost.ffSends.length, saveCallsBefore, 'host micro-cache did not absorb 2nd K_SNAPREQ within 3s');
     assert(cHost.sock().out.slice(hostOut1).some(f => f instanceof Uint8Array && f[0] === 5), 'cached K_SNAPREQ produced no K_SNAP reply');
 
     // Deliver compressed chunks to client -> stages slot 13 in WASM RAM and sends S_LoadGame(13) without reload!
     for (const f of zFrames) cCli.sock().emitBin(f);
-    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    await settle(() => cCli.staged.length && cCli.ffSends.length);
     assert.equal(cCli.staged.length, 1, 'in-page join did not stage snapshot into slot 13');
     assert.equal(cCli.staged[0].slot, 13);
     assert.deepEqual([...cCli.staged[0].bytes], [...rawSave], 'inflated snapshot bytes mismatch');
@@ -1764,13 +1924,11 @@ async function checkWebCoopHarness() {
       fetch: async () => ({ ok: true, json: async () => ({ ok: true, lobbies: [{ room: 'SPEC1', level: 'part2_level1', inGame: true }] }) }),
     });
     specCli.setGsMode(1); specCli.setFfMode(1); specCli.setFfLevel('');
-    specCli.setNow(1000); specCli.draw();
-    await new Promise(r => setImmediate(r));
-    specCli.setNow(1200); specCli.draw();
+    specCli.setNow(1000); specCli.tick();
+    await specCli.ctx.__mpCoop.refreshLobbies();
     assert.deepEqual(specCli.prefetched, ['spec:part2_level1'], 'speculative prefetch did not fire spec:part2_level1 once the lobby list arrived');
     specCli.ctx.__mpCoop.joinRoom('SPEC1');
     assert.deepEqual(specCli.prefetched, ['spec:part2_level1', 'part2_level1'], 'JOIN on a listed room did not start its level at the click');
-    assert(specCli.coopLobbyEls['.cl-list'].innerHTML.includes('data-level="part2_level1"'), 'lobby row missing data-level attribute');
 
     const badStage = mkInPlacePeer('');
     badStage.setFfMode(1); badStage.setFfLevel('');
@@ -1782,7 +1940,7 @@ async function checkWebCoopHarness() {
     const errFrames = zFrames.map(f => { const c = f.slice(); new DataView(c.buffer).setUint32(4, errId, true); return c; });
     badStage.setNow(5000);
     for (const f of errFrames) badStage.sock().emitBin(f);
-    for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 10));
+    await settle(() => badStage.ffSends.length);
     assert(badStage.ffSends.length === 1 && badStage.ffSends[0][0].includes('gm_init(part1_level4)'), 'stage exception did not release joinHold and fall back to follow()');
 
     // Host death (COOP_F_DEAD = 8) invalidates lastSnap micro-cache so next K_SNAPREQ recaptures.
@@ -1900,6 +2058,47 @@ async function checkWebCoopHarness() {
     assert.equal(badRes.save, null, 'a corrupted chunk was accepted');
   }
 
+  // GPU loss in a room (web/resume.js): away() leaves without host_end and names the room; `back` brings the page in with the same role and
+  // level epoch, so neither side loads the level again.
+  {
+    const h = makePeer('?coop=GPU1&coop_role=host');
+    h.sock().emitText({ type: 'welcome', role: 'host', epoch: 1, peers: 2 });
+    h.HEAPU8.set(Buffer.from('part1_level1\0'), h.BASE + 1680); h.HEAPU32[(h.BASE + 36) >>> 2] = 1; h.HEAPU32[(h.BASE + 32) >>> 2] = 3;
+    h.tick();
+    const s0 = h.sock(), id = h.ctx.__mpCoop.away();
+    assert.equal(id.room + id.role + id.level + id.epoch, 'GPU1hostpart1_level11', 'away() lost the room identity');
+    assert(!s0.out.some(x => typeof x === 'string' && x.includes('host_end')), 'a GPU loss ended the session for the partner');
+    assert.equal(s0.closed?.code, 1000, 'away() left the socket open: the relay would refuse the way back');
+    h.tick();
+    assert.equal(h.HEAPU32[(h.BASE + 8) >>> 2], 0, 'the engine still believes it is in the room (the save would carry co-op state)');
+
+    const h2 = makePeer('?coop=GPU1', { back: { ...id, epoch: 3, own: true } });
+    assert(h2.sock().url.includes('role=host'), 'the host did not come back as host');
+    h2.sock().emitClose(4002);
+    assert.equal(h2.ctx.__mpCoop.room, 'GPU1', 'the dead page still holding the role ended the way back');
+    h2.timers.shift()();
+    h2.sock().emitText({ type: 'welcome', role: 'host', epoch: 2, peers: 2 });
+    h2.HEAPU8.set(Buffer.from('part1_level1\0'), h2.BASE + 1680); h2.HEAPU32[(h2.BASE + 36) >>> 2] = 1; h2.HEAPU32[(h2.BASE + 32) >>> 2] = 3;
+    h2.tick(); h2.tick();
+    const told = h2.sock().out.filter(x => typeof x === 'string' && x.includes('"level"') && x.includes('levelEpoch')).map(x => JSON.parse(x).levelEpoch);
+    assert.deepEqual(told, [3], 'the returning host announced another level epoch: the partner would load the level again');
+
+    const calls = [], c = makePeer('?coop=GPU1', { back: { ...id, role: 'client', epoch: 3, own: true }, ffSend: async l => { calls.push(l); return true; } });
+    assert.equal(await c.ctx.window.MPCoopJoin, '', 'a client with its own save was sent through the join gate');
+    c.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level1', levelEpoch: 3 });
+    c.setNow(5000); c.tick();
+    assert.equal(calls.length, 0, 'a client back with its own save loaded the level again');
+    assert(!c.sock().out.some(f => typeof f !== 'string' && new Uint8Array(f)[0] === 4), 'a client with its own save asked for the host savegame');
+    c.sock().emitText({ type: 'level', level: 'part1_level2', epoch: 1, levelEpoch: 4 }); c.setNow(9000); c.tick();
+    assert.equal(calls.length, 1, 'a client back from a loss no longer follows the host');
+
+    const j = makePeer('?coop=GPU1', { back: { ...id, role: 'client', epoch: 3, own: false } });
+    assert.equal(await j.ctx.window.MPCoopJoin, 'part1_level1', 'a client with nothing to save must join without waiting for the relay');
+    j.setNow(6000);                                         // a slow relay: past the 1500 ms of a plain invite link
+    j.sock().emitText({ type: 'welcome', role: 'client', epoch: 1, peers: 2, level: 'part1_level1', levelEpoch: 3 });
+    assert(j.sock().out.some(f => typeof f !== 'string' && new Uint8Array(f)[0] === 4), 'a client with nothing to save did not ask for the host savegame');
+  }
+
   let resMid = null;
   const midCalls = [];
   const midDrop = makePeer('?coop=MIDD1&coop_role=client&coop_host_gone_ms=2000', {
@@ -1985,7 +2184,7 @@ async function checkCheatWeaponsAndBootGuards() {
   const createdUrls = [], revokedUrls = [];
   const fakeSaveDir = {
     async *entries() {
-      yield ['partial.mps', { kind: 'file', async getFile() { return { size: 16 }; } }];
+      yield ['partial.mps', { kind: 'file', async getFile() { return { size: 16, async arrayBuffer() { return new ArrayBuffer(16); } }; } }];
       throw new DOMException('The operation failed for an unknown transient reason (e.g. out of memory).', 'UnknownError');
     },
   };
@@ -2052,12 +2251,15 @@ async function checkCheatWeaponsAndBootGuards() {
   console.log('PASS cheats weaponid.h whitelist (17 IDs), MessageBoxA single-line/window, ResizeObserver guard, OPFS ephemeral fallback & MPControls guard');
 }
 
-// The relay check is socket waits (~1.5 s); the rest is CPU. Run them side by side.
-await Promise.all([checkNodeRelay(), (async () => {
-  checkAbi();
+// The relay check and a cold-cache cc are waits on sockets and a child process; the rest is CPU. Run them side by side.
+// checkAbi() sets PARSED_MB before its first await, ahead of the harness that reads it. allSettled: a failure still lets the
+// other lanes finish (relay closed, ABI temp dir removed) before it is reported.
+const lanes = await Promise.allSettled([checkNodeRelay(), checkAbi(), (async () => {
   checkWiring();
   await checkWorkerDO();
   await checkWebCoopHarness();
   await checkCheatWeaponsAndBootGuards();
 })()]);
+const failed = lanes.find(l => l.status === 'rejected');
+if (failed) throw failed.reason;
 console.log('ALL COOP CONTRACTS PASSED');

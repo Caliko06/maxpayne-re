@@ -25,12 +25,13 @@ uint64_t rn_rdtsc(Ctx *c) { (void)c; return 0x123456789abcull; }
 unsigned char rn_ref_unmapped[1u << 20];
 #endif
 
-// Half of the dwords become pointers into [lo, lo + span), so a function can follow pointer fields past the first level.
-void rn_mix_pointers(uint8_t *p, uint32_t n, uint32_t lo, uint32_t span) {
+// Dwords with a bit of `mask` set (1: half, 7: 7 of 8) become pointers into [lo, lo + span), so a function can follow pointer
+// fields past the first level.
+void rn_mix_pointers(uint8_t *p, uint32_t n, uint32_t lo, uint32_t span, uint32_t mask) {
     for (uint32_t o = 0; o + 4 <= n; o += 4) {
         uint32_t v;
         memcpy(&v, p + o, 4);
-        if (v & 1) {
+        if (v & mask) {
             v = lo + (v >> 2) % span;
             v &= ~3u;
             memcpy(p + o, &v, 4);

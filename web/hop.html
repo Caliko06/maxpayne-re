@@ -1,0 +1,6 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="robots" content="noindex"><title>Max Payne</title>
+<body style="background:#000"><script>
+// A stop of a few milliseconds between two loads of the game in Safari (MPHop, web/index.html). The address waits in sessionStorage; only this site's own is taken.
+let to = ''; try { to = sessionStorage.getItem('mp.hop') || ''; } catch { /* no storage: the front page */ }
+location.replace(to.startsWith(location.origin + '/') ? to : '/');
+</script>

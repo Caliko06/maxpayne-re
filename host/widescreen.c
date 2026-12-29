@@ -4,6 +4,7 @@
 // runs these before the instruction at the address. Decompiled sites agree (rea/map/widescreen.md).
 #include "rt.h"
 #include "host.h"
+#include "moment.h"
 
 #define SPRITE_WIDTH 0x144        /* P_Sprite width, ComVars.ixx */
 
@@ -54,3 +55,4 @@ void rn_ws_sprite(Ctx *c) {
     float w = ldf(c, c->r[EBP] - 4) + ext;
     memcpy(c->mem + c->r[EBP] - 4, &w, 4);
 }
+int widescreen_born(Ctx *c) { (void)c; SNAP(scale_x); SNAP(scale_y); return 0; }

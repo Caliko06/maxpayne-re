@@ -49,6 +49,10 @@ int sm1_decode(Sm1 *s, const uint32_t *tok, uint32_t n, char *err, int errn) {
     s->major = (tok[0] >> 8) & 0xff;
     s->minor = tok[0] & 0xff;
     s->max_const = -1;
+    s->alpha_test = 9;          // dynamic default for programmable PS; FFP PS specializes 0..7 via FfpPs
+    s->fog_on = 2;              // dynamic default for programmable PS; FFP PS specializes 0/1 via FfpPs
+    s->vo_t4 = 0x0f;            // vec4f texcoords by default for programmable shaders; FFP specializes vec2f/vec4f
+    s->vo_fog = 0;
     int mm = s->major << 8 | s->minor;
     if (s->major != 1 || (s->ps ? s->minor < 1 || s->minor > 4 : s->minor != 1))
         return fail(err, errn, "%s_%d_%d is not shader model 1", s->ps ? "ps" : "vs", s->major, s->minor);
@@ -299,54 +303,143 @@ static void op_expr(const Sm1 *s, const Ins *in, Buf *b) {
     case OP_CMP: emit(b, "select(%s, %s, %s >= vec4f(0.0))", x[2], x[1], x[0]); break;
     }
 }
-static const char *const helpers =
+static const char *const helper_src[8] = {
     // A constant expression may not be infinite in WGSL: u.af.z is always 0, so this one is not constant.
-    "fn d3d_inf() -> f32 { return bitcast<f32>(0x7f800000u | u.af.z); }\n"
-    "fn d3d_rcp(x: f32) -> f32 { if (x == 1.0) { return 1.0; } if (x == 0.0) { return d3d_inf(); } return 1.0 / x; }\n"
+    "fn d3d_inf() -> f32 { return bitcast<f32>(0x7f800000u | u.af.z); }\n",
+    "fn d3d_rcp(x: f32) -> f32 { if (x == 1.0) { return 1.0; } if (x == 0.0) { return d3d_inf(); } return 1.0 / x; }\n",
     "fn d3d_rsq(x0: f32) -> f32 { let x = abs(x0); if (x == 1.0) { return 1.0; } if (x == 0.0) { return d3d_inf(); }"
-    " return inverseSqrt(x); }\n"
-    "fn d3d_log(x: f32) -> f32 { if (x == 0.0) { return -3.4028234e38; } return log2(abs(x)); }\n"
+    " return inverseSqrt(x); }\n",
+    "fn d3d_log(x: f32) -> f32 { if (x == 0.0) { return -3.4028234e38; } return log2(abs(x)); }\n",
     "fn d3d_expp(w: f32) -> vec4f { let v = floor(w);"
-    " return vec4f(exp2(v), w - v, bitcast<f32>(bitcast<u32>(exp2(w)) & 0xffffff00u), 1.0); }\n"
+    " return vec4f(exp2(v), w - v, bitcast<f32>(bitcast<u32>(exp2(w)) & 0xffffff00u), 1.0); }\n",
     "fn d3d_logp(w: f32) -> vec4f { let v = abs(w); if (v == 0.0) { return vec4f(-3.4028234e38, 1.0, -3.4028234e38, 1.0); }"
     " let b = bitcast<u32>(v); return vec4f(f32(i32(b >> 23u) - 127), bitcast<f32>((b & 0x7fffffu) | 0x3f800000u),"
-    " bitcast<f32>(bitcast<u32>(log2(v)) & 0xffffff00u), 1.0); }\n"
+    " bitcast<f32>(bitcast<u32>(log2(v)) & 0xffffff00u), 1.0); }\n",
     "fn d3d_lit(s: vec4f) -> vec4f { var d = vec4f(1.0, 0.0, 0.0, 1.0); let p = clamp(s.w, -127.9961, 127.9961);"
-    " if (s.x > 0.0) { d.y = s.x; if (s.y > 0.0) { d.z = pow(s.y, p); } } return d; }\n"
+    " if (s.x > 0.0) { d.y = s.x; if (s.y > 0.0) { d.z = pow(s.y, p); } } return d; }\n",
     "fn d3d_cmp(f: u32, a: f32, r: f32) -> bool { switch f { case 1u: { return false; } case 2u: { return a < r; }"
     " case 3u: { return a == r; } case 4u: { return a <= r; } case 5u: { return a > r; } case 6u: { return a != r; }"
-    " case 7u: { return a >= r; } default: { return true; } } }\n";
+    " case 7u: { return a >= r; } default: { return true; } } }\n",
+};
+enum { H_INF = 1, H_RCP = 2, H_RSQ = 4, H_LOG = 8, H_EXPP = 16, H_LOGP = 32, H_LIT = 64, H_CMP = 128 };
 
-static void write_result(const Sm1 *s, const Ins *in, const char *val, Buf *b) {
+static void write_result(const Sm1 *s, const Ins *in, const char *val, uint8_t vo_t4, Buf *b) {
+    if (in->d.type == R_TEXCRDOUT && in->d.num >= GPU_STAGES) return;
     char d[32];
     dst_name(s, &in->d, d, sizeof d);
     if (in->d.type == 3 && !s->ps) { emit(b, "  a0 = i32(floor(%s.x + 0.5));\n", val); return; }   // round to nearest
     if (in->d.type == R_RASTOUT && in->d.num != 0) { emit(b, "  %s = %s.x;\n", d, val); return; }
+    if (in->d.type == R_TEXCRDOUT && !(vo_t4 >> in->d.num & 1)) {
+        int m = in->d.mask & 3;
+        if (m == 3) emit(b, "  %s = %s.xy;\n", d, val);
+        else if (m == 1) emit(b, "  %s.x = %s.x;\n", d, val);
+        else if (m == 2) emit(b, "  %s.y = %s.y;\n", d, val);
+        return;
+    }
+    // WGSL forbids multi-component swizzles on the LHS of an assignment (e.g. r0.xyz = ...), so pack
+    // contiguous multi-component writes into a single vec4f constructor (valid in both WebGPU WGSL and GLSL).
+    switch (in->d.mask) {
+    case 0xf: emit(b, "  %s = %s;\n", d, val); return;
+    case 0x7: emit(b, "  %s = vec4f(%s.xyz, %s.w);\n", d, val, d); return;
+    case 0x3: emit(b, "  %s = vec4f(%s.xy, %s.zw);\n", d, val, d); return;
+    case 0xc: emit(b, "  %s = vec4f(%s.xy, %s.zw);\n", d, d, val); return;
+    case 0x6: emit(b, "  %s = vec4f(%s.x, %s.yz, %s.w);\n", d, d, val, d); return;
+    case 0xe: emit(b, "  %s = vec4f(%s.x, %s.yzw);\n", d, d, val); return;
+    }
     for (int k = 0; k < 4; k++) if (in->d.mask >> k & 1) emit(b, "  %s.%c = %s.%c;\n", d, SW[k], val, SW[k]);
 }
 
 
 char *sm1_wgsl(const Sm1 *s) {
+    uint32_t hmask = (s->ps && s->alpha_test >= 8) ? H_CMP : 0;
+    uint32_t rmask = s->ps ? 1u : 0u;   // ps epilogue always reads r0
+    uint32_t tmask = 0, vmask = 0, tin_mask = 0, t4_req = 0;
+    int uses_a0 = 0, uses_fogv = 0, uses_ptsv = 0;
+    for (int i = 0; i < s->n; i++) {
+        const Ins *in = &s->ins[i];
+        if (in->op == OP_DCL || in->op == OP_DEF || in->op == OP_NOP) continue;
+        switch (in->op) {
+        case OP_RCP: hmask |= H_INF | H_RCP; break;
+        case OP_RSQ: hmask |= H_INF | H_RSQ; break;
+        case OP_LOG: hmask |= H_LOG; break;
+        case OP_EXPP: hmask |= H_EXPP; break;
+        case OP_LOGP: hmask |= H_LOGP; break;
+        case OP_LIT: hmask |= H_LIT; break;
+        }
+        if (in->op == OP_TEX || in->op == OP_TEXCOORD) {
+            if (in->d.num < 8) {
+                tmask |= 1u << in->d.num;
+                tin_mask |= 1u << in->d.num;
+                if (in->op == OP_TEXCOORD || (in->ctl & 1)) t4_req |= 1u << in->d.num;
+            }
+            continue;
+        }
+        if (in->op == OP_TEXKILL) {
+            if (in->d.num < 8) { tin_mask |= 1u << in->d.num; t4_req |= 1u << in->d.num; }
+            continue;
+        }
+        if (in->d.type == R_TEMP && in->d.num < 16) rmask |= 1u << in->d.num;
+        else if (in->d.type == 3) { if (s->ps) { if (in->d.num < 8) tmask |= 1u << in->d.num; } else uses_a0 = 1; }
+        else if (in->d.type == R_RASTOUT) { if (in->d.num == 1) uses_fogv = 1; else if (in->d.num == 2) uses_ptsv = 1; }
+        int dot, rows = mat_rows(in->op, &dot);
+        for (int k = 0; k < in->nsrc; k++) {
+            const Src *a = &in->s[k];
+            int cnt = (rows && k == 1) ? rows : 1;
+            if (a->rel) uses_a0 = 1;
+            for (int r = 0; r < cnt; r++) {
+                int num = a->num + r;
+                if (a->type == R_TEMP && num < 16) rmask |= 1u << num;
+                else if (a->type == R_INPUT && num < 16) vmask |= 1u << num;
+                else if (a->type == 3) { if (s->ps) { if (num < 8) tmask |= 1u << num; } else uses_a0 = 1; }
+            }
+        }
+    }
+    const uint32_t stage_mask = (1u << GPU_STAGES) - 1u;
+    int vo_d0, vo_d1, vo_fog;
+    uint32_t vo_t;
+    uint8_t vo_t4;
+    if (!s->ps) {
+        vo_d0 = (s->outputs >> 3) & 1;
+        vo_d1 = (s->outputs >> 4) & 1;
+        vo_t = (s->outputs >> 5) & stage_mask;
+        vo_t4 = (uint8_t)(s->vo_t4 & vo_t);
+        vo_fog = uses_fogv || s->vo_fog;
+    } else {
+        vo_d0 = (vmask & 1u) != 0;
+        vo_d1 = (vmask & 2u) != 0;
+        vo_t = tin_mask & stage_mask;
+        vo_t4 = (uint8_t)((s->vo_t4 | t4_req) & vo_t);
+        vo_fog = s->fog_on != 0;
+    }
     Buf b = {malloc(4096), 0, 4096};
     b.p[0] = 0;
     emit(&b, "struct U { c: array<vec4f, %d>, pc: array<vec4f, 8>, hp: vec4f, fogc: vec4f, af: vec4u, ar: vec4f };\n"
-             "@group(0) @binding(0) var<uniform> u: U;\n%s", GPU_NVC, helpers);
-    emit(&b, "struct VO { @builtin(position) pos: vec4f, @location(0) d0: vec4f, @location(1) d1: vec4f");
-    for (int k = 0; k < 8; k++) emit(&b, ", @location(%d) t%d: vec4f", 2 + k, k);
-    emit(&b, ", @location(10) fog: f32 };\n");
+             "@group(0) @binding(0) var<uniform> u: U;\n", GPU_NVC);
+    for (int h = 0; h < 8; h++) if (hmask >> h & 1) emit(&b, "%s", helper_src[h]);
+    emit(&b, "struct VO { @builtin(position) pos: vec4f");
+    if (vo_d0) emit(&b, ", @location(0) d0: vec4f");
+    if (vo_d1) emit(&b, ", @location(1) d1: vec4f");
+    for (int k = 0; k < GPU_STAGES; k++)
+        if (vo_t >> k & 1) emit(&b, ", @location(%d) t%d: %s", 2 + k, k, (vo_t4 >> k & 1) ? "vec4f" : "vec2f");
+    if (vo_fog) emit(&b, ", @location(%d) fog: f32", 2 + GPU_STAGES);
+    emit(&b, " };\n");
     if (!s->ps) {
         emit(&b, "struct VI { @builtin(vertex_index) vid: u32");
         for (int k = 0; k < 16; k++) if (s->inputs >> k & 1) emit(&b, ", @location(%d) v%d: vec4f", k, k);
-        emit(&b, " };\n@vertex fn main(i: VI) -> VO {\n  var o: VO;\n  var a0: i32 = 0;\n  var fogv: f32 = 0.0;\n"
-                 "  var ptsv: f32 = 0.0;\n");
-        for (int k = 0; k < 12; k++) emit(&b, "  var r%d = vec4f(0.0);\n", k);
+        emit(&b, " };\n@vertex fn main(i: VI) -> VO {\n  var o: VO;\n");
+        if (uses_a0) emit(&b, "  var a0: i32 = 0;\n");
+        if (uses_fogv) emit(&b, "  var fogv: f32 = 0.0;\n");
+        if (uses_ptsv) emit(&b, "  var ptsv: f32 = 0.0;\n");
+        for (int k = 0; k < 12; k++) if (rmask >> k & 1) emit(&b, "  var r%d = vec4f(0.0);\n", k);
     } else {
         for (int k = 0; k < GPU_STAGES; k++)
             if (s->tex_used >> k & 1) emit(&b, "@group(1) @binding(%d) var s%d: sampler;\n@group(1) @binding(%d) var x%d: texture_2d<f32>;\n",
                                             2 * k, k, 2 * k + 1, k);
-        emit(&b, "@fragment fn main(i: VO) -> @location(0) vec4f {\n  let v0 = i.d0;\n  let v1 = i.d1;\n");
-        for (int k = 0; k < 2; k++) emit(&b, "  var r%d = vec4f(0.0);\n", k);
-        for (int k = 0; k < 4; k++) emit(&b, "  var t%d = vec4f(0.0);\n", k);
+        emit(&b, "@fragment fn main(i: VO) -> @location(0) vec4f {\n");
+        if (vo_d0) emit(&b, "  let v0 = i.d0;\n");
+        if (vo_d1) emit(&b, "  let v1 = i.d1;\n");
+        for (int k = 0; k < 2; k++) if (rmask >> k & 1) emit(&b, "  var r%d = vec4f(0.0);\n", k);
+        for (int k = 0; k < 4; k++) if (tmask >> k & 1) emit(&b, "  var t%d = vec4f(0.0);\n", k);
     }
     // Co-issue: the pair reads all its sources before either one writes.
     const Ins *pend = NULL;
@@ -358,7 +451,8 @@ char *sm1_wgsl(const Sm1 *s) {
             int k = in->d.num;
             // ctl bit 0 = D3DSI_TEXLD_PROJECT (host/ffp.c sets it for a TTFF PROJECTED stage): divide by w.
             if (in->ctl & 1) emit(&b, "  t%d = textureSample(x%d, s%d, i.t%d.xy / i.t%d.w);\n", k, k, k, k, k);
-            else emit(&b, "  t%d = textureSample(x%d, s%d, i.t%d.xy);\n", k, k, k, k);
+            else if (vo_t4 >> k & 1) emit(&b, "  t%d = textureSample(x%d, s%d, i.t%d.xy);\n", k, k, k, k);
+            else emit(&b, "  t%d = textureSample(x%d, s%d, i.t%d);\n", k, k, k, k);
             continue;
         }
         if (in->op == OP_TEXCOORD) { emit(&b, "  t%d = vec4f(clamp(i.t%d.xyz, vec3f(0.0), vec3f(1.0)), 1.0);\n", in->d.num, in->d.num); continue; }
@@ -375,19 +469,33 @@ char *sm1_wgsl(const Sm1 *s) {
             snprintf(val, sizeof val, "m%d", i);
         }
         if (in->d.sat) { emit(&b, "  let n%d = clamp(%s, vec4f(0.0), vec4f(1.0));\n", i, val); snprintf(val, sizeof val, "n%d", i); }
-        if (s->ps) { emit(&b, "  let p%d = clamp(%s, vec4f(-8.0), vec4f(8.0));\n", i, val); snprintf(val, sizeof val, "p%d", i); }
+        else if (s->ps) { emit(&b, "  let p%d = clamp(%s, vec4f(-8.0), vec4f(8.0));\n", i, val); snprintf(val, sizeof val, "p%d", i); }
         if (i + 1 < s->n && s->ins[i + 1].coissue) { pend = in; snprintf(pend_val, sizeof pend_val, "%s", val); continue; }
-        if (in->coissue && pend) { write_result(s, pend, pend_val, &b); pend = NULL; }
-        write_result(s, in, val, &b);
+        if (in->coissue && pend) { write_result(s, pend, pend_val, vo_t4, &b); pend = NULL; }
+        write_result(s, in, val, vo_t4, &b);
     }
     if (!s->ps) {
-        emit(&b, "  o.d0 = clamp(o.d0, vec4f(0.0), vec4f(1.0));\n  o.d1 = clamp(o.d1, vec4f(0.0), vec4f(1.0));\n"
-                 "  o.fog = clamp(fogv, 0.0, 1.0);\n"
-                 // D3D9 samples pixels at integer positions, WebGPU at half: move by half a pixel.
-                 "  o.pos.x = o.pos.x + u.hp.x * o.pos.w;\n  o.pos.y = o.pos.y - u.hp.y * o.pos.w;\n  return o;\n}\n");
+        if (vo_d0) emit(&b, "  o.d0 = clamp(o.d0, vec4f(0.0), vec4f(1.0));\n");
+        if (vo_d1) emit(&b, "  o.d1 = clamp(o.d1, vec4f(0.0), vec4f(1.0));\n");
+        if (vo_fog) emit(&b, "  o.fog = %s;\n", uses_fogv ? "clamp(fogv, 0.0, 1.0)" : "0.0");
+        // D3D9 samples pixels at integer positions, WebGPU at half: move by half a pixel.
+        emit(&b, "  o.pos.x = o.pos.x + u.hp.x * o.pos.w;\n  o.pos.y = o.pos.y - u.hp.y * o.pos.w;\n  return o;\n}\n");
     } else {
-        emit(&b, "  var c = r0;\n  if (u.af.y != 0u) { c = vec4f(mix(u.fogc.xyz, c.xyz, i.fog), c.w); }\n"
-                 "  if (u.af.x != 0u && !d3d_cmp(u.af.x, clamp(c.w, 0.0, 1.0), u.ar.x)) { discard; }\n  return c;\n}\n");
+        emit(&b, "  var c = r0;\n");
+        if (s->fog_on == 1) emit(&b, "  c = vec4f(mix(u.fogc.xyz, c.xyz, i.fog), c.w);\n");
+        else if (s->fog_on >= 2) emit(&b, "  if (u.af.y != 0u) { c = vec4f(mix(u.fogc.xyz, c.xyz, i.fog), c.w); }\n");
+        switch (s->alpha_test) {
+        case 0: break;
+        case 1: emit(&b, "  discard;\n"); break;
+        case 2: emit(&b, "  if (c.w >= u.ar.x) { discard; }\n"); break;
+        case 3: emit(&b, "  if (c.w != u.ar.x) { discard; }\n"); break;
+        case 4: emit(&b, "  if (c.w > u.ar.x) { discard; }\n"); break;
+        case 5: emit(&b, "  if (c.w <= u.ar.x) { discard; }\n"); break;
+        case 6: emit(&b, "  if (c.w == u.ar.x) { discard; }\n"); break;
+        case 7: emit(&b, "  if (c.w < u.ar.x) { discard; }\n"); break;
+        default: emit(&b, "  if (u.af.x != 0u && !d3d_cmp(u.af.x, clamp(c.w, 0.0, 1.0), u.ar.x)) { discard; }\n"); break;
+        }
+        emit(&b, "  return c;\n}\n");
     }
     return b.p;
 }
@@ -502,7 +610,7 @@ static void modify(const Sm1 *s, const Ins *in, float r[4]) {
     for (int k = 0; k < 4; k++) {
         float x = r[k] * f[in->d.shift];
         if (in->d.sat) x = x < 0 ? 0 : x > 1 ? 1 : x;
-        if (s->ps) x = x < -PS1X_MAX ? -PS1X_MAX : x > PS1X_MAX ? PS1X_MAX : x;
+        else if (s->ps) x = x < -PS1X_MAX ? -PS1X_MAX : x > PS1X_MAX ? PS1X_MAX : x;
         r[k] = x;
     }
 }

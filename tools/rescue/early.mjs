@@ -1,0 +1,22 @@
+// The GPU dies while no picture of the game is up yet: does the player get back in without touching anything, and where?
+// node tools/rescue/early.mjs <url base> <when: boot|load|comic|scene|pause|play|nosave> [level] [query] [lines before gm_init]; exit 1 if the page stops.
+// The start is the New Game item's own lines (no @skipcomic). Give it a package: tools/serve.py has no file list for the page to put the save in.
+// A live game must come back from its save where it was; before one, the level that was loading comes back. The loading screen (boot) must be gone.
+import { launchGate } from '../webgate.mjs'; import { setTimeout as sleep } from 'node:timers/promises';
+const [, , base, when = 'load', level = 'part1_level1', Q = '', pre = ''] = process.argv, b = await launchGate(base, { profileTag: '-early' + when }), p = b.pages()[0]; let stop = '', loads = 0, inPlace = false, slot13 = false, saved = null;
+p.on('console', m => { const s = m.text(); if (/^STOP|resume|RN_JUMP: '|ratchet|device|profile \w+:/.test(s)) console.log('  ' + s.slice(0, 190)); if (/^STOP/.test(s)) stop = s; if (/device rebuilt/.test(s)) inPlace = true; if (/S_LoadGame\(13\)/.test(s)) slot13 = true; const w = / at ([-\d.,]+), \d+ B saved/.exec(s); if (w) saved = w[1].split(',').map(Number); });
+p.on('load', () => loads++);
+const jump = (/^(play|pause|nosave)$/.test(when) ? ['!@skipcomic'] : []).reduce((a, x) => a + '|' + x, `${pre}maxpayne_gamemode->gm_init(${level});|x_modeswitch->s_modeswitch(game);`);
+await p.addInitScript(j => { if (!sessionStorage.mpOnce) { sessionStorage.mpOnce = 1; sessionStorage.setItem('mp.pick', JSON.stringify({ env: { RN_JUMP: j } })); } }, jump);
+await p.goto(`${base}/?nolauncher&gpulose=1${Q}`, { waitUntil: 'commit' });
+const st = () => p.evaluate(() => { const s = window.MPFF?.read?.(); return { mode: s?.mode, fade: s?.flags >> 8 & 15, ctl: s?.control, hp: s?.health, level: s?.level, next: s?.next, dif: s?.difficulty, pos: s?.pos?.map(x => +x.toFixed(1)), phase: typeof appFsm === 'object' ? appFsm.phase : '', lose: typeof window.MPGpuLose, boot: getComputedStyle(document.getElementById('boot')).display !== 'none' }; }).catch(() => ({}));
+const on = { boot: s => s.mode === 0, load: s => s.mode === 3 && !(s.hp > 0), comic: s => s.mode === 2 && s.fade === 1, scene: s => s.mode === 3 && s.hp > 0 && s.ctl === 2, play: s => s.mode === 3 && s.fade === 1 && s.ctl === 1, nosave: s => on.play(s), pause: s => s.mode === 1 && s.hp > 0 && s.fade === 1 };
+let s = {}, esc = 0; const e = Date.now() + 80000;
+for (; Date.now() < e; await sleep(60)) { s = await st(); if (s.lose === 'function' && s.phase === 'playing' && on[when](s)) break; if (when === 'pause' && on.play(s) && Date.now() - esc > 3000) { esc = Date.now(); await sleep(1000); await p.keyboard.press('Escape', { delay: 80 }); } }
+if (!on[when](s)) { console.log(`NEVER SEEN ${when}: ${JSON.stringify(s)}`); await b.close(); process.exit(2); }
+if (when === 'load' || when === 'comic') { await sleep(1500); s = await st(); }
+if (when === 'nosave') { await sleep(4000); await p.evaluate(() => { delete window.CompressionStream; }); }   // in play, and the page cannot keep the game: the last save
+console.log('before', JSON.stringify(s)); if (process.env.KILL) await (await b.browser()?.newBrowserCDPSession() ?? await p.context().newCDPSession(p)).send('Browser.crashGpuProcess').catch(e => console.log('  crash: ' + e.message.slice(0, 150))); else await p.evaluate(() => MPGpuLose()); const t0 = Date.now(), n = loads; let ok = false, a = {};
+while (Date.now() - t0 < 100000 && !stop) { await sleep(200); a = await st(); if ((loads > n || inPlace) && a.hp > 0 && a.level && (inPlace || !saved || slot13)) { ok = true; break; } }
+await sleep(2500); a = await st(); const far = saved && a.pos ? Math.hypot(...saved.map((x, i) => x - a.pos[i])) : 0; if (far > 1 || a.level !== level || (s.dif && s.dif !== a.dif) || a.boot) ok = false; await p.screenshot({ path: `build/early/${when}${/lite/.test(Q) ? '_lite' : ''}${/gl=/.test(Q) ? '_gl' : ''}${pre ? '_hard' : ''}${process.env.KILL ? '_kill' : ''}.png` });
+console.log(ok ? `BACK ${inPlace ? 'in place ' : saved ? 'to the exact spot ' : 'to the level '}${((Date.now() - t0) / 1000 - 2.5).toFixed(1)} s after the loss, no input: ${JSON.stringify(a)}` : `NOT BACK (${far.toFixed(1)} m off): ${stop || JSON.stringify(a)}`); await b.close(); process.exit(ok ? 0 : 1);

@@ -6,6 +6,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "host.h"
+#include "moment.h"
 #include "images.h"
 
 #define ERROR_FILE_NOT_FOUND 2
@@ -34,12 +35,52 @@ EMSCRIPTEN_KEEPALIVE uint32_t rn_telem_addr(void) { return (uint32_t)(uintptr_t)
 #endif
 
 static struct timespec t0;
+#ifdef __EMSCRIPTEN__
+// Per-thread clock coalescing (Mafia II win32.c): avoids ~94% of WASM->JS clock_gettime crossings.
+// Syncs every 16th call, on every Present (win32_clock_sync), and on Sleep/Wait; opt out with RN_EXACT_CLOCK=1.
+static uint32_t g_clk_epoch;
+static uint64_t g_clk_shared_us;
+static __thread uint32_t tls_clk_calls, tls_clk_epoch;
+static __thread uint64_t tls_clk_us;
+static int exact_clock(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("RN_EXACT_CLOCK") != NULL;
+    return v;
+}
+void win32_clock_sync(void) {
+    __atomic_fetch_add(&g_clk_epoch, 1, __ATOMIC_RELEASE);
+}
+static uint64_t now_us_raw(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t ns = (int64_t)(ts.tv_sec - t0.tv_sec) * 1000000000 + (ts.tv_nsec - t0.tv_nsec);
+    uint64_t u = ns > 0 ? (uint64_t)ns / 1000 : 0;
+    uint64_t prev = __atomic_load_n(&g_clk_shared_us, __ATOMIC_RELAXED);
+    if (u > prev) __atomic_store_n(&g_clk_shared_us, u, __ATOMIC_RELAXED);
+    return u;
+}
+uint64_t now_us(void) {
+    if (exact_clock()) return now_us_raw();
+    uint32_t ep = __atomic_load_n(&g_clk_epoch, __ATOMIC_ACQUIRE);
+    if (!tls_clk_us || ep != tls_clk_epoch || (++tls_clk_calls & 15u) == 0) {
+        tls_clk_epoch = ep;
+        uint64_t r = now_us_raw();
+        if (r > tls_clk_us) tls_clk_us = r;
+        return tls_clk_us;
+    }
+    uint64_t sh = __atomic_load_n(&g_clk_shared_us, __ATOMIC_RELAXED);
+    if (sh > tls_clk_us) tls_clk_us = sh;
+    return tls_clk_us;
+}
+#else
+void win32_clock_sync(void) {}
 uint64_t now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t ns = (int64_t)(ts.tv_sec - t0.tv_sec) * 1000000000 + (ts.tv_nsec - t0.tv_nsec);   // signed: nsec may be below t0's
     return (uint64_t)ns / 1000;
 }
+#endif
 
 // ---- guest heap: boundary tags, size-class free lists, coalescing ----------------------------
 // Block: [size|used] header (8 bytes: size, prev size), payload 16-aligned. Sizes in bytes.
@@ -74,9 +115,60 @@ static void push_free(Ctx *c, uint32_t b, uint32_t sz) {
     bin_mask |= 1ull << k;
     if (b + sz < brk_ptr) st(c, b + sz + 4, sz, 4);
 }
+// RN_GROW=<MB> (web): the wasm memory starts small and grows with what is in use, up to <MB>. No address range is set aside: the
+// guest heap is a list of segments. The first is the hole between the exe and the first DLL; every other one is a block of the
+// host's own malloc, so guest and host share one dense, growing arena. guest address = wasm address - c->mem, as always.
+// A segment is one free block plus a used 16-byte end header (SEG_END: no real block is under 32), so splitting, coalescing and
+// freeing are the code above and below, unchanged; brk_ptr is ~0 (no top to bump). A segment that is all free goes back to malloc,
+// except one of SEG_CHUNK kept as a spare.
+#define SEG_CHUNK (4u << 20)
+#define SEG_END 17u
+int rn_grow;
+static uint32_t seg_spare;
+#ifdef __EMSCRIPTEN__
+#include <emscripten/heap.h>
+// Host memory as a guest address, 0 when the wasm memory is at its maximum. malloc may hand out an old hole below guest 0, which
+// has no guest address: those are held until a usable block comes, then given back.
+static uint32_t host_block(Ctx *c, uint32_t align, uint32_t size, int zero) {
+    void *low[16];
+    int nlow = 0;
+    uint8_t *top = sbrk(0), *p;          // nothing above this was ever written: still zero after the call
+    while ((p = aligned_alloc(align, size)) && p < c->mem + IMAGE_BASE && nlow < 16) low[nlow++] = p;
+    while (nlow) free(low[--nlow]);
+    if (!p || p < c->mem + IMAGE_BASE) return 0;
+    if (zero && p < top) memset(p, 0, (size_t)(top - p) < size ? (size_t)(top - p) : size);
+    return (uint32_t)(p - c->mem);
+}
+#else
+static uint32_t host_block(Ctx *c, uint32_t align, uint32_t size, int zero) { (void)c; (void)align; (void)size; (void)zero; return 0; }
+static size_t emscripten_get_heap_size(void) { return 0; }
+#endif
+static void seg_add(Ctx *c, uint32_t base, uint32_t size) {
+    uint32_t end = base + size - HDR;
+    st(c, end, SEG_END, 4);
+    st(c, base + 4, 0, 4);               // no block before it
+    push_free(c, base, end - base);      // also writes the end header's previous size
+}
+static int seg_grow(Ctx *c, uint32_t need) {
+    uint32_t size = need + HDR > SEG_CHUNK ? need + HDR : SEG_CHUNK;
+    // A chunk of small blocks starts zeroed like the fresh pages of the fixed layout; a big block was never promised that.
+    uint32_t b = host_block(c, 16, size, size == SEG_CHUNK);
+    if (!b && size != need + HDR) b = host_block(c, 16, size = need + HDR, 1);    // near the maximum: only what is asked
+    if (!b) return 0;
+    seg_add(c, b, size);
+    return 1;
+}
+// A free block (header not written yet) that is its whole segment: 1 when the segment went back to the host.
+static int seg_release(Ctx *c, uint32_t b, uint32_t sz) {
+    if (b == heap_base || B_PREV(b) || B_SIZE(b + sz) != SEG_END) return 0;
+    if (sz + HDR == SEG_CHUNK && !seg_spare) { seg_spare = b; return 0; }
+    free(G(b));
+    return 1;
+}
 // The guest heap in boundary-tag order: totals and blocks in use by size, powers of two (the walk is O(blocks); on a failed
 // allocation and with RN_SAMPLE).
 void rn_heap_report(Ctx *c) {
+    if (rn_grow) { rn_log("heap: used %u MB, peak %u MB, wasm memory %u MB", heap_used >> 20, heap_high >> 20, (unsigned)(emscripten_get_heap_size() >> 20)); return; }
     uint32_t used = 0, nused = 0, fr = 0, nfr = 0, big = 0, hn[32] = {0}, hb[32] = {0};
     for (uint32_t b = heap_base, sz; b < brk_ptr && (sz = B_SIZE(b) & ~1u); b += sz)
         if (B_SIZE(b) & 1) { int k = 31 - __builtin_clz(sz); used += sz; nused++; hn[k]++; hb[k] += sz; }
@@ -91,6 +183,11 @@ static void heap_peak(Ctx *c) {
     static int on = -1;
     static uint32_t mark;
     if (on < 0) on = getenv("RN_HEAPPEAK") != NULL;
+    if (rn_grow) {
+        uint32_t mem = (uint32_t)emscripten_get_heap_size();
+        if (on && mem >= mark + (32u << 20)) { mark = mem; rn_log("heap peak: guest heap %u MB, wasm memory %u MB", heap_used >> 20, mem >> 20); }
+        return;
+    }
     uint32_t need = (brk_ptr < HEAP_LO ? HEAP_LO : brk_ptr) + (c->memsz - vtop);
     if (!on || need < mark + (32u << 20)) return;
     mark = need;
@@ -115,12 +212,14 @@ static uint32_t heap_alloc(Ctx *c, uint32_t n) {
     uint32_t need = (n + HDR + 15) & ~15u;
     if (need < 32) need = 32;
     if (need < n) return 0;
+again:
     for (uint64_t m = bin_mask & (~0ull << bin_of(need)); m; m &= m - 1) {
         int k = __builtin_ctzll(m);
         for (uint32_t b = bins[k], tries = 0; b && tries < 64; b = B_NEXTF(b), tries++) {
             uint32_t sz = B_SIZE(b);
             if (sz < need) continue;
             unlink_free(c, b);
+            if (b == seg_spare) seg_spare = 0;
             if (sz - need >= 64) {
                 push_free(c, b + need, sz - need);
                 st(c, b + need + 4, need, 4);
@@ -130,6 +229,12 @@ static uint32_t heap_alloc(Ctx *c, uint32_t n) {
             heap_charge(sz);
             return b + HDR;
         }
+    }
+    if (rn_grow) {
+        if (need < 0x7fffff00u && seg_grow(c, need)) { heap_peak(c); goto again; }
+        static int fails;
+        if (fails++ < 5) { fprintf(stderr, "heap: alloc of %u bytes failed: the wasm memory is at its maximum\n", n); rn_heap_report(c); }
+        return 0;
     }
     uint32_t end = vtop < heap_limit ? vtop : heap_limit;
     if (need >= end - brk_ptr) {   // report the first few failures with the heap's state
@@ -160,6 +265,7 @@ static void heap_free(Ctx *c, uint32_t p) {
     uint32_t pv = B_PREV(b);
     if (b > heap_base && pv && !(B_SIZE(b - pv) & 1)) { b -= pv; unlink_free(c, b); sz += pv; }
     if (b + sz == brk_ptr) { brk_ptr = b; heap_top = B_PREV(b); return; }
+    if (rn_grow && seg_release(c, b, sz)) return;
     push_free(c, b, sz);
 }
 void guest_free(uint32_t p) { if (p) heap_free(g_ctx, p); }           // of guest_alloc: the guest must hold no pointer to it
@@ -171,9 +277,21 @@ uint32_t guest_alloc(uint32_t size) {
 }
 
 // ---- VirtualAlloc: 64 KB granularity, top down from the end of guest memory --------------------
+#define MAX_REGIONS 16384
 typedef struct { uint32_t base, size, commit, protect; int free; } Region;
-static Region regions[4096];
-static int nregions;
+static Region *regions;
+static int nregions, cap_regions;
+static int regions_grow(int need) {
+    if (need <= cap_regions) return 1;
+    int cap = cap_regions ? cap_regions : 256;
+    while (cap < need) cap *= 2;
+    if (cap > MAX_REGIONS) cap = MAX_REGIONS;
+    if (need > cap) return 0;
+    Region *nr = realloc(regions, sizeof(Region) * (size_t)cap);
+    if (!nr) return 0;
+    regions = nr; cap_regions = cap;
+    return 1;
+}
 static Region *region_at(uint32_t a) {
     for (int k = 0; k < nregions; k++)
         if (!regions[k].free && a >= regions[k].base && a < regions[k].base + regions[k].size) return &regions[k];
@@ -181,6 +299,14 @@ static Region *region_at(uint32_t a) {
 }
 static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t prot) {
     if (!sz) return 0;
+    if (rn_grow) {
+        if (!regions_grow(nregions + 1)) return 0;
+        uint32_t base = host_block(c, 0x10000, sz, 0);
+        if (!base) return 0;
+        regions[nregions++] = (Region){base, sz, commit, prot, 0};
+        memset(G(base), 0, sz);
+        return base;
+    }
     int best = -1;
     for (int k = 0; k < nregions; k++)
         if (regions[k].free && regions[k].size >= sz && (best < 0 || regions[k].size < regions[best].size))
@@ -188,7 +314,8 @@ static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t
     if (best >= 0) {
         Region *r = &regions[best];
         uint32_t base = r->base;
-        if (r->size > sz && nregions < 4096) {
+        if (r->size > sz && regions_grow(nregions + 1)) {
+            r = &regions[best];
             r->base += sz;
             r->size -= sz;
             regions[nregions++] = (Region){base, sz, commit, prot, 0};
@@ -202,7 +329,7 @@ static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t
         return base;
     }
     uint32_t floor = brk_ptr > HEAP_LO ? brk_ptr : HEAP_LO;
-    if (nregions == 4096 || sz >= vtop - floor) return 0;
+    if (!regions_grow(nregions + 1) || sz >= vtop - floor) return 0;
     vtop -= sz;
     regions[nregions++] = (Region){vtop, sz, commit, prot, 0};
     heap_peak(c);
@@ -210,6 +337,7 @@ static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t
     return vtop;
 }
 static void region_release(Region *r) {
+    if (rn_grow) { free(g_ctx->mem + r->base); *r = regions[--nregions]; return; }
     int idx = (int)(r - regions);
     r->free = 1;
     r->commit = 0;
@@ -249,17 +377,119 @@ static void region_release(Region *r) {
     }
 }
 
-// ---- handles ---------------------------------------------------------------------------------
-static Handle handles[512];
+// ---- handles (demand-paged: 64 handles/page = 51 KB on demand instead of 1.65 MB static BSS) ---
+#define MAX_HANDLES 2048
+#define HANDLE_PAGE_BITS 6
+#define HANDLE_PAGE_SZ (1u << HANDLE_PAGE_BITS)
+#define HANDLE_PAGES (MAX_HANDLES >> HANDLE_PAGE_BITS)
+static Handle *handle_pages[HANDLE_PAGES];
+static inline Handle *handle_at(uint32_t k) {
+    Handle *p = handle_pages[k >> HANDLE_PAGE_BITS];
+    return p ? &p[k & (HANDLE_PAGE_SZ - 1)] : NULL;
+}
+static Handle *handle_ensure(uint32_t k) {
+    uint32_t pg = k >> HANDLE_PAGE_BITS;
+    if (!handle_pages[pg]) {
+        handle_pages[pg] = calloc(HANDLE_PAGE_SZ, sizeof(Handle));
+        if (!handle_pages[pg]) return NULL;
+    }
+    return &handle_pages[pg][k & (HANDLE_PAGE_SZ - 1)];
+}
 uint32_t new_handle(int kind) {
-    for (int k = 1; k < 512; k++)
-        if (handles[k].kind == H_FREE) { memset(&handles[k], 0, sizeof handles[k]); handles[k].kind = kind; return 0x100 + 4 * k; }
+    for (uint32_t k = 1; k < MAX_HANDLES; k++) {
+        Handle *h = handle_ensure(k);
+        if (!h) return 0;
+        if (h->kind == H_FREE) { memset(h, 0, sizeof *h); h->kind = kind; return 0x100 + 4 * k; }
+    }
     return 0;
 }
 Handle *get_handle(uint32_t h) {
     uint32_t k = (h - 0x100) / 4;
-    if (h < 0x100 || (h & 3) || k >= 512 || handles[k].kind == H_FREE) return NULL;
-    return &handles[k];
+    if (h < 0x100 || (h & 3) || k >= MAX_HANDLES) return NULL;
+    Handle *p = handle_at(k);
+    return p && p->kind != H_FREE ? p : NULL;
+}
+
+// ---- moment (host/moment.c): the heap, the regions, the handles and the clock ------------------
+void win32_extent(uint32_t *brk, uint32_t *top) { *brk = brk_ptr; *top = vtop; }
+uint32_t win32_heap_base(void) { return heap_base; }
+static struct {
+    uint32_t v[7], bins[NBIN]; uint64_t mask, at; int nregions, nhandles; Region *regions; Handle *handles;
+} mom;
+static int has_file(const Handle *h) { return h->kind == H_FILE || h->kind == H_MAPPING; }
+int win32_moment(Ctx *c, int op) {
+    (void)c;
+    if (op == MOM_SAVE) {
+        int nh = 0;
+        for (int pg = HANDLE_PAGES - 1; pg >= 0; pg--) if (handle_pages[pg]) { nh = (pg + 1) * (int)HANDLE_PAGE_SZ; break; }
+        mom.regions = malloc(sizeof(Region) * (size_t)(nregions + 1));
+        mom.handles = malloc(sizeof(Handle) * (size_t)(nh ? nh : 1));
+        if (!mom.regions || !mom.handles) { free(mom.regions); free(mom.handles); mom.regions = NULL; mom.handles = NULL; return MOM_MEMORY; }
+        memcpy(mom.v, (uint32_t[7]){brk_ptr, vtop, heap_top, heap_used, heap_base, heap_limit, seg_spare}, sizeof mom.v);
+        memcpy(mom.bins, bins, sizeof bins); mom.mask = bin_mask;
+        mom.nregions = nregions; if (nregions) memcpy(mom.regions, regions, sizeof(Region) * (size_t)nregions);
+        mom.nhandles = nh;
+        for (int k = 0; k < nh; k++) {
+            Handle *h = handle_at((uint32_t)k);
+            if (h) {
+                mom.handles[k] = *h;
+                if (has_file(h)) gf_retain(h->gf);      // the copy's own reference: the game may close it
+                mom.handles[k].dir = NULL;
+            } else {
+                memset(&mom.handles[k], 0, sizeof(Handle));
+            }
+        }
+        mom.at = guest_us();
+    } else if (op == MOM_RESTORE) {
+        for (int k = 0; k < MAX_HANDLES; k++) {
+            Handle *h = handle_at((uint32_t)k);
+            if (k < mom.nhandles && has_file(&mom.handles[k])) gf_retain(mom.handles[k].gf);
+            if (h) {
+                if (has_file(h)) gf_close(h->gf);
+                if (h->kind != H_FREE && h->dir) closedir(h->dir);
+                if (k < mom.nhandles) *h = mom.handles[k];
+                else h->kind = H_FREE;
+            } else if (k < mom.nhandles && mom.handles[k].kind != H_FREE) {
+                Handle *nh = handle_ensure((uint32_t)k);
+                if (nh) *nh = mom.handles[k];
+            }
+        }
+        brk_ptr = mom.v[0]; vtop = mom.v[1]; heap_top = mom.v[2]; heap_used = mom.v[3]; heap_base = mom.v[4]; heap_limit = mom.v[5]; seg_spare = mom.v[6];
+        memcpy(bins, mom.bins, sizeof bins); bin_mask = mom.mask;
+        nregions = mom.nregions;
+        if (nregions && regions_grow(nregions)) memcpy(regions, mom.regions, sizeof(Region) * (size_t)nregions);
+        rn_guest_skew += guest_us() - mom.at;
+    } else if (op == MOM_DROP && mom.handles) {
+        for (int k = 0; k < mom.nhandles; k++) if (has_file(&mom.handles[k])) gf_close(mom.handles[k].gf);
+        free(mom.regions); free(mom.handles); mom.regions = NULL; mom.handles = NULL; mom.nhandles = 0;
+    }
+    return 0;
+}
+
+static int reg_born(void);
+int win32_born(Ctx *c) {
+    (void)c;
+    SNAP(brk_ptr); SNAP(vtop); SNAP(heap_top); SNAP(heap_used); SNAP(heap_high); SNAP(heap_base); SNAP(heap_limit); SNAP(seg_spare);
+    SNAP(bins); SNAP(bin_mask); SNAP(nregions);
+    if (rn_born_load && nregions) regions_grow(nregions);
+    if (nregions) snap(regions, sizeof(Region) * (size_t)nregions);
+    int n = 0;
+    for (uint32_t k = 0; k < MAX_HANDLES; k++) { Handle *h = handle_at(k); n += h && h->kind != H_FREE; }
+    SNAP(n);
+    for (int k = 0, j = 0; j < n; j++, k++) {
+        while (!rn_born_load) { Handle *hp = handle_at((uint32_t)k); if (hp && hp->kind != H_FREE) break; k++; }
+        SNAP(k);
+        Handle h = {0};
+        if (!rn_born_load) h = *handle_at((uint32_t)k);
+        int t = thread_index(h.thread);
+        SNAP(t); SNAP(h);
+        if (rn_born_load) { h.thread = thread_at(t); h.dir = NULL; Handle *dst = handle_ensure((uint32_t)k); if (dst) *dst = h; }
+    }
+    uint64_t at = guest_us();
+    SNAP(at);
+    if (rn_born_load) rn_guest_skew += guest_us() - at;
+    SNAP(rn_screen_w); SNAP(rn_screen_h);
+    return reg_born();
 }
 
 // =================================== kernel32 ==================================================
@@ -611,7 +841,7 @@ static uint32_t GlobalFlags_(Ctx *c) { (void)c; return 0; }
 // GlobalMemoryStatus(MEMORYSTATUS*): 512 MB of RAM, the guest's user address space (host.h GUEST_MEM); nothing is swapped.
 static uint32_t GlobalMemoryStatus_(Ctx *c) {
     uint32_t p = ARG(0);
-    uint32_t available = heap_base == HEAP_LO ? vtop - brk_ptr : heap_limit - brk_ptr + vtop - HEAP_LO;
+    uint32_t available = rn_grow ? c->memsz - LOW - heap_used : heap_base == HEAP_LO ? vtop - brk_ptr : heap_limit - brk_ptr + vtop - HEAP_LO;
     uint32_t v[8] = {32, 50, 512u << 20, 256u << 20, 1024u << 20, 768u << 20, c->memsz - LOW, available};
     for (int k = 0; k < 8; k++) st(c, p + 4 * k, v[k], 4);
     return 0;
@@ -638,6 +868,10 @@ uint32_t virtual_reserve(Ctx *c, uint32_t size) {
     if (!size) return 0;
     uint32_t sz = (size + 0xffffu) & ~0xffffu;
     return virtual_alloc_mem(c, sz, 1, 4);
+}
+void virtual_free(uint32_t addr) {
+    Region *r = region_at(addr);
+    if (r) region_release(r);
 }
 static uint32_t VirtualFree_(Ctx *c) {
     uint32_t addr = ARG(0), type = ARG(2);
@@ -733,12 +967,15 @@ static uint32_t GetSystemInfo_(Ctx *c) {
 }
 // Same CPU as rn_cpuid: CX8 and RDTSC, no MMX/SSE/3DNow.
 static uint32_t IsProcessorFeaturePresent_(Ctx *c) { uint32_t f = ARG(0); return f == 2 || f == 8; }
-static uint32_t GetTickCount_(Ctx *c) { (void)c; rn_telem.clock_calls++; return (uint32_t)(now_us() / 1000); }
+// The guest's clock: a restored moment (host/moment.c) goes on at the time it was saved, so the game sees no jump.
+uint64_t rn_guest_skew;
+uint64_t guest_us(void) { return now_us() - rn_guest_skew; }
+static uint32_t GetTickCount_(Ctx *c) { (void)c; rn_telem.clock_calls++; return (uint32_t)(guest_us() / 1000); }
 static void reg_flush_due(uint64_t now);
 static uint32_t QueryPerformanceCounter_(Ctx *c) {
     uint64_t now = now_us();
     rn_telem.clock_calls++;
-    st64(c, ARG(0), now);
+    st64(c, ARG(0), now - rn_guest_skew);
     reg_flush_due(now);
     return 1;
 }
@@ -1277,7 +1514,7 @@ static uint32_t GetThreadPriority_(Ctx *c) { (void)c; return 0; }
 static uint32_t SetThreadPriority_(Ctx *c) { (void)c; return 1; }
 
 // =================================== winmm =====================================================
-static uint32_t timeGetTime_(Ctx *c) { (void)c; rn_telem.clock_calls++; return (uint32_t)(now_us() / 1000); }
+static uint32_t timeGetTime_(Ctx *c) { (void)c; rn_telem.clock_calls++; return (uint32_t)(guest_us() / 1000); }
 static uint32_t timeBeginPeriod_(Ctx *c) { (void)c; return 0; }
 static uint32_t timeEndPeriod_(Ctx *c) { (void)c; return 0; }
 static uint32_t timeGetDevCaps_(Ctx *c) { st(c, ARG(0), 1, 4); st(c, ARG(0) + 4, 1000000, 4); return 0; }
@@ -1378,6 +1615,14 @@ void reg_flush(void) {
     else reg_dirty = 0;
     free(t);
 }
+static int reg_born(void) {
+    SNAP(atoms); SNAP(atom_refs);
+    SNAP(reg_loaded); SNAP(nkeys); SNAP(nvalues);
+    if (rn_born_load) { cap_keys = nkeys; cap_values = nvalues; keys = NULL; values = NULL; }
+    keys = snap_blob(keys, sizeof *keys * (size_t)nkeys); values = snap_blob(values, sizeof *values * (size_t)nvalues);
+    for (int k = 0; k < nvalues; k++) values[k].data = snap_blob(values[k].data, values[k].len);
+    return 0;
+}
 static void reg_flush_due(uint64_t now) { if (reg_dirty && now - reg_dirty_us >= 500000) reg_flush(); }
 
 // The game saves its settings (controls, game options, audio, video quality) once, when the menu mode fades out to a game
@@ -1442,10 +1687,13 @@ static void force_texture_detail(void) {
 // web/index.html): on only while the save has no AutoAim Toggle, so the player's own choice in the game's Options menu
 // (written by 0x42c130) survives a reload.
 static void force_engine_tier(void) {
+    const char *lm = getenv("RN_LOWMEM"), *cp = getenv("RN_COMPACT");
+    int is_lowmem = lm && *lm && strcmp(lm, "0") != 0;
+    int is_compact = cp && *cp && strcmp(cp, "0") != 0;
     const char *q = getenv("RN_QUALITY");
+    int raw_q = (q && *q) ? atoi(q) : 2;
     if (q && *q) {
-        int raw = atoi(q);
-        uint32_t v = raw <= 0 ? 0u : raw >= 2 ? 2u : 1u, tex32 = 1u, ch12 = 2u;
+        uint32_t v = raw_q <= 0 ? 0u : raw_q >= 2 ? 2u : 1u, tex32 = 1u, ch12 = 2u;
         static const char *const sliders[] = {
             "Character Shadows", "Particle Detail", "Decal Limits", "Projectile Limits",
             "Tesselation", "Detail Texture", "Character Detail", "Character Variations",
@@ -1455,6 +1703,14 @@ static void force_engine_tier(void) {
             value_set("HKCU\\Software\\Remedy Entertainment\\Max Payne\\Advanced Settings", sliders[k], 4, (const uint8_t *)&v, 4, 0);
         value_set("HKCU\\Software\\Remedy Entertainment\\Max Payne\\Advanced Settings", "Texture Color Depth", 4, (const uint8_t *)&tex32, 4, 0);
         value_set("HKCU\\Software\\Remedy Entertainment\\Max Payne\\Advanced Settings", "Sound Channels", 4, (const uint8_t *)&ch12, 4, 0);
+    }
+    if (is_lowmem || is_compact) {
+        // Double buffering (Screen Buffers = 0, exe 0x404460 / 0x40b4d6) instead of triple buffering on lowmem/compact.
+        uint32_t zero = 0u;
+        value_set("HKCU\\Software\\Remedy Entertainment\\Max Payne\\Advanced Settings", "Screen Buffers", 4, (const uint8_t *)&zero, 4, 0);
+        // MaxPayne.exe 0x416932 treats Character Detail 1 identically to 2 (boolean check: only 0 drops LOD 0).
+        if (is_compact || raw_q <= 1)
+            value_set("HKCU\\Software\\Remedy Entertainment\\Max Payne\\Advanced Settings", "Character Detail", 4, (const uint8_t *)&zero, 4, 0);
     }
     const char *aim = getenv("RN_AUTOAIM");
     int force = aim && (!strcmp(aim, "0") || !strcmp(aim, "1") ||
@@ -1495,9 +1751,10 @@ static void reg_load(void) {
     static const uint32_t as_val[] = {1, 2, 2, 2, 2};
     key_add(AS_KEY);
     for (int k = 0; k < 5; k++) value_set(AS_KEY, as_name[k], 4, (const uint8_t *)&as_val[k], 4, 0);
-    static uint8_t buf[1 << 20];
-    int n = layer_load("registry.tsv", buf, sizeof buf - 1);
-    if (n <= 0) { force_display_mode(); force_engine_tier(); force_texture_detail(); return; }   // a saved registry overrides the seed values above
+    enum { REG_BUF_SZ = 1 << 20 };
+    uint8_t *buf = malloc(REG_BUF_SZ);
+    int n = buf ? layer_load("registry.tsv", buf, REG_BUF_SZ - 1) : -1;
+    if (n <= 0) { free(buf); force_display_mode(); force_engine_tier(); force_texture_detail(); return; }   // a saved registry overrides the seed values above
     buf[n] = 0;
     for (char *l = (char *)buf, *next; *l; l = next) {
         char *e = strchr(l, '\n');
@@ -1513,6 +1770,7 @@ static void reg_load(void) {
         value_set(f[0], f[1], (uint32_t)strtoul(f[2], NULL, 10), d, len, 0);
         free(d);
     }
+    free(buf);
     force_display_mode();
     force_engine_tier();
     force_texture_detail();
@@ -1985,7 +2243,7 @@ const Api win32_apis[] = {
     {"advapi32.dll", "RegQueryValueA", 4, RegQueryValueA_}, {"advapi32.dll", "RegSetValueExA", 6, RegSetValueExA_},
     {"advapi32.dll", "RegSetValueA", 5, RegSetValueA_}, {"advapi32.dll", "RegDeleteValueA", 2, RegDeleteValueA_},
     {"advapi32.dll", "RegDeleteKeyA", 2, RegDeleteKeyA_}, {"advapi32.dll", "RegEnumKeyA", 4, RegEnumKeyA_},
-    {"advapi32.dll", "GetFileSecurityA", 5, GetFileSecurityA_}, {"advapi32.dll", "SetFileSecurityA", 5, SetFileSecurityA_},
+    {"advapi32.dll", "GetFileSecurityA", 5, GetFileSecurityA_}, {"advapi32.dll", "SetFileSecurityA", 3, SetFileSecurityA_},
     {"shfolder.dll", "SHGetFolderPathA", 5, SHGetFolderPathA_},
     {"shell32.dll", "SHGetSpecialFolderPathA", 4, SHGetSpecialFolderPathA_},
     K(GetDateFormatA, 6), K(GetTimeFormatA, 6), K(GetProcessHeap, 0), K(SetEnvironmentVariableA, 2),
@@ -2002,6 +2260,7 @@ const Api win32_apis[] = {
 const int win32_api_count = sizeof win32_apis / sizeof win32_apis[0];
 
 int rn_screen_w = 1920, rn_screen_h = 1080;
+void win32_clock_start(void) { clock_gettime(CLOCK_MONOTONIC, &t0); }
 
 void win32_init(Ctx *c, uint32_t image_size) {
     int sw, sh;
@@ -2018,7 +2277,7 @@ void win32_init(Ctx *c, uint32_t image_size) {
     heap_base = HEAP_LO;
     heap_limit = c->memsz;
     const char *compact = getenv("RN_COMPACT");
-    if ((compact && !strcmp(compact, "1")) || c->memsz <= (320u << 20)) {
+    if (rn_grow || (compact && !strcmp(compact, "1")) || c->memsz <= (320u << 20)) {
         // The executable and the first rebased DLL leave a gap for the heap.
         // VirtualAlloc and thread stacks still grow down from the top, above every image.
         uint32_t base = (rn_images[0].base + image_size + 0xffffu) & ~0xffffu;
@@ -2033,6 +2292,10 @@ void win32_init(Ctx *c, uint32_t image_size) {
     }
     brk_ptr = heap_base;
     vtop = c->memsz;
+    if (rn_grow) {
+        brk_ptr = 0xffffffffu;
+        if (heap_base != HEAP_LO) seg_add(c, heap_base, heap_limit - heap_base);
+    }
     st(c, PEB_ADDR + 0x08, IMAGE_BASE, 4);
     st(c, PEB_ADDR + 0x18, 0, 4);             // process heap: set by HeapCreate users
     char cmd[300];

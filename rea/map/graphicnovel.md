@@ -143,3 +143,13 @@ Source: `names_gn.json` (55 entries: all 23 table functions + 32 outside the tab
 - `0x4a8b50`, `0x4a8ae0`, `0x4a8420` read by role only, not line by line.
 - `0x49e350` PlayMusic receiver registration, `0x49e3b0`/`0x49e410`/`0x49e470`/`0x49e4d0` static inits not named (outside table).
 - `0x435280`, `0x539c90`, `0x575750`, `0x575760`, `0x40e800` are COMDAT-folded shared stubs; names are by shape.
+
+## 5. Subtitles of every spoken line (web, 2026-12-24)
+- No text exists for the voices (section 4), so the lines come from the owner's own copy: `tools/subs/transcribe.py` (mlx-whisper, second
+  machine) -> `build/subs/en.json`, corrected by hand in `build/subs/fixes.json`, `tools/subs/translate.py` -> `web/subs/<lang>.json`, 12
+  languages, never in git. `tools/build_public.py` puts them in the package.
+- Clock: host/dsound.c `subs_note` sends `Module.rnSub(path, playing, fresh)` at the Play/Stop of a buffer whose S_Sound file is under
+  `story\`, `ingame\`, `enemy\` or `characters\max\` (named whenever toggle 24 is on); fresh = Play at frame 0, else a resume.
+- Toggle: Options > Sound > "Subtitles", id 24 (tools/ras.py SUBS_ANCHOR, host/cheats.c MenuBridge.subs at +20); web/subs.js keeps it in
+  localStorage `mp.subs`, on by default when the browser's first known language is not English, and draws the line over the bottom of the picture.
+- Test: `tools/subs/play_test.mjs` (voices of a level against the text on the screen), `translate.py --check` (all files).

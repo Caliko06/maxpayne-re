@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "out/analytics")
 BUCKET = "r2:maxpayne-crash"
 ZONE_NAME = "maxpayne.cc"
-EVS = ("open", "run", "stop", "left")
+EVS = ("open", "run", "stop", "left", "tap", "perf", "perf2")
 WEB_DIMS = ("refererHost", "countryName", "deviceType", "userAgentBrowser", "userAgentOS", "requestPath")
 ZONE_SUMS = ("requests", "cachedRequests", "bytes", "cachedBytes", "pageViews", "threats")
 # Funnel fields the page breaks conversion down by (web/ funnel beacon, tools/crash/worker.js FUNNEL_FIELDS)
@@ -291,7 +291,7 @@ def measured(funnel):
             opens.setdefault(r.get("sid"), r)
         elif is_soft_hidden(r):
             soft.setdefault(r.get("sid"), r)   # tab hidden while loading: not an ending, a later run/stop wins
-        else:
+        elif r.get("ev") not in ("tap", "perf", "perf2"):   # a button click or a perf sample, not an ending
             first.setdefault(r.get("sid"), r)
     for k, r in soft.items():
         first.setdefault(k, r)
@@ -301,9 +301,36 @@ def measured(funnel):
     n = collections.Counter(last.values())
     return {"opens": len(opens), "run": n["run"], "stop": n["stop"], "left": n["left"], "silent": len(opens) - len(last),
             "rate": round(100 * n["run"] / len(opens), 1), "ends_rate": round(100 * n["run"] / max(1, n["run"] + n["stop"]), 1),
-            "no_open": len(first) - len(last), "dups": len(funnel) - len(opens) - len(first),
+            "no_open": len(first) - len(last), "dups": sum(r.get("ev") not in ("tap", "perf", "perf2") for r in funnel) - len(opens) - len(first),
             "new_devices": sum(o.get("n") == 1 and not o.get("had") for o in opens.values()),
             "rescued": sum(r["ev"] == "run" and bool(r.get("coi")) for r in first.values())}
+
+
+def button(funnel):
+    """The two ways out of the in-app browser stop (web/index.html mpAct). Per sid: who was refused, who tapped ('tap'
+    beacon, reason intent|copy), and who arrived with ?from= (said open) and of those reached play."""
+    sids = lambda keep: {r.get("sid") for r in funnel if keep(r)}
+    refused = lambda r: r.get("ev") == "stop" and (r.get("reason") or "").startswith("not cross-origin isolated")
+    run = sids(lambda r: r.get("ev") == "run")
+    out = {"refused": len(sids(refused)), "android": len(sids(lambda r: refused(r) and r.get("os") == "Android"))}
+    for f in ("intent", "copy"):
+        arrived = sids(lambda r: r.get("ev") == "open" and r.get("from") == f)
+        out[f] = {"tap": len(sids(lambda r: r.get("ev") == "tap" and r.get("reason") == f)),
+                  "open": len(arrived), "run": len(arrived & run)}
+    return out
+
+
+def perf(funnel):
+    """'perf' beacons (web/index.html perfSample), one per visit: per device class, how many visits and the median of their
+    frame p95, game CPU p50/p95 (ms per frame) and hitches per minute, plus the share of visits whose frame p95 holds the target."""
+    out = []
+    rows = [r for r in funnel if r.get("ev") == "perf" and r.get("frames")]
+    for k in sorted({(r.get("device") or "?", r.get("gpu") or "?") for r in rows}):
+        g = [r for r in rows if (r.get("device") or "?", r.get("gpu") or "?") == k]
+        ok = sum(r.get("ft95", 1e9) <= 1.25 * 1000 / (r.get("target") or 60) for r in g)
+        out.append({"k": f"{k[0]}/{k[1]}", "n": len(g), "ft95": pct([r["ft95"] for r in g], .5), "cpu50": pct([r["cpu50"] for r in g], .5),
+                    "cpu95": pct([r["cpu95"] for r in g], .5), "hitch": pct([r.get("hitch", 0) for r in g], .5), "smooth": round(100 * ok / len(g), 1)})
+    return out
 
 
 def live_build(funnel, hours=2):
@@ -344,7 +371,7 @@ def tel_summary(funnel, crash):
     crash_sids = {r.get("sid") for r in crash if r.get("sid")}
     med = lambda k, rows: pct([r[k] for r in rows if r.get(k)], .5)
     return {
-        "real": real, "sessions": len(e), "runs": len(runs), "stops": len(e) - len(runs),
+        "real": real, "button": button(funnel), "perf": perf(funnel), "sessions": len(e), "runs": len(runs), "stops": len(e) - len(runs),
         "beacons": dict(collections.Counter(r.get("ev") for r in funnel)),
         "warm": sum(bool(r.get("warm")) for r in e), "warm_run": sum(bool(r.get("warm")) for r in runs),
         "load": {"p50": pct([r.get("load_ms", 0) for r in runs], .5), "p90": pct([r.get("load_ms", 0) for r in runs], .9),
@@ -413,6 +440,11 @@ def report(tel, cr):
           f" | load p50 {tel['load']['p50']} ms p90 {tel['load']['p90']} ms | live build {tel['live_build'] or '?'}")
     if real:
         print(f"opens {real['opens']}: run {real['run']} ({real['rate']}%) stop {real['stop']} left {real['left']} silent {real['silent']}")
+    b = tel["button"]
+    print(f"in-app stop: refused {b['refused']} (Android {b['android']}) | " + " | ".join(
+        f"{name}: tapped {b[f]['tap']} arrived {b[f]['open']} played {b[f]['run']}" for f, name in (("intent", "Open in Chrome"), ("copy", "Copy link"))))
+    for p in tel.get("perf", []):
+        print(f"perf {p['k']}: {p['n']} visits, frame p95 {p['ft95']} ms, game CPU p50 {p['cpu50']} p95 {p['cpu95']} ms, hitches/min {p['hitch']}, smooth {p['smooth']}%")
     for k, rows in tel["dims"].items():
         print(f"  by {k:8s} " + " | ".join(f"{g['k']}: {g['run']}/{g['run'] + g['stop']} ({g['rate']}%)" for g in rows[:6]))
     print(f"crash: {cr['total']} reports, {tel['crash_after_run']} after a run")

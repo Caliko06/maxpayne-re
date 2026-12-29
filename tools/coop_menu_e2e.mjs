@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Real-browser "All Players / Strangers" Co-op E2E suite (Desktop + Phone landscape 844x390 & 667x375).
-// Discovery never uses ?coop= invite links: strangers find the public room on the Main Menu (#coop-lobby + native
-// Co-op (N Open) via MenuBridge). Covers public-by-default hosting, strict zero gameplay bloat (no lobby/pill
-// overlays in live play), host Kick Partner (4003) + anti-rejoin ban (4005), voluntary Leave Game, rejoin via
+// Discovery never uses ?coop= invite links: strangers find the public room in the game's own Co-op menu, and every step is a real
+// click or tap on a native line (tools/native_menu.mjs). Covers hosting (public by default), Host Options, invite, code entry, Open Games,
+// Ready, no page overlay but the caption, host Kick Partner (4003) + anti-rejoin ban (4005), voluntary Leave Game, rejoin via
 // Quick Join, God Mode in co-op, and host End Co-op (4006 immediate split, < 8 s).
 // Usage: node tools/coop_menu_e2e.mjs [--game ~/Games/maxpayne-cc] [--port 5197] [--relay-port 5198]
 import assert from 'node:assert/strict';
@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startRelay } from './coop_relay.mjs';
 import { gateStop } from './webgate.mjs';
+import { readMenu, menuPoint, pick, toPage } from './native_menu.mjs';
 
 const require = createRequire(import.meta.url);
 const pw = (() => {
@@ -153,36 +154,19 @@ async function pressKey(p, key, holdMs = 80) {
   await sleep(140);
 }
 
-async function openNativeCoop(p) {
-  let steps = 5; // Tutorial -> New Game -> Chapters -> Load -> Options -> Open Co-op (Save disabled)
-  try {
-    const files = await (await fetch(`http://127.0.0.1:${PORT}/save-files.json`)).json();
-    if (Array.isArray(files) && files.some(f => /\.mps$/i.test(String(f?.path || f)))) steps = 6;
-  } catch {}
-  for (let i = 0; i < steps; i++) await pressKey(p, 'ArrowDown');
-  await pressKey(p, 'Enter');
-  await sleep(700);
+const CO_OP = 20, OPEN_GAMES = 21, HOST_OPTIONS = 26, CHAPTERS = 23;   // tools/ras.py menu_patch_pages
+const taps = p => ({ tap: p.phone });
+const openCoop = p => toPage(p.page, CO_OP, taps(p));
+const line = async (p, id) => (await readMenu(p.page))?.lines.find(l => l.id === id && l.kind !== 'page');
+const lineIs = (p, id, text, ms = 5000) => waitUntil(async () => (await line(p, id))?.text === text, `${p.name}: line ${id} reads "${text}"`, ms);
+async function up(p) { await pressKey(p, 'Escape', 100); await sleep(300); }
+async function pause(p) { await up(p); await waitUntil(async () => (await gs(p))?.mode === 1 && await readMenu(p.page), `${p.name} did not pause into the menu`, 8000); }
+async function resume(p) {
+  for (let i = 0; i < 4 && (await gs(p))?.mode !== 3; i++) { await up(p); await sleep(700); }
+  await waitUntil(async () => (await gs(p))?.mode === 3, `${p.name} did not resume play`, 5000);
 }
-
-// Overlay visibility + cheap DOM facts for the zero-bloat checks.
-async function ui(p) {
-  return p.page.evaluate(() => {
-    const lob = document.getElementById('coop-lobby');
-    const pill = document.getElementById('coop-pill');
-    const kick = pill?.querySelector('.cp-kick');
-    return {
-      lobbyShow: !!lob?.hasAttribute('data-show'),
-      pillShow: !!pill?.hasAttribute('data-show'),
-      lobbyCnt: lob?.querySelector('.cl-cnt')?.textContent || '',
-      kickShow: !!kick && kick.style.display !== 'none' && kick.getBoundingClientRect().width > 0,
-      rows: [...(lob?.querySelectorAll('.cl-row') || [])].map(r => ({
-        ch: (r.querySelector('.cl-ch')?.textContent || '').toUpperCase(),
-        meta: (r.querySelector('.cl-meta')?.textContent || '').toUpperCase(),
-        room: r.querySelector('.cl-join')?.getAttribute('data-room') || '',
-      })),
-    };
-  });
-}
+// The room's line in Open Games (110..115), on the page that lists it.
+const listed = (p, words) => waitUntil(async () => (await readMenu(p.page))?.lines.find(l => l.id >= 110 && l.id < 116 && l.on && words.every(w => l.text.includes(w))), `${p.name}: Open Games lists ${words}`, 15000);
 
 // Bounding-box overlap between every visible-size element of selector A and of selector B.
 // Returns counts too so an empty side fails loudly instead of passing vacuously.
@@ -245,9 +229,7 @@ async function liveSolo(p, lv) {
 async function assertNoBloat(p, tag) {
   const g = await gs(p);
   assert.equal(g?.mode, 3, `${p.name} ${tag}: not in live gameplay (mode=${g?.mode})`);
-  const u = await ui(p);
-  assert.equal(u.lobbyShow, false, `${p.name} ${tag}: #coop-lobby shown during live gameplay`);
-  assert.equal(u.pillShow, false, `${p.name} ${tag}: #coop-pill shown during live gameplay`);
+  assert.equal(await p.page.evaluate(() => !!document.querySelector('#coop-lobby[data-show],#coop-pill')), false, `${p.name} ${tag}: a menu overlay is over live play`);
 }
 
 async function syncedPair(H, P, lv, label, ms = 90000) {
@@ -284,52 +266,52 @@ try {
   assert.equal(stA0.hasLegacyIn, false, 'legacy #coop-in overlay still exists');
   assert.equal(stA0.hasLegacyPill, false, 'legacy #coop top-right pill still exists');
   assert.equal(await A.page.evaluate(() => !!document.getElementById('menupad')), false, '#menupad must not render on desktop');
-  await waitUntil(async () => { const u = await ui(A); return u.lobbyShow && u.lobbyCnt === '0 OPEN'; }, 'Host #coop-lobby shows 0 OPEN on Main Menu', 10000);
-  assert.equal((await ui(A)).pillShow, false, '#coop-pill must be hidden while Solo');
   await A.page.evaluate(() => { window.__noReloadSentinel = 'ALIVE'; });
-  const heroText = await A.page.evaluate(() => document.getElementById('coop-lobby')?.textContent?.toUpperCase() || '');
-  assert(heroText.includes('CO-OP AVAILABLE') && heroText.includes('OPEN CO-OP'), `Hero missing CO-OP AVAILABLE / OPEN CO-OP: ${heroText}`);
-  await A.page.screenshot({ path: `${SHOTS}/00_desktop_main_hero.png` });
-  // 1-click Hero OPEN CO-OP from Main Menu -> active #coop-pill -> End back to Solo (zero reload).
-  await A.page.click('#coop-lobby .cl-host-inline');
-  await waitUntil(async () => { const c = await coop(A); const u = await ui(A); return c?.room?.length === 6 && c.role === 'host' && u.pillShow && !u.lobbyShow; }, 'Hero OPEN CO-OP button did not open room', 10000);
-  assert.equal(await A.page.evaluate(() => window.__noReloadSentinel), 'ALIVE', 'Hero OPEN CO-OP reloaded the page');
-  await A.page.click('#coop-pill .cp-leave');
-  await waitUntil(async () => { const c = await coop(A); const u = await ui(A); return c?.room === '' && u.lobbyShow && !u.pillShow; }, 'Ending hero room did not return to Solo #coop-lobby', 8000);
-  await A.page.click('#screen');
+  const root = await readMenu(A.page);
+  assert.equal(root.lines.find(l => l.kind === 'page' && l.id === CO_OP)?.text, 'Co-op');
+  await A.page.screenshot({ path: `${SHOTS}/00_desktop_root.png` });
+  await openCoop(A);
+  await A.page.screenshot({ path: `${SHOTS}/00_desktop_coop.png` });
+  // Host Game -> the same line ends it, back to Solo with no reload.
+  await lineIs(A, 101, 'Host Game');
+  await pick(A.page, 101);
+  await waitUntil(async () => { const c = await coop(A); return c?.room?.length === 6 && c.role === 'host'; }, 'Host Game did not open a room', 10000);
+  await lineIs(A, 101, 'End Co-op');
+  await pick(A.page, 101);
+  await waitUntil(async () => (await coop(A))?.room === '', 'End Co-op did not return to Solo', 8000);
+  await lineIs(A, 100, 'Quick Join');
   await pressKey(A, 'F1');
   await sleep(600);
   await A.page.screenshot({ path: `${SHOTS}/00_native_cheats_menu.png` });
-  await pressKey(A, 'Escape');
-  await sleep(400);
-  await openNativeCoop(A);
-  // 0 open games: Quick Join (line 0) is greyed, focus lands on Host Game. Public Game is already ON.
-  await pressKey(A, 'Enter');
-  await waitUntil(async () => { const c = await coop(A); return c?.room?.length === 6 && c.role === 'host'; }, 'Host opened room from native menu', 10000);
+  await up(A);
+  await openCoop(A);
+  // 0 open games: Quick Join opens this player's own public game.
+  await pick(A.page, 100);
+  await waitUntil(async () => { const c = await coop(A); return c?.room?.length === 6 && c.role === 'host'; }, 'Quick Join opened no room', 10000);
   assert.equal(await A.page.evaluate(() => window.__noReloadSentinel), 'ALIVE', 'Opening a room reloaded the page');
   const stA1 = await coop(A);
   assert.equal(stA1.isPublic, true, 'Hosted room is not public');
-  await waitUntil(async () => { const u = await ui(A); return u.pillShow && !u.lobbyShow; }, 'Host menu shows #coop-pill and hides #coop-lobby', 5000);
-  const mbOpen = await menuBridgeRead(A);
-  assert(mbOpen.statusText.includes('Invite') && mbOpen.statusText.includes(stA1.room), `Status line not renamed: ${mbOpen.statusText}`);
-  assert.equal(mbOpen.actionText, 'End Co-op', `Action line not renamed: ${mbOpen.actionText}`);
+  await lineIs(A, 100, `Invite ${stA1.room}`);
+  // Invite: copied at once, or one tap on the caption's Copy Link where the browser asks for a gesture.
+  await pick(A.page, 100);
+  await waitUntil(async () => { const c = await coop(A); return c.capShown && (c.capText.includes('INVITE COPIED') || c.capText === `GAME ${stA1.room}`); }, 'Invite showed no caption', 5000);
+  await A.page.evaluate(() => document.querySelector('#coop-cap .cc-x')?.click());
+  // Host Options: Public Game off hides the room, on lists it again.
+  await toPage(A.page, HOST_OPTIONS);
+  await pick(A.page, 20);
+  await waitUntil(async () => !(await coop(A)).isPublic && (await lobbies()).length === 0, 'Public Game off left the room listed', 6000);
+  await A.page.screenshot({ path: `${SHOTS}/00_host_options.png` });
+  await pick(A.page, 20);
+  await waitUntil(async () => (await coop(A)).isPublic, 'Public Game did not turn on again', 5000);
+  await up(A);
   const lob1 = await waitUntil(async () => { const l = await lobbies(); return l.length === 1 ? l : null; }, '/ws/lobbies lists 1 public room', 5000);
   const hostRoom = lob1[0].room;
   assert.equal(hostRoom, stA1.room, `/ws/lobbies room ${hostRoom} != host room ${stA1.room}`);
-  // Navigate directly to Root 'Chapters' (without touching New Game): Esc back to Root (focus on Co-op), Up x2 (Options -> Chapters; Load/Save disabled in Co-op).
-  await pressKey(A, 'Escape');
-  await sleep(300);
-  await pressKey(A, 'ArrowUp');
-  await pressKey(A, 'ArrowUp');
-  await pressKey(A, 'Enter');
-  await sleep(500);
+  await up(A);
+  await pick(A.page, { page: CHAPTERS });
   await A.page.screenshot({ path: `${SHOTS}/00b_desktop_chapters.png` });
-  // Inside Chapters: Tutorial (0) -> Part I (1) -> Prologue (0) -> Chapter One (1 = part1_level1).
-  await pressKey(A, 'ArrowDown');
-  await pressKey(A, 'Enter');
-  await sleep(400);
-  await pressKey(A, 'ArrowDown');
-  await pressKey(A, 'Enter');
+  await pick(A.page, { text: 'Part I' });
+  await pick(A.page, 202);                  // 200 + index in tools/ras.py CHAPTER_LIST: part1_level1
   await waitUntil(async () => {
     const g = await gs(A), c = await coop(A);
     const idle = await A.page.evaluate(() => { const m = window.RN_M; if (!m?._rn_jump_box) return false; const b = m._rn_jump_box() >>> 2; return m.HEAPU32[b] === m.HEAPU32[b + 1]; });
@@ -338,30 +320,33 @@ try {
   await sleep(1000);
   await assertNoBloat(A, 'hosting alone');
   await A.page.screenshot({ path: `${SHOTS}/01_host_play_clean.png` });
-  console.log(`  PASS Hero OPEN CO-OP + native Open Co-op (${hostRoom}) + Root Chapters direct jump to ${LV} (zero New Game, zero overlays)`);
+  console.log(`  PASS Host Game, End Co-op, Quick Join (${hostRoom}), Invite, Host Options, Root Chapters to ${LV}: all native lines, no overlay`);
 
   const B = await openBrowser('stranger_b', `${base}?${wsParam}`);
   await waitUntil(async () => (await gs(B))?.mode === 1 && (await coop(B))?.menuBridge, 'Stranger B reached main menu', 60000);
   await B.page.evaluate(() => { window.__noReloadSentinel = 'ALIVE_B'; });
-  const lobRowOk = async p => {
-    const u = await ui(p);
-    return u.lobbyShow && u.rows.some(r => r.room === hostRoom && (r.ch.includes('PART I · CHAPTER 1') || r.ch.includes('PART I · CH. 1')) && r.meta.includes('PLAYING')) ? u : null;
-  };
-  await waitUntil(() => lobRowOk(B), `Stranger B #coop-lobby lists ${hostRoom} PART I · CH. 1 PLAYING`, 15000);
-  await waitUntil(async () => { const mb = await menuBridgeRead(B); return mb?.lobbyCount === 1 && mb.statusText.includes('Quick Join'); }, 'Stranger B MenuBridge lobbyCount 1 + Quick Join', 10000);
+  await waitUntil(async () => { const mb = await menuBridgeRead(B); return mb?.lobbyCount === 1; }, 'Stranger B MenuBridge lobbyCount 1', 15000);
   await sleep(500);
-  await B.page.screenshot({ path: `${SHOTS}/02_stranger_main_menu_lobby.png` });
-  console.log('  PASS stranger B sees the room on the Main Menu (native Co-op (1 Open) + #coop-lobby) -> 02_stranger_main_menu_lobby.png');
+  assert.equal((await readMenu(B.page)).lines.find(l => l.kind === 'page' && l.id === CO_OP)?.text, 'Co-op', 'the entry must keep its word when games are open');
+  await B.page.screenshot({ path: `${SHOTS}/02_stranger_root.png` });
 
-  await B.page.evaluate(() => window.__mpCoop.joinRoom('ZZZZZZ'));
+  // Join by Code: the caption's text field, typed for real.
+  await openCoop(B);
+  await pick(B.page, 102);
+  await B.page.waitForSelector('#coop-cap[data-interactive] input', { timeout: 5000 });
+  await sleep(200);
+  await B.page.keyboard.type('zzzzzz', { delay: 40 });
+  await B.page.screenshot({ path: `${SHOTS}/02b_code_entry.png` });
+  await B.page.keyboard.press('Enter');
   await waitUntil(async () => { const c = await coop(B); return c?.err === 'no host' && c.role === '' && c.room === ''; }, 'Typo room ZZZZZZ did not unlock B back to Solo', 8000);
-  console.log('  PASS Chaos C1: typo room ZZZZZZ -> no host -> B unlocked in Solo');
+  console.log('  PASS Join by Code: typo room ZZZZZZ -> no host -> B unlocked in Solo');
 
-  const joinSel = `#coop-lobby .cl-join[data-room="${hostRoom}"]`;
-  await waitUntil(() => lobRowOk(B), `B #coop-lobby lists ${hostRoom} again after C1`, 15000);
-  await B.page.click(joinSel);
+  await toPage(B.page, OPEN_GAMES);
+  const row = await listed(B, ['Part I', 'Playing']);
+  await B.page.screenshot({ path: `${SHOTS}/02c_open_games.png` });
+  await pick(B.page, row.id);
   await syncedPair(A, B, LV, `Host A + stranger B synced into ${LV}`);
-  assert.equal(await B.page.evaluate(() => window.__noReloadSentinel), 'ALIVE_B', 'Joining from #coop-lobby reloaded B');
+  assert.equal(await B.page.evaluate(() => window.__noReloadSentinel), 'ALIVE_B', 'Joining from Open Games reloaded B');
   await keepActive(B);
   await waitUntil(async () => (await gs(A))?.mode === 3 && (await gs(B))?.mode === 3, 'A and B in live gameplay', 30000);
   await sleep(1000);
@@ -369,22 +354,19 @@ try {
   await assertNoBloat(B, 'co-op play');
   await waitUntil(async () => (await lobbies()).length === 0, 'Full 2/2 room did not leave /ws/lobbies', 5000);
   await B.page.screenshot({ path: `${SHOTS}/03_play_desktop_clean.png` });
-  console.log('  PASS B joined from #coop-lobby without reload, both in COOP_ACTIVE, zero overlays, lobby list empty');
+  console.log('  PASS B joined from Open Games without reload, both in COOP_ACTIVE, zero overlays, lobby list empty');
 
   // ---- 2. Host Kick Partner -> clean 2-game split + room reopens + anti-rejoin ban (4005) ----
-  console.log('[2/5] Host Kick Partner from the pause pill -> split, room reopens, kicked client banned...');
+  console.log('[2/5] Host Kick Partner from the pause menu -> split, room reopens, kicked client banned...');
   await spyGmInit(A);
   await spyGmInit(B);
-  await pressKey(A, 'Escape');
-  await waitUntil(async () => (await gs(A))?.mode === 1, 'Host did not pause into Esc menu', 5000);
-  await waitUntil(async () => { const u = await ui(A); return u.pillShow && u.kickShow; }, 'Host pause menu shows #coop-pill with KICK', 5000);
-  await sleep(400);
+  await pause(A);
+  await openCoop(A);
+  await lineIs(A, 102, 'Kick Partner');
   await A.page.screenshot({ path: `${SHOTS}/04_host_pause_kick.png` });
-  await A.page.click('#coop-pill .cp-kick');
+  await pick(A.page, 102);
   await waitUntil(async () => { const c = await coop(B); return c?.kickedReason === 'host' && c.room === '' && c.role === ''; }, 'B was not kicked to Solo (kickedReason host)', 10000);
-  await pressKey(A, 'Escape');
-  await waitUntil(async () => (await gs(A))?.mode === 3, 'Host did not resume play after kick', 5000);
-  await waitUntil(async () => !(await ui(A)).pillShow, 'Host #coop-pill did not hide on resume', 3000);
+  await resume(A);
   await waitUntil(async () => { const c = await coop(A); return !c.connected && c.role === 'host'; }, 'Host did not observe the kick', 5000);
   await waitUntil(async () => (await lobbies()).some(l => l.room === hostRoom), 'Host room did not reappear 1/2 in /ws/lobbies after kick', 3000);
   await waitUntil(async () => (await gmLog(B)).some(l => l.includes(`gm_init(${LV})`)), `B did not reload Solo gm_init(${LV})`, 10000);
@@ -409,16 +391,18 @@ try {
   console.log('  PASS anti-rejoin: B refused with 4005 banned + BLOCKED caption, host undisturbed');
 
   // ---- 3. Phone stranger (844x390 + 667x375) discovers reopened room on the Main Menu and joins ----
-  console.log('[3/5] Phone stranger C discovers the reopened room on the Main Menu and taps JOIN...');
+  console.log('[3/5] Phone stranger C discovers the reopened room on the Main Menu and taps it in Open Games...');
   const C = await openBrowser('phone_c', `${base}?${wsParam}&device=phone&compact=1`, { phone: true });
   await waitUntil(async () => (await gs(C))?.mode === 1 && (await coop(C))?.menuBridge, 'Phone C reached main menu', 90000);
   await C.page.evaluate(() => { window.__noReloadSentinel = 'ALIVE_C'; });
-  await waitUntil(async () => { const u = await ui(C); return u.lobbyShow && u.rows.some(r => r.room === hostRoom); }, `Phone C #coop-lobby lists ${hostRoom}`, 15000);
+  await waitUntil(async () => (await menuBridgeRead(C))?.lobbyCount === 1, 'Phone C lobbyCount 1', 15000);
   const menuOverlap = async tag => {
-    const o = await overlap(C, '#coop-lobby', '#menupad .mp-zone, #menupad button');
-    assert(o.nA > 0, `${tag}: #coop-lobby has no box`);
-    assert(o.nB > 0, `${tag}: #menupad has no zones/buttons (overlap check would be vacuous)`);
-    assert.equal(o.hits, '', `${tag}: #coop-lobby overlaps #menupad: ${o.hits}`);
+    const m = await readMenu(C.page), keys = await C.page.evaluate(() => [...document.querySelectorAll('#menupad .mp-zone, #menupad button')].map(e => e.getBoundingClientRect()).filter(r => r.width).map(r => [r.left, r.top, r.right, r.bottom]));
+    assert(keys.length > 0, `${tag}: #menupad has no zones/buttons (overlap check would be vacuous)`);
+    for (const l of m.lines) {
+      const q = await menuPoint(C.page, l.x, l.y), k = keys.find(k => q.x + 60 * q.s > k[0] && q.x - 60 * q.s < k[2] && q.y > k[1] && q.y < k[3]);
+      assert(!k, `${tag}: "${l.text}" lies under #menupad`);
+    }
     const clearance = await C.page.evaluate(() => {
       const h = window.innerHeight;
       const bots = [...document.querySelectorAll('#menupad button')].map(el => el.getBoundingClientRect().bottom);
@@ -443,9 +427,14 @@ try {
   await C.page.screenshot({ path: `${SHOTS}/06_phone_se_main_menu_lobby.png` });
   await C.page.setViewportSize({ width: 844, height: 390 });
   await sleep(400);
-  await C.page.tap(joinSel);
+  await openCoop(C);
+  await sleep(400);
+  await menuOverlap('844x390 Co-op page');
+  await C.page.screenshot({ path: `${SHOTS}/06b_phone_coop.png` });
+  await toPage(C.page, OPEN_GAMES, taps(C));
+  await pick(C.page, (await listed(C, ['Part I', 'Playing'])).id, taps(C));
   await syncedPair(A, C, LV, `Host A + phone C synced into ${LV}`);
-  assert.equal(await C.page.evaluate(() => window.__noReloadSentinel), 'ALIVE_C', 'Joining from #coop-lobby reloaded phone C');
+  assert.equal(await C.page.evaluate(() => window.__noReloadSentinel), 'ALIVE_C', 'Joining from Open Games reloaded phone C');
   await keepActive(C);
   await waitUntil(async () => (await gs(C))?.mode === 3, 'Phone C in live gameplay', 30000);
   await sleep(1000);
@@ -462,13 +451,19 @@ try {
   await playOverlap('667x375 play');
   await C.page.screenshot({ path: `${SHOTS}/08_phone_se_play_clean.png` });
   await C.page.setViewportSize({ width: 844, height: 390 });
-  console.log('  PASS phone C joined from #coop-lobby, zero lobby/menupad and HUD/touch overlap at 844x390 + 667x375');
+  console.log('  PASS phone C joined from Open Games, no line under #menupad, no HUD/touch overlap at 844x390 + 667x375');
 
   // ---- 4. Partner voluntary Leave Game -> clean split + room reopens ----
   console.log('[4/5] Phone C leaves voluntarily -> split, room reopens...');
   await spyGmInit(A);
   await spyGmInit(C);
-  await C.page.evaluate(() => window.__mpCoop.leaveRoom());
+  await pause(C);
+  await openCoop(C);
+  await pick(C.page, 21, taps(C));
+  await waitUntil(async () => (await coop(C)).localReady && (await coop(A)).peerReady, 'the native Ready toggle did not reach the host', 5000);
+  await lineIs(C, 101, 'Leave Game');
+  await C.page.screenshot({ path: `${SHOTS}/09_phone_client_menu.png` });
+  await pick(C.page, 101, taps(C));
   await waitUntil(async () => { const c = await coop(C); return c?.room === '' && c.role === ''; }, 'Phone C did not drop to Solo on leave', 5000);
   await waitUntil(async () => !(await coop(A))?.connected, 'Host did not observe C leaving', 5000);
   await waitUntil(async () => (await lobbies()).some(l => l.room === hostRoom), 'Host room did not reappear after leave', 3000);
@@ -495,13 +490,17 @@ try {
 
   await spyGmInit(A);
   await spyGmInit(C);
+  await pause(A);
+  await openCoop(A);
+  await lineIs(A, 101, 'End Co-op');
   const tEnd = Date.now();
-  await A.page.evaluate(() => window.__mpCoop.leaveRoom());
+  await pick(A.page, 101);
   await waitUntil(async () => { const c = await coop(C); return c?.room === '' && c.err === 'host_ended'; }, 'Phone C did not split on host End Co-op (4006)', 8000);
   const splitMs = Date.now() - tEnd;
   assert(splitMs < 8000, `host_ended split took ${splitMs} ms`);
   await waitUntil(async () => (await lobbies()).length === 0, '/ws/lobbies not empty after End Co-op', 3000);
   assert.equal((await coop(A)).room, '', 'Host still in a room after End Co-op');
+  await resume(A);
   await waitUntil(async () => (await gmLog(C)).some(l => l.includes(`gm_init(${LV})`)), `C did not reload Solo gm_init(${LV}) after 4006`, 10000);
   await waitUntil(() => liveSolo(C, LV), `C did not reach live Solo ${LV} after 4006`, 90000);
   assert.equal((await gmLog(A)).length, 0, `Host reloaded on its own End Co-op: ${JSON.stringify(await gmLog(A))}`);

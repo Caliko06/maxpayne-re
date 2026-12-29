@@ -77,8 +77,11 @@ int rn_trace(void);
 void win32_init(Ctx *c, uint32_t image_size);
 uint32_t guest_alloc(uint32_t size);                           // zeroed, for host-owned guest data
 void guest_free(uint32_t p);
+extern int rn_grow;                                            // web, RN_GROW: heap segments from malloc in a growing wasm memory
 uint64_t now_us(void);
+void win32_clock_sync(void);
 uint32_t virtual_reserve(Ctx *c, uint32_t size);
+void virtual_free(uint32_t addr);
 void gil_acquire(void);
 void gil_release(void);
 void gil_slice(void);                                          // preempt at an API call after a quantum
@@ -105,6 +108,12 @@ typedef struct {
     uint32_t guest_mem;         // wasm address of guest 0: the page reads game state with it
 } Telem;
 extern Telem rn_telem;
+// Where the main guest thread's time goes, exclusive ms per bucket (a nested bp_in stops the outer one), always counting: a handful
+// of clock reads per texture or file read. rn_bootprof_addr() gives the page the doubles; docs/debug.md "First frame".
+enum { BP_OTHER, BP_FILE, BP_JPEG, BP_TEXCPU, BP_UPLOAD, BP_GPUWAIT, BP_NTEX, BP_TEXMB, BP_NFILE, BP_N };
+extern double rn_bp[BP_N];
+int bp_in(int bucket);                                          // returns the bucket to give back to bp_out
+void bp_out(int prev);
 void dispatch_threads_report(void);                             // log what every guest thread is doing now
 void threads_init(Ctx *main_ctx);
 void threads_close_handle(uint32_t h);
@@ -127,6 +136,7 @@ int64_t gf_write(int id, uint64_t off, const uint8_t *src, uint32_t n);
 int gf_truncate(int id, uint64_t size);
 int gf_flush(int id);
 int gf_mkdir(const char *gpath);                                // 0 made, 1 exists, -1 no parent, -2 outside
+void gf_tick(void);                                             // per Present: sends a save DELETE that still waits (files.c)
 int gf_delete(const char *gpath);                               // 0, -1 missing, -2 outside the save folder
 int gf_find(const char *gpath, int k, char *name, size_t n, int *is_dir, uint64_t *size);   // entry k of dir\\pattern
 int gf_set_cwd(const char *gpath);                              // 0, -1 not a directory, -2 outside
@@ -147,3 +157,5 @@ void dinput8_key(uint8_t dik, int down);
 void dinput8_button(int b, int down);
 void dinput8_motion(int32_t dx, int32_t dy, int32_t dz);
 void user32_key(uint8_t dik, uint8_t vk, int down);
+// Native 2x2 box-filter mipmap generation for 32-bit textures (host/d3d8.c, called by host/fast.c rn_d3dx_filter_texture).
+int d3d8_filter_texture(Ctx *c, uint32_t tex_guest, uint32_t src_level, uint32_t filter);

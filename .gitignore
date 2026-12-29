@@ -3,6 +3,8 @@ rea/c/
 __pycache__/
 build/
 web/out/
+web/subs/
+web/pipes.json
 rea/pod-old/
 save/
 rea/pod/

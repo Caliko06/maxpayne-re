@@ -10,7 +10,25 @@
 enum { A_CMD, A_VTX, A_IDX, A_UNI, A_BLOB, A_N };
 typedef struct { uint8_t *p; uint32_t n, cap; } Arena;
 static Arena arena[GPU_SLOTS][A_N];
-static int lowmem(void) { static int v = -1; if (v < 0) v = getenv("RN_LOWMEM") != NULL; return v; }
+static int env_on(const char *k) { const char *s = getenv(k); return s && *s && strcmp(s, "0") != 0; }
+static int lowmem(void) { static int v = -1; if (v < 0) v = env_on("RN_LOWMEM") || env_on("RN_COMPACT"); return v; }
+static int growmem(void) { static int v = -1; if (v < 0) v = env_on("RN_GROW"); return v; }
+static void trim_slot(int slot) {
+    // A spike (one 4096x4096 texture is 89 MB) goes back once the consumer has finished that slot; on RN_LOWMEM/RN_GROW,
+    // keep only steady-state arena headroom so transient level-load spikes return immediately to the allocator.
+    static const uint32_t low_trim[A_N] = {256u << 10, 512u << 10, 256u << 10, 256u << 10, 512u << 10};
+    static const uint32_t grow_trim[A_N] = {512u << 10, 2u << 20, 512u << 10, 512u << 10, 2u << 20};
+    int low = lowmem(), grow = growmem();
+    for (int k = 0; k < A_N; k++) {
+        uint32_t trim = low ? low_trim[k] : grow ? grow_trim[k] : (8u << 20);
+        if (arena[slot][k].cap > trim) {
+            free(arena[slot][k].p);
+            arena[slot][k].p = NULL;
+            arena[slot][k].cap = 0;
+        }
+        arena[slot][k].n = 0;
+    }
+}
 int gpu_queued(void) {
     static int limit;
     if (!limit) {
@@ -27,17 +45,39 @@ int gpu_queued(void) {
     return limit;
 }
 static int cur;             // the slot the game fills
+static uint32_t pkt_id = 1; // monotonic packet id for within-packet uniform deduplication
+void win32_clock_sync(void);
+void files_reclaim_mem(void);
+static void gpu_reclaim_other_slots(void);
 
 // Only the slot being filled moves: the page reads the other one.
 static uint8_t *room(int a, uint32_t n, uint32_t align, uint32_t *off) {
     Arena *r = &arena[cur][a];
     uint32_t o = (r->n + align - 1) & ~(align - 1);
     if (o + n > r->cap) {
-        // Low memory (phone profile): no doubling, an arena's top is the packet limit in gpu_full, or one texture level.
-        r->cap = lowmem() || o + n > r->cap * 2 ? o + n : r->cap * 2;
-        if (r->cap < 1u << 20) r->cap = 1u << 20;
-        r->p = realloc(r->p, r->cap);
-        if (!r->p) { fprintf(stderr, "gpu: out of memory (%u bytes)\n", r->cap); exit(1); }
+        int compact = lowmem() || growmem();
+        static const uint32_t low_floor[A_N] = {16u << 10, 64u << 10, 16u << 10, 16u << 10, 64u << 10};
+        uint32_t floor = compact ? low_floor[a] : (1u << 20);
+        // 1.5x growth on lowmem/grow avoids both 2x oversizing and per-draw O(N) realloc thrashing past floor.
+        uint32_t grow = compact ? (r->cap + (r->cap >> 1)) : (r->cap * 2u);
+        uint32_t need = (o + n + 4095u) & ~4095u;
+        uint32_t want = need > grow ? need : grow;
+        if (want < floor) want = floor;
+        uint8_t *np = realloc(r->p, want);
+        if (!np && want > need) {
+            want = need;
+            np = realloc(r->p, want);
+        }
+        if (!np) {
+            // Reclaim idle GPU packet slots (after waiting for consumer) and cached file/pack buffers before giving up.
+            gpu_reclaim_other_slots();
+            files_reclaim_mem();
+            want = need;
+            np = realloc(r->p, want);
+        }
+        if (!np) { fprintf(stderr, "STOP gpu: out of memory (%u bytes)\n", want); exit(1); }
+        r->p = np;
+        r->cap = want;
     }
     r->n = o + n;
     if (off) *off = o;
@@ -54,14 +94,17 @@ uint32_t *gpu_draw(void) {
     memset(d + 1, 0, 4u * D_N);
     return d + 1;
 }
-uint8_t *gpu_vtx(uint32_t n, uint32_t *off) { return room(A_VTX, n, 4, off); }
+uint8_t *gpu_vtx(uint32_t n, uint32_t *off) { return room(A_VTX, (n + 3u) & ~3u, 4, off); }
 uint32_t *gpu_idx(uint32_t n, uint32_t *off) { return (uint32_t *)room(A_IDX, 4 * n, 4, off); }
-uint8_t *gpu_blob(uint32_t n, uint32_t *off) { return room(A_BLOB, n, 4, off); }
+uint16_t *gpu_idx16(uint32_t n, uint32_t *off) { return (uint16_t *)room(A_IDX, (2u * n + 3u) & ~3u, 4, off); }
+uint8_t *gpu_blob(uint32_t n, uint32_t *off) { return room(A_BLOB, (n + 3u) & ~3u, 4, off); }
 GpuU *gpu_uni(uint32_t *off) {
     GpuU *u = (GpuU *)room(A_UNI, GPU_USTEP, GPU_USTEP, off);
     memset(u, 0, GPU_USTEP);
     return u;
 }
+GpuU *gpu_uni_raw(uint32_t *off) { return (GpuU *)room(A_UNI, GPU_USTEP, GPU_USTEP, off); }
+uint32_t gpu_packet_id(void) { return pkt_id; }
 void gpu_read(uint32_t id, uint32_t level, uint32_t w, uint32_t h, void *dst) {
     uint64_t p = (uint64_t)(uintptr_t)dst;
     uint32_t a[6] = {id, level, w, h, (uint32_t)p, (uint32_t)(p >> 32)};
@@ -79,9 +122,34 @@ int gpu_full(void) {
 #include <emscripten/threading.h>
 
 static GpuBox box = {.abi = GPU_ABI};
+static uint32_t done_seen, shown_seen;
+#define GPU_SPIN 512
 EMSCRIPTEN_KEEPALIVE uint32_t rn_gpu_mailbox(void) { return (uint32_t)(uintptr_t)&box; }
 
 void gpu_set_shot(const char *path) { (void)path; }
+int gpu_idle(void) { return __atomic_load_n(&box.done, __ATOMIC_SEQ_CST) == __atomic_load_n(&box.seq, __ATOMIC_SEQ_CST); }
+static void gpu_reclaim_other_slots(void) {
+    uint32_t target = __atomic_load_n(&box.seq, __ATOMIC_SEQ_CST);
+    double t0 = emscripten_get_now();
+    __atomic_store_n(&box.w_wait, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&box.done, __ATOMIC_SEQ_CST) != target && emscripten_get_now() - t0 < 5000.0) {
+        uint32_t d = __atomic_load_n(&box.done, __ATOMIC_SEQ_CST);
+        if (d == target) break;
+        emscripten_futex_wait(&box.done, d, 50);
+    }
+    __atomic_store_n(&box.w_wait, 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&box.done, __ATOMIC_SEQ_CST) != target) return;   // consumer still reading another slot
+    for (int s = 0; s < GPU_SLOTS; s++) {
+        if (s == cur) continue;
+        for (int k = 0; k < A_N; k++) {
+            free(arena[s][k].p);
+            arena[s][k].p = NULL;
+            arena[s][k].cap = 0;
+            arena[s][k].n = 0;
+        }
+    }
+}
+int gpu_empty(void) { return !arena[cur][A_CMD].n; }     // nothing recorded since the last packet
 
 void gpu_submit(int present) {
     GpuPacket *p = &box.slot[box.seq % GPU_SLOTS];
@@ -92,46 +160,72 @@ void gpu_submit(int present) {
     p->uni = (uint32_t)(uintptr_t)a[A_UNI].p; p->nuni = a[A_UNI].n;
     p->blob = (uint32_t)(uintptr_t)a[A_BLOB].p; p->nblob = a[A_BLOB].n;
     cur = (cur + 1) % GPU_SLOTS;
-    for (int k = 0; k < A_N; k++) arena[cur][k].n = 0;
-    if (present) __atomic_add_fetch(&box.presents, 1, __ATOMIC_SEQ_CST);
+    pkt_id++;
+    trim_slot(cur);
+    win32_clock_sync();
+    if (present) __atomic_add_fetch(&box.presents, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&box.seq, 1, __ATOMIC_SEQ_CST);
-    emscripten_futex_wake(&box.seq, 1);      // web/gpu.js waits on seq: without this the page never runs the packet
+    // Dekker store-load: consumer sets r_wait=1 with SEQ_CST before checking seq, so wake only when it is sleeping.
+    if (__atomic_load_n(&box.r_wait, __ATOMIC_SEQ_CST)) emscripten_futex_wake(&box.seq, 1);
 }
 int gpu_screen_free(void) {
     uint32_t q = (uint32_t)gpu_queued();
-    return __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST) - __atomic_load_n(&box.shown, __ATOMIC_SEQ_CST) < (q > 1 ? q - 1 : 1);
+    return __atomic_load_n(&box.presents, __ATOMIC_RELAXED) - __atomic_load_n(&box.shown, __ATOMIC_ACQUIRE) < (q > 1 ? q - 1 : 1);
 }
-// The slot the game fills next is free once the page finished the packet before the one it reads; the Present the game
-// waits for the screen to take a frame (box.shown): CreateDevice asks for PresentationInterval 1, D3D's own wait.
+// The slot the game fills next is free once the renderer finished the packet in that slot.
 void gpu_wait_slot(void) {
-    uint32_t n = __atomic_load_n(&box.seq, __ATOMIC_SEQ_CST);
+    uint32_t n = __atomic_load_n(&box.seq, __ATOMIC_RELAXED);
+    if (n - done_seen < GPU_SLOTS) return;
+    for (int i = 0; i < GPU_SPIN; i++) {
+        uint32_t d = __atomic_load_n(&box.done, __ATOMIC_ACQUIRE);
+        done_seen = d;
+        if (n - d < GPU_SLOTS) return;
+    }
+    __atomic_store_n(&box.w_wait, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t d = __atomic_load_n(&box.done, __ATOMIC_SEQ_CST);
+        done_seen = d;
         if (n - d < GPU_SLOTS) break;
         emscripten_futex_wait(&box.done, d, 100);
     }
+    __atomic_store_n(&box.w_wait, 0, __ATOMIC_RELEASE);
+    win32_clock_sync();
 }
 double gpu_wait(void) {
-    uint32_t f = __atomic_load_n(&box.presents, __ATOMIC_SEQ_CST);
+    uint32_t f = __atomic_load_n(&box.presents, __ATOMIC_RELAXED);
     gpu_wait_slot();
+    uint32_t q = (uint32_t)gpu_queued();
+    if (f - shown_seen < q) return 0;
     double t0 = emscripten_get_now(), warned = 0;      // from here on the game waits for the screen, not for the page
+    for (int i = 0; i < GPU_SPIN; i++) {
+        uint32_t s = __atomic_load_n(&box.shown, __ATOMIC_ACQUIRE);
+        shown_seen = s;
+        if (f - s < q) { win32_clock_sync(); return emscripten_get_now() - t0; }
+    }
+    __atomic_store_n(&box.w_wait, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t s = __atomic_load_n(&box.shown, __ATOMIC_SEQ_CST);
-        if (f - s < (uint32_t)gpu_queued()) break;
+        shown_seen = s;
+        if (f - s < q) break;
         emscripten_futex_wait(&box.shown, s, 100);
         // No halt: a level load keeps the page busy for 9-42 s. Say it once per 30 s so a stuck page is not a silent mute (#18).
         if (emscripten_get_now() - t0 >= warned + 30000) { warned += 30000; fprintf(stderr, "WARN gpu_wait: the page has not shown a frame for %d s\n", (int)(warned / 1000)); }
     }
+    __atomic_store_n(&box.w_wait, 0, __ATOMIC_RELEASE);
+    win32_clock_sync();
     return emscripten_get_now() - t0;
 }
 static uint32_t reads_sent;
 void gpu_wait_read(void) {
     reads_sent++;
+    __atomic_store_n(&box.w_wait, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t r = __atomic_load_n(&box.reads, __ATOMIC_SEQ_CST);
         if (r - reads_sent == 0) break;
         emscripten_futex_wait(&box.reads, r, 100);
     }
+    __atomic_store_n(&box.w_wait, 0, __ATOMIC_RELEASE);
+    win32_clock_sync();
 }
 #else
 
@@ -139,6 +233,7 @@ void gpu_wait_read(void) {
 // A reference rasterizer for native shots: D3D9 rules (pixel centers at integer positions, top-left
 // fill, clip to 0 <= z <= w), the shaders run in the sm1.c interpreter. Simple, not fast.
 #include <math.h>
+#include <dispatch/dispatch.h>
 #include "sm1.h"
 
 enum { IMG_COLOR, IMG_DEPTH, IMG_TEX };
@@ -149,6 +244,8 @@ typedef struct {
     uint32_t *lv[14];           // texture levels: BGRA8 (bytes B G R A), like the color targets' ARGB words
 } Img;
 static Img imgs[GPU_MAXID + 1];
+static uint8_t *gbufs[GPU_MAXID + 1];
+static uint32_t gbufsz[GPU_MAXID + 1];
 static Sm1 *shaders[GPU_MAXID + 1];
 static uint32_t *decls[GPU_MAXID + 1], ndecl[GPU_MAXID + 1];
 static const char *shot;
@@ -157,8 +254,11 @@ static int nodraw = -1, draw_from;      // RN_NODRAW, RN_DRAW_FROM (gpu_run)
 uint64_t now_us(void);                  // host/win32.c
 
 void gpu_set_shot(const char *path) { shot = path; }
+const char *gpu_shot_path(void) { return shot; }
+static int cpu_shadow;                  // RN_GPU=wgpu + RN_GPU_ORACLE=1: this backend only shadows host/gpu_wgpu.c
 
 static void png(const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+void gpu_png(const char *path, const uint32_t *argb, uint32_t w, uint32_t h) { png(path, argb, w, h); }
 
 static void img_free(Img *t) {
     free(t->color); free(t->z); free(t->stencil);
@@ -222,6 +322,7 @@ typedef struct {
     Stage st[GPU_STAGES];
     VsOut at, dx, dy;           // outputs at the pixel and their screen derivatives
     Img *rt, *ds;
+    int by0, by1;               // the band of rows this copy rasterizes (parallel bands, host/gpu.c run_draw)
 } Draw;
 
 static void ps_sample(void *ctx, int k, const float uv[2], float out[4]) {
@@ -306,6 +407,9 @@ static void raster(Draw *d, const Vert *v0, const Vert *v1, const Vert *v2) {
     if (fy0 > (float)y0) y0 = (int)ceilf(fy0);
     if (fx1 + 1 < (float)x1) x1 = (int)floorf(fx1) + 1;
     if (fy1 + 1 < (float)y1) y1 = (int)floorf(fy1) + 1;
+    if (y0 < d->by0) y0 = d->by0;
+    if (y1 > d->by1) y1 = d->by1;
+    if (y0 >= y1) return;
     int tl0 = top_left(v[1], v[2]), tl1 = top_left(v[2], v[0]), tl2 = top_left(v[0], v[1]);
     float zs[3];
     for (int k = 0; k < 3; k++) zs[k] = v[k]->z;
@@ -414,8 +518,9 @@ static void run_draw(const uint32_t *h) {
     if (h[D_TOPO] < 4) return;                  // lines: web only
     const Arena *pk = arena[cur];
     const GpuU *u = (const GpuU *)(pk[A_UNI].p + h[D_UOFF]);
-    const uint8_t *vb = pk[A_VTX].p + h[D_VOFF];
-    const uint32_t *ix = (const uint32_t *)(pk[A_IDX].p + h[D_IOFF]);
+    uint32_t vbid = h[D_VB_ID], ibid = h[D_IB_ID], ifmt = h[D_IB_FMT], basev = h[D_BASEVTX];
+    const uint8_t *vb = (vbid ? gbufs[vbid] : pk[A_VTX].p) + h[D_VOFF];
+    const uint8_t *ixb = (ibid ? gbufs[ibid] : pk[A_IDX].p) + h[D_IOFF];
     // shader input register -> element offset and type
     int off[16], type[16];
     for (int r = 0; r < 16; r++) {
@@ -427,12 +532,29 @@ static void run_draw(const uint32_t *h) {
         }
         if (off[r] < 0) { fprintf(stderr, "gpu: vs input v%d (usage %u/%u) not in the declaration\n", r, vs->in_usage[r], vs->in_index[r]); exit(1); }
     }
-    VsOut *out = malloc(sizeof(VsOut) * (nv ? nv : 1));
-    for (uint32_t i = 0; i < nv; i++) {
-        float in[16][4] = {{0}};
-        for (int r = 0; r < 16; r++) if (off[r] >= 0) fetch(vb + i * stride + (uint32_t)off[r], (uint32_t)type[r], in[r]);
-        sm1_run_vs(vs, u->vc, (const float (*)[4])in, &out[i]);
+    uint32_t n = ni ? ni : nv, maxv = nv;
+    if (vbid) {
+        if (ni) {
+            maxv = 0;
+            for (uint32_t k = 0; k < ni; k++) {
+                uint32_t vi = ifmt ? ((const uint16_t *)ixb)[k] : ((const uint32_t *)ixb)[k];
+                if (vi + 1 > maxv) maxv = vi + 1;
+            }
+        }
+        vb += basev * stride;
     }
+    VsOut *out = malloc(sizeof(VsOut) * (maxv ? maxv : 1));
+    // Vertices shade in parallel chunks: each writes only its own out[i].
+    uint32_t vchunks = (maxv + 255) / 256;
+    const int *offp = off, *typep = type;
+    dispatch_apply((size_t)vchunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ci) {
+        uint32_t e = (uint32_t)ci * 256 + 256 < maxv ? (uint32_t)ci * 256 + 256 : maxv;
+        for (uint32_t i = (uint32_t)ci * 256; i < e; i++) {
+            float in[16][4] = {{0}};
+            for (int r = 0; r < 16; r++) if (offp[r] >= 0) fetch(vb + i * stride + (uint32_t)offp[r], (uint32_t)typep[r], in[r]);
+            sm1_run_vs(vs, u->vc, (const float (*)[4])in, &out[i]);
+        }
+    });
     Draw d;
     memset(&d, 0, sizeof d);
     d.h = h; d.ps = ps; d.u = u;
@@ -443,16 +565,30 @@ static void run_draw(const uint32_t *h) {
         d.st[k].img = id ? &imgs[id] : NULL;
         d.st[k].st = &h[D_TEX + D_TEXN * k];
     }
-    uint32_t n = ni ? ni : nv, ntri = h[D_TOPO] == 4 ? n / 3 : n >= 2 ? n - 2 : 0;
-    for (uint32_t t = 0; t < ntri; t++) {
-        uint32_t a, b, c;
-        if (h[D_TOPO] == 4) { a = 3 * t; b = a + 1; c = a + 2; }
-        else if (t & 1) { a = t + 1; b = t; c = t + 2; }       // strip: odd triangles keep the winding
-        else { a = t; b = t + 1; c = t + 2; }
-        if (ni) { a = ix[a]; b = ix[b]; c = ix[c]; }
-        if (a >= nv || b >= nv || c >= nv) continue;
-        clip_tri(&d, &out[a], &out[b], &out[c]);
-    }
+    uint32_t ntri = h[D_TOPO] == 4 ? n / 3 : n >= 2 ? n - 2 : 0;
+    // Row bands rasterize in parallel: each band owns disjoint pixels and keeps the draw's triangle order, so blending and
+    // depth match the serial rasterizer exactly. RN_RASTER_BANDS=1 restores the serial path.
+    static int nb = -1;
+    if (nb < 0) { const char *e = getenv("RN_RASTER_BANDS"); nb = e ? atoi(e) : 16; if (nb < 1) nb = 1; }
+    int bands = d.rt->h >= 64 && ntri ? nb : 1;
+    int rows = ((int)d.rt->h + bands - 1) / bands;
+    dispatch_apply((size_t)bands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t bi) {
+        Draw db = d;
+        db.by0 = bands == 1 ? 0 : (int)bi * rows;
+        db.by1 = bands == 1 ? 1 << 30 : (int)(bi + 1) * rows;
+        for (uint32_t t = 0; t < ntri; t++) {
+            uint32_t a, b, c;
+            if (h[D_TOPO] == 4) { a = 3 * t; b = a + 1; c = a + 2; }
+            else if (t & 1) { a = t + 1; b = t; c = t + 2; }       // strip: odd triangles keep the winding
+            else { a = t; b = t + 1; c = t + 2; }
+            if (ni) {
+                if (ifmt) { const uint16_t *ix16 = (const uint16_t *)ixb; a = ix16[a]; b = ix16[b]; c = ix16[c]; }
+                else { const uint32_t *ix32 = (const uint32_t *)ixb; a = ix32[a]; b = ix32[b]; c = ix32[c]; }
+            }
+            if (a >= maxv || b >= maxv || c >= maxv) continue;
+            clip_tri(&db, &out[a], &out[b], &out[c]);
+        }
+    });
     free(out);
 }
 
@@ -501,9 +637,21 @@ static void gpu_run(const uint32_t *w, uint32_t n) {
             }
         } else if (op == GPU_FREE) {
             img_free(&imgs[a[0]]);
+        } else if (op == GPU_BUF) {
+            free(gbufs[a[0]]);
+            gbufs[a[0]] = calloc(1, a[1] ? a[1] : 4);
+            gbufsz[a[0]] = a[1];
+        } else if (op == GPU_BUFDATA) {
+            if (gbufs[a[0]] && a[1] + a[2] <= gbufsz[a[0]])
+                memcpy(gbufs[a[0]] + a[1], arena[cur][A_BLOB].p + a[3], a[2]);
+        } else if (op == GPU_FREE_BUF) {
+            free(gbufs[a[0]]);
+            gbufs[a[0]] = NULL;
+            gbufsz[a[0]] = 0;
         } else if (op == GPU_GAMMA) {
             // applied by web/gpu.js when a frame goes to the screen; shots show the frame buffer
         } else if (op == GPU_READ) {
+            if (cpu_shadow) continue;   // the WebGPU backend answers the read
             const Img *t = &imgs[a[0]];
             const uint32_t *src = t->kind == IMG_COLOR ? t->color : t->lv[a[1]];
             if (src) memcpy((void *)(uintptr_t)((uint64_t)a[5] << 32 | a[4]), src, 4u * a[2] * a[3]);
@@ -519,6 +667,7 @@ static void gpu_run(const uint32_t *w, uint32_t n) {
             draws++;
         } else if (op == GPU_PRESENT) {
             if (shot && !nodraw && (int)frames >= draw_from) png(shot, imgs[a[0]].color, a[1], a[2]);
+            if (!cpu_shadow) { void win_frame(const uint32_t *, uint32_t, uint32_t); win_frame(imgs[a[0]].color, a[1], a[2]); }
             // RN_SHOT_FRAMES=a-b: also keep frames a..b as <shot>.<frame>.png (debug).
             static int lo = -1, hi = -1;
             if (lo == -1) { const char *e = getenv("RN_SHOT_FRAMES"); lo = -2; if (e && sscanf(e, "%d-%d", &lo, &hi) != 2) lo = -2; }
@@ -537,12 +686,47 @@ static void gpu_run(const uint32_t *w, uint32_t n) {
     }
 }
 
+// RN_GPU=wgpu: the packet runs on the native WebGPU backend (host/gpu_wgpu.c); RN_GPU_ORACLE=1 also runs it here.
+#ifdef RN_WGPU
+void gpuw_packet(const uint32_t *w, uint32_t n, const uint8_t *vtx, uint32_t nvtx, const uint8_t *idx, uint32_t nidx,
+                 const uint8_t *uni, uint32_t nuni, const uint8_t *blob);
+#endif
+int gpu_backend_wgpu(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("RN_GPU"); v = e && !strcmp(e, "wgpu"); }
+#ifndef RN_WGPU
+    if (v) { fprintf(stderr, "STOP gpu: RN_GPU=wgpu but this build has no wgpu-native (brew install wgpu-native)\n"); exit(1); }
+#endif
+    return v;
+}
 void gpu_submit(int present) {
     (void)present;
+#ifdef RN_WGPU
+    if (gpu_backend_wgpu()) {
+        Arena *k = arena[cur];
+        gpuw_packet((const uint32_t *)k[A_CMD].p, k[A_CMD].n / 4, k[A_VTX].p, k[A_VTX].n, k[A_IDX].p, k[A_IDX].n, k[A_UNI].p, k[A_UNI].n, k[A_BLOB].p);
+        static int oracle = -1;
+        if (oracle < 0) oracle = getenv("RN_GPU_ORACLE") && strcmp(getenv("RN_GPU_ORACLE"), "0");
+        if (!oracle) { pkt_id++; for (int j = 0; j < A_N; j++) arena[cur][j].n = 0; return; }
+        cpu_shadow = 1;
+    }
+#endif
     gpu_run((const uint32_t *)arena[cur][A_CMD].p, arena[cur][A_CMD].n / 4);
-    for (int k = 0; k < A_N; k++) arena[cur][k].n = 0;
+    pkt_id++;
+    trim_slot(cur);
 }
 int gpu_screen_free(void) { return 1; }
+static void gpu_reclaim_other_slots(void) {
+    for (int s = 0; s < GPU_SLOTS; s++) {
+        if (s == cur) continue;
+        for (int k = 0; k < A_N; k++) {
+            free(arena[s][k].p);
+            arena[s][k].p = NULL;
+            arena[s][k].cap = 0;
+            arena[s][k].n = 0;
+        }
+    }
+}
 void gpu_wait_slot(void) {}
 double gpu_wait(void) { return 0; }
 void gpu_wait_read(void) {}

@@ -117,6 +117,85 @@ def boot_bundles(dist, game, source):
 COMPACT_SKIP = re.compile(r'^(data/database|movies)(/|$)', re.I)   # web/opfs.js hdPack + noMovies
 
 
+def minify(files, tag, strict=False):
+    """tools/minify.mjs over the package's copies (never web/): comments, spaces and local names go, the behavior stays. The maps that
+    turn a crash's line:column back into the source stay in build/maps/<tag>/, outside the package. The minifiers are emscripten's own."""
+    res = subprocess.run(['node', str(Path(__file__).with_name('minify.mjs')), str(ROOT / 'build/maps' / tag), *map(str, files)], capture_output=True, text=True)
+    if res.returncode == 3:
+        msg = 'no terser (emscripten not found): scripts would go out unminified (~110 KB extra and a shifted RN_V)'
+        if strict:
+            raise SystemExit('minify: ' + msg + '; set MP_ALLOW_UNMINIFIED=1 to override')
+        print('WARNING: ' + msg)
+    elif res.returncode:
+        raise SystemExit('minify: ' + res.stderr)
+    return res.returncode == 0
+
+
+# What the engine's old, unversioned names answer (upload_r2.py STALE). Only a page from before out/<RN_V>/ still asks for them, from a
+# cache or a restored tab, and any real engine there is another build's: on 2026-12-24 43 such visits, 28 lost, no Safari or Firefox
+# among the rescued (their "must be an object" is not the message those pages reload on). Those pages do reload once, past the cache, on
+# a LinkError: this 42-byte module imports a function that no import object has ("constructor" is an object in all of them).
+STALE_WASM = b'\0asm\1\0\0\0' b'\1\4\1\x60\0\0' b'\2\x1a\1\x0bconstructor\x0astale_page\0\0'
+STALE_JS = b"""// A page older than the engine: fetch it again, once per tab (web/index.html mp.skew).
+if (!self.document) { try { postMessage({ mpStale: 1 }); } catch {} throw new Error('this page is older than the engine'); }
+let first = false; try { first = !sessionStorage.getItem('mp.skew'); sessionStorage.setItem('mp.skew', '1'); } catch {}
+if (first) fetch(location.href, { cache: 'reload' }).catch(() => {}).finally(() => location.reload());
+"""
+
+
+WASM_MODULES = ('lite/maxpayne.wasm', 'maxpayne.deferred.wasm', 'maxpayne.wasm')
+SCALAR_MODULES = tuple('scalar/' + name for name in WASM_MODULES)
+
+
+def first_paint(page, css):
+    """boot.css inside the page: the loading screen and the kept world's gate are painted with the page's own bytes."""
+    ref = '<link rel="stylesheet" href="boot.css">'
+    assert page.count(ref) == 1 and 'url(' not in re.sub(r'/\*.*?\*/', '', css, flags=re.S), 'boot.css'
+    return page.replace(ref, f'<style>{css}</style>')
+
+
+def lists(dist):
+    """window.RN_LIST in the page: the images and the boot pack's name and size (web/index.html MPEarly). Asked for one after the other
+    they cost each visit two round trips before its big downloads; the names in them are hashes, so an old page still finds its files."""
+    index, out = dist / 'index.html', {'img': json.loads((dist / 'img-files.json').read_text())}
+    if (dist / 'packs.tsv').is_file():
+        rows = [r.split('\t') for r in (dist / 'packs.tsv').read_text().splitlines()]
+        out['boot'] = {r[1]: [r[2], int(re.search(r'^seg (\d+)', (dist / 'packs' / r[2] / 'index.tsv').read_text(), re.M)[1])] for r in rows if r[0] == 'boot'}
+    else:
+        print('WARNING: no packs.tsv: the page asks for it, and for the boot pack only after that (tools/level_pack.py fetch)')
+    page = index.read_text(); assert page.count('<script>window.RN_PUBLIC=1') == 1
+    index.write_text(page.replace('<script>window.RN_PUBLIC=1', '<script>window.RN_LIST=' + json.dumps(out, separators=(',', ':')) + ';window.RN_PUBLIC=1'))
+
+
+def seed_world(dist, v):
+    """The running game a first visitor wakes in (web/born.js RN_SEED / RN_SEED_PHONE), from build/seed-dump and build/seed-dump-phone.
+    Each is of one engine: an old or missing one is left out and the package starts as before (docs/born.md)."""
+    for kind, name in (('desktop', 'seed-dump'), ('phone', 'seed-dump-phone')):
+        dump = ROOT / 'build' / name
+        if not list(dump.glob('head*')):
+            print(f'WARNING: no build/{name}: {kind} first visitors get the usual start (docs/born.md)')
+            continue
+        r = subprocess.run(['node', str(Path(__file__).parent / 'firstframe_seed.mjs'), str(dump), str(dist)],
+                           env={**os.environ, 'KIND': kind}, stderr=subprocess.PIPE, text=True)
+        if r.returncode and f'the package of {v}' in r.stderr:
+            print(f'WARNING: build/{name} is of another engine than {v}: {kind} first visitors get the usual start (docs/born.md)')
+        elif r.returncode:
+            raise SystemExit(f'build_public: firstframe_seed.mjs ({kind}): ' + r.stderr[-600:])
+
+
+def engine_version(out):
+    """The engine's folder, out/<v>/: every file in it counts (both halves, the lite engine and both glues), so the address changes with any."""
+    h = hashlib.md5()
+    # Retain the addresses of older packages for rollback.
+    names = ('maxpayne.wasm.br', 'maxpayne.deferred.wasm.br', 'lite/maxpayne.wasm.br', 'maxpayne.js', 'lite/maxpayne.js')
+    if (out / 'scalar/maxpayne.wasm.br').is_file():
+        names += ('maxpayne.warm.bin', *(name + '.br' for name in SCALAR_MODULES))
+    for name in names:
+        if (out / name).is_file():
+            h.update((out / name).read_bytes())
+    return h.hexdigest()[:10]
+
+
 def build(game, dist, cdn=False, compact=False):
     # The package is generated: a rerun replaces it (the previous one is only pieces of the same game data).
     if dist.exists():
@@ -129,6 +208,12 @@ def build(game, dist, cdn=False, compact=False):
     for alias in ('apple-touch-icon.png', 'apple-touch-icon-precomposed.png'):
         shutil.copy2(web / 'icon-180.png', dist / alias)
     shutil.copytree(web / 'fonts', dist / 'fonts')
+    if (web / 'subs').is_dir():       # game-derived text (tools/subs), not in git
+        shutil.copytree(web / 'subs', dist / 'subs')
+    else:
+        print('WARNING: no web/subs/: the package goes out without subtitles (tools/subs)')
+    if not (web / 'pipes.json').is_file():      # shader text made from the game, not in git
+        print('WARNING: no web/pipes.json: new meshes cost a late picture each (tools/pipelist.py)')
     (dist / 'launcher').mkdir()
     shutil.copy2(web / 'launcher/chapters.json', dist / 'launcher/chapters.json')
     logo = web / 'launcher/art2/private/logo.webp'
@@ -150,19 +235,83 @@ def build(game, dist, cdn=False, compact=False):
         shutil.copy2(br, Path(str(wasm) + '.br'))
     else:
         subprocess.run(['brotli', '-q', '11', '-w', '24', '-f', '-k', str(wasm)], check=True)
-    # The page asks for the glue and the wasm with the same ?v=<hash>: a browser that kept an older maxpayne.js (Cloudflare gave
-    # max-age=14400 once) never pairs it with a newer wasm ("import function a:I must be callable", OWNER 2026-11-20).
-    v = hashlib.md5(Path(str(wasm) + '.br').read_bytes()).hexdigest()[:10]
-    # Every page script carries its own ?v=<hash> too: input.js and launcher.js cached for 4 h ran against a newer wasm and
-    # page (menu cursor off, 2026-12-04), since Browser Cache TTL overrides no-cache.
+    # Copy deferred split module (+ precompressed .br) and split manifest when present.
+    def_src = web / 'out/maxpayne.deferred.wasm'
+    if def_src.is_file():
+        def_dst = dist / 'out/maxpayne.deferred.wasm'
+        shutil.copy2(def_src, def_dst)
+        def_br = web / 'out/maxpayne.deferred.wasm.br'
+        if def_br.exists() and def_br.stat().st_mtime >= def_src.stat().st_mtime:
+            shutil.copy2(def_br, Path(str(def_dst) + '.br'))
+        else:
+            subprocess.run(['brotli', '-q', '11', '-w', '24', '-f', '-k', str(def_dst)], check=True)
+        if (web / 'out/split.json').is_file():
+            shutil.copy2(web / 'out/split.json', dist / 'out/split.json')
+    if (web / 'out/maxpayne.warm.bin').is_file():       # web/warm.js: the functions of a frame
+        shutil.copy2(web / 'out/maxpayne.warm.bin', dist / 'out/maxpayne.warm.bin')
+    # The lite engine (RN_LITE=1 build.py web -> web/out/lite): one module, no pthreads, for browsers without SharedArrayBuffer
+    # (Android in-app browsers); web/index.html picks it when the page is not cross-origin isolated and JSPI exists.
+    lite_src = web / 'out/lite/maxpayne.wasm'
+    if lite_src.is_file():
+        (dist / 'out/lite').mkdir()
+        shutil.copy2(web / 'out/lite/maxpayne.js', dist / 'out/lite/maxpayne.js')
+        lite = dist / 'out/lite/maxpayne.wasm'
+        shutil.copy2(lite_src, lite)
+        lite_br = web / 'out/lite/maxpayne.wasm.br'
+        if lite_br.exists() and lite_br.stat().st_mtime >= lite_src.stat().st_mtime:
+            shutil.copy2(lite_br, Path(str(lite) + '.br'))
+        else:
+            subprocess.run(['brotli', '-q', '11', '-w', '24', '-f', '-k', str(lite)], check=True)
+    # The page asks for the glue and the wasm in out/<v>/: an older maxpayne.js never pairs with a newer wasm, in a cache or while an
+    # upload runs ("import function a:I must be callable", OWNER 2026-11-20). out/ itself stays local (tools/upload_r2.py classify).
+    # Lower the exact linked modules in this package. The usual engine bytes stay untouched.
+    subprocess.run(['node', str(Path(__file__).parent / 'recomp/scalar_wasm.mjs'), str(dist / 'out')], check=True)
+    for name in SCALAR_MODULES:
+        path = dist / 'out' / name
+        if path.is_file():
+            brotli_file(path, path.with_suffix('.wasm.br'))
+    strict_min = args.cdn and os.environ.get('MP_ALLOW_UNMINIFIED') != '1'
+    minify([p for p in (dist / 'out/maxpayne.js', dist / 'out/lite/maxpayne.js') if p.is_file()], 'out', strict=strict_min)
+    v = engine_version(dist / 'out')
+    if (ROOT / 'build/maps/out').is_dir():
+        shutil.rmtree(ROOT / 'build/maps' / v, ignore_errors=True)
+        (ROOT / 'build/maps/out').rename(ROOT / 'build/maps' / v)
+    for path in [p for p in sorted((dist / 'out').rglob('maxpayne*')) if p.is_file()]:
+        target = dist / 'out' / v / path.relative_to(dist / 'out')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.hardlink_to(path)
+    # The page scripts and styles go the same way, b/<hash of them all>/: input.js and launcher.js cached for 4 h ran against a newer
+    # wasm and page (menu cursor off, 2026-12-04). The root copies stay for the service worker and anything outside the page.
+    # launcher.css names its fonts from the folder it sits in.
+    # The lite worker runs from b/<hash>/, so a relative engine address would point inside that folder (404, no game in in-app browsers).
+    lite_js = dist / 'lite.js'
+    if lite_js.is_file():
+        lite_js.write_text(lite_js.read_text().replace('`out/${', '`/out/${'))
+    minify([p for p in sorted(dist.iterdir()) if p.suffix in ('.js', '.css')], 'page', strict=strict_min)
+    scripts = {p.name: p.read_bytes().replace(b'url(fonts/', b'url(/fonts/') for p in sorted(dist.iterdir())
+               if p.suffix in ('.js', '.css') and p.name not in ('coi-serviceworker.js', 'hop_sw.js') or p.name == 'pipes.json'}
+    b = 'b/' + hashlib.md5(b''.join(n.encode() + d for n, d in scripts.items())).hexdigest()[:10]
+    (dist / b).mkdir(parents=True)
+    if (ROOT / 'build/maps/page').is_dir():
+        shutil.rmtree(ROOT / 'build/maps' / b, ignore_errors=True)
+        (ROOT / 'build/maps/b').mkdir(exist_ok=True)
+        (ROOT / 'build/maps/page').rename(ROOT / 'build/maps' / b)
+    for name, data in scripts.items():
+        (dist / b / name).write_bytes(data)
     # window.RN_RAW: the engine's decoded size for the progress bar (an object store sends no X-Raw-Length, tools/serve.py does).
-    page = index.read_text().replace('<script>window.RN_PUBLIC=1</script>', f'<script>window.RN_PUBLIC=1;window.RN_V="{v}";window.RN_RAW={wasm.stat().st_size}</script>', 1)
-    assert f'window.RN_V="{v}"' in page
-    for ref in ('src="out/maxpayne.js"', "mpFetch('out/maxpayne.wasm'"):
-        assert ref in page, ref
-    page = page.replace('src="out/maxpayne.js"', f'src="out/maxpayne.js?v={v}"').replace("mpFetch('out/maxpayne.wasm'", f"mpFetch('out/maxpayne.wasm?v={v}'")
-    page = re.sub(r'<script src="([\w./-]+\.js)">', lambda m: f'<script src="{m[1]}?v={hashlib.md5((dist / m[1]).read_bytes()).hexdigest()[:10]}">', page)
+    raw_lite = (dist / 'out/lite/maxpayne.wasm').stat().st_size if lite_src.is_file() else 0
+    raw_scalar = [(dist / 'out' / name).stat().st_size if (dist / 'out' / name).is_file() else 0
+                  for name in ('scalar/maxpayne.wasm', 'scalar/lite/maxpayne.wasm')]
+    page = index.read_text().replace('<script>window.RN_PUBLIC=1</script>',
+        f'<script>window.RN_PUBLIC=1;window.RN_V="{v}";window.RN_RAW={wasm.stat().st_size};'
+        f'window.RN_RAW_LITE={raw_lite};window.RN_RAW_SCALAR={json.dumps(raw_scalar)}</script>', 1)
+    assert f'window.RN_V="{v}"' in page and 'src="out/maxpayne.js"' in page
+    page = page.replace('src="out/maxpayne.js"', f'src="out/{v}/maxpayne.js"').replace(
+        'href="out/maxpayne.js"', f'href="out/{v}/maxpayne.js"')
+    page = first_paint(page, (dist / 'boot.css').read_text())
+    page = re.sub(r'(<script src|<link rel="stylesheet" href|<link rel="preload" as="script" href)="([\w.-]+)"', lambda m: f'{m[1]}="{b}/{m[2]}"', page)
     index.write_text(page)
+    minify([index], 'html', strict=strict_min)
     (dist / 'img').mkdir()
     images = []
     for path in sorted((ROOT / 'build/img').iterdir()):
@@ -172,7 +321,8 @@ def build(game, dist, cdn=False, compact=False):
             if cdn:
                 # The edge sends .exe/.dll as they are (8.2 MB on the wire, 2026-12-07): the Brotli bytes go up under their own
                 # name with Content-Encoding: br (tools/upload_r2.py 'img' pass, like out/maxpayne.wasm); the page reads row[2].
-                br = dist / 'img' / (path.name + '.br')
+                # The name is a hash: networks that block downloads by name answered 403 to MFC42.DLL and MSVCIRT.DLL (reports of 2026-12-23).
+                br = dist / 'img' / (sha(path)[:16] + '.br')
                 brotli_file(path, br)
                 row.append('/img/' + br.name)
             images.append(row)
@@ -218,9 +368,12 @@ def build(game, dist, cdn=False, compact=False):
     write_json(dist / 'game-z.json', gzip_pieces(dist, files))
     packs = ROOT / 'build/packs'   # tools/level_pack.py: packs.tsv + packs/<id>/ (index.tsv, <k>.br), content-addressed names
     if (packs / 'packs.tsv').is_file():
+        import level_pack
         shutil.copy2(packs / 'packs.tsv', dist / 'packs.tsv')
         for line in (packs / 'packs.tsv').read_text().splitlines():
             pid = line.split('\t')[2]
+            if not level_pack.check(packs / pid):   # uploaded as brotli: other bytes would break the level's load for everyone
+                raise SystemExit(f'build_public: build/packs/{pid} does not hold the bytes its name says')
             shutil.copytree(packs / pid, dist / 'packs' / pid)
     write_json(dist / 'game-files.json', [[rel, path.stat().st_size] for rel, path in files])
     write_json(dist / 'extra-files.json', [])
@@ -242,12 +395,19 @@ def build(game, dist, cdn=False, compact=False):
         target = dist / 'gamefile' / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(assets.png(src) if png else assets.raw(src))
+    lists(dist)
+    if cdn:
+        seed_world(dist, v)
     # Precompress engine/images/text once. Game pieces already have an independent gzip representation, and the raw
     # game tree is read with Range, which a Content-Encoding sibling would not help (the page never asks for *.gz).
     for path in sorted(dist.rglob('*')):
         if path.is_file() and not path.is_relative_to(dist / 'game') and \
                 path.suffix.lower() in ('.js', '.json', '.html', '.css', '.dll', '.exe', '.webmanifest'):
             Path(str(path) + '.gz').write_bytes(gzip.compress(path.read_bytes(), compresslevel=6, mtime=0))
+    if cdn:
+        (dist / 'stale').mkdir()
+        (dist / 'stale/maxpayne.wasm').write_bytes(STALE_WASM)
+        (dist / 'stale/maxpayne.js').write_bytes(STALE_JS)
     (dist / '_headers').write_text('/*\n  Cross-Origin-Opener-Policy: same-origin\n'
         '  Cross-Origin-Embedder-Policy: require-corp\n  Cross-Origin-Resource-Policy: same-origin\n'
         '/data-chunks/*\n  Content-Encoding: gzip\n  Content-Type: application/octet-stream\n'

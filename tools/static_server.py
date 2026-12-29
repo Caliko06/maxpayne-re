@@ -148,6 +148,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Piece offsets refer to decoded game bytes; each piece is an entire gzip HTTP representation.
         if path.suffix == '.gz' and path.parent.name in ('data-chunks', 'game-z'):
             enc = 'gzip'
+        # R2 serves level packs and guest images as Brotli representations (tools/upload_r2.py packs/img passes): without
+        # this the page got the compressed bytes and every pack segment came up short (2026-12-11).
+        elif path.suffix == '.br' and (path.parent.parent.name == 'packs' or path.parent.name == 'img'):
+            enc = 'br'
         elif not self.headers.get('Range'):
             accepted = self.headers.get('Accept-Encoding', '')
             for suffix, name in (('.br', 'br'), ('.gz', 'gzip')):
@@ -169,12 +173,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 return
             status = 206
+        st = body.stat(); tag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'      # the live host answers a no-cache file that did not change with 304
+        if status == 200 and self.headers.get('If-None-Match') == tag:
+            self.send_response(304)
+            self.send_header('ETag', tag)
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            return
         self.send_response(status)
+        self.send_header('ETag', tag)
         self.send_header('Content-Type', 'application/octet-stream' if enc == 'gzip' and path.suffix == '.gz' else self.guess_type(str(path)))
         self.send_header('Content-Length', str(b - a + 1))
         self.send_header('X-Raw-Length', str(size))
         self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Cache-Control', 'public, max-age=31536000, immutable' if path.parent.name in ('data-chunks', 'game-z') else
+                         'public, max-age=31536000, immutable' if route.startswith('/packs/') and not route.endswith('packs.tsv') else   # as R2 serves them
                          'public, max-age=86400' if route.startswith('/game/') else 'no-cache')   # R2's game pass header
         self.send_header('Accept-Ranges', 'bytes')
         if enc:

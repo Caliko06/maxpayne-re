@@ -46,7 +46,7 @@ if (typeof window === 'undefined') {
     await dir.removeEntry(tmp).catch(() => {});
   };
   let q = Promise.resolve();
-  onmessage = ({ data: m }) => { q = q.then(() => run(m)).catch(e => postMessage({ id: m.id, error: String(e && e.message || e) })); };
+  onmessage = ({ data: m }) => { q = q.then(() => run(m)).catch(e => postMessage({ id: m.id, error: String(e && e.message || e), errName: String(e && e.name || '') })); };
   async function run(m) {
     const root = await navigator.storage.getDirectory();
     if (m.op === 'copy') {           // m.files: [[rel, File]]; the old copy goes first
@@ -76,21 +76,27 @@ if (typeof window === 'undefined') {
   }
 } else {
   // ---- page -----------------------------------------------------------------------------------------------------------
-  // fetch with 3 retries (400, 1200, 2500 ms) for a network error or a 408/429/5xx: a phone on a weak network drops one request
-  // in a boot of hundreds ('Failed to fetch' / 'Load failed': 216 stops in 15 h, 2026-12-08). Any other status is the answer.
+  // fetch with 3 retries (400, 1200, 2500 ms) for a network error, 304/403 (broken proxy/cache or transient WAF burst), or 408/429/5xx.
   // web/index.html uses it for the engine and images (and mpNetRetry there for a body that breaks after the headers).
+  // An answer the page's first script already asked for (MPEarly, web/index.html) is taken from there, once.
   globalThis.mpFetch = async (url, opts) => {
+    const early = globalThis.MPEarly?.[url]; if (early) { delete globalThis.MPEarly[url]; const r = await early; if (r?.ok) return r; }
     const wait = [400, 1200, 2500];
+    let curOpts = opts;
     for (let i = 0; ; i++) {
       try {
-        const r = await fetch(url, opts);
-        if (r.ok || i === wait.length || (r.status < 500 && r.status !== 408 && r.status !== 429)) return r;
+        const r = await fetch(url, curOpts);
+        if (r.ok || i === wait.length) return r;
+        const retryable = r.status >= 500 || r.status === 408 || r.status === 429 || r.status === 304 || r.status === 403;
+        if (!retryable) return r;
+        if (r.status === 304 || r.status === 403) curOpts = { ...opts, cache: 'no-store' };
       } catch (e) { if (i === wait.length) throw e; }
       await new Promise(ok => setTimeout(ok, wait[i]));
     }
   };
   globalThis.MPFiles = (() => {
     let worker, seq = 0, activeUrls = [];
+    const self_ = globalThis.document?.currentScript?.src || 'opfs.js';   // the package serves it from b/<hash>/
     const waits = new Map();
     const revokeUrls = list => { for (const u of list) URL.revokeObjectURL(u); };
     const failAll = why => {
@@ -100,12 +106,12 @@ if (typeof window === 'undefined') {
       waits.clear();
     };   // a dead worker answers nobody
     const call = (m, onProgress) => {
-      worker ||= Object.assign(new Worker('opfs.js'), { onerror: e => failAll('opfs worker: ' + (e.message || 'error')), onmessageerror: () => failAll('opfs worker: bad message'), onmessage: ({ data: r }) => {
+      worker ||= Object.assign(new Worker(self_), { onerror: e => failAll('opfs worker: ' + (e.message || 'error')), onmessageerror: () => failAll('opfs worker: bad message'), onmessage: ({ data: r }) => {
         const w = waits.get(r.id);
         if (!w) return;
         if (r.progress !== undefined) return w.onProgress?.(r.progress);
         waits.delete(r.id);
-        r.error ? w.reject(new Error(r.error)) : w.resolve();
+        if (r.error) { const e = new Error(r.error); e.name = r.errName || 'Error'; w.reject(e); } else w.resolve();
       } });
       const id = ++seq;
       const transfer = m.data instanceof ArrayBuffer ? [m.data] : [];
@@ -116,12 +122,14 @@ if (typeof window === 'undefined') {
       });
     };
     // Every file under dir: [path, size, blob URL] (directories [path, -1, '']).
-    async function walk(dir, pre, out, urls) {
+    // copy (the save tree): the bytes as they are now. A File from getFile() stops loading once its file is written again, and
+    // the game rewrites registry.tsv while it boots: on the lite engine the read came after that write and never ended.
+    async function walk(dir, pre, out, urls, copy) {
       for await (const [name, h] of dir.entries()) {
         if (name.endsWith('.mp-tmp')) continue;
         const p = pre + name;
-        if (h.kind === 'directory') { out.push([p, -1, '']); await walk(h, p + '/', out, urls); }
-        else { const f = await h.getFile(); const u = URL.createObjectURL(f); urls?.push(u); out.push([p, f.size, u]); }
+        if (h.kind === 'directory') { out.push([p, -1, '']); await walk(h, p + '/', out, urls, copy); }
+        else { const f = await h.getFile(); const u = URL.createObjectURL(copy ? new Blob([await f.arrayBuffer()]) : f); urls?.push(u); out.push([p, f.size, u]); }
       }
       return out;
     }
@@ -147,7 +155,7 @@ if (typeof window === 'undefined') {
     };
     // /packs.tsv once per page: web/index.html reads it too (whether a boot pack replaces the game-z boot pieces).
     let packsP = null;
-    const packsTsv = () => packsP ||= mpFetch('/packs.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+    const packsTsv = () => packsP ||= globalThis.RN_LIST?.boot ? Promise.resolve(Object.entries(RN_LIST.boot).map(([k, [id]]) => `boot\t${k}\t${id}`).join('\n')) : mpFetch('/packs.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
     const prefetchJson = () => mpFetch('/prefetch.json').then(r => r.ok ? r.json() : { whole: [] }).catch(() => ({ whole: [] }));
     const hasFile = async (dir, name) => { try { await dir.getFileHandle(name); return true; } catch (e) { if (e.name !== 'NotFoundError') console.warn('opfs hasFile', name, e); return false; } };
     return {
@@ -155,6 +163,9 @@ if (typeof window === 'undefined') {
       mode: '',
       // {game, save[, packs]} of the last manifest files() returned: web/index.html adds slot 13 to it without reading the blob back.
       lastManifest: null,
+      // URL -> Promise of its Blob (null: it failed, ask the server): what the page downloads behind the engine, which starts without it.
+      // A read of one of these waits for that piece alone (web/index.html answers the pthreads' mpFetch from here).
+      held: new Map(),
       // The text of /packs.tsv ('' without one), one fetch per page.
       get packsTsv() { return packsTsv(); },
       // The value of RN_FILES for host/files.c (a blob: URL of {game, save}), or null when OPFS holds no complete game.
@@ -178,7 +189,7 @@ if (typeof window === 'undefined') {
               if (!root) return;
               const saveUrls = [];
               try {
-                save = await walk(await root.getDirectoryHandle('save', { create: true }), '', [], saveUrls);
+                save = await walk(await root.getDirectoryHandle('save', { create: true }), '', [], saveUrls, true);
                 nextUrls.push(...saveUrls);
               } catch (e) {
                 revokeUrls(saveUrls);
@@ -196,9 +207,22 @@ if (typeof window === 'undefined') {
             for (const p of all) asked += size.get(p.slice('/game/'.length)) || 0;
             // A public package ships them as one or two bundles (tools/build_public.py boot_bundles): one request each, cut here into
             // the same blobs. A bundle that fails, or a file it lacks, falls back to the per-file requests below.
+            // The first picture needs the engine, the game's images and the first pack segment: 27 reads, none of the bundles' (2026-12-24).
+            // So the rest waits for the engine and the images (MPFirst, web/index.html) and the engine does not wait for the rest. The lite engine reads
+            // on its own worker, with no page to answer it: it keeps the blobs, all of them before it starts.
+            const late = !!window.MPFirst && !window.MP_LITE, held = this.held;
+            const behind = (u, when) => when.then(() => mpFetch(u)).then(r => r?.ok ? r.blob() : null).catch(() => null);
             const bundles = () => Promise.all((pre.bundles || []).map(async b => {
               const rows = b.files.filter(([p]) => all.includes(p));
               if (!rows.length) return;
+              if (late) {
+                const blob = behind(b.url, window.MPFirst);
+                for (const [p, off, n] of rows) {
+                  const u = p.split('/').map(encodeURIComponent).join('/');
+                  held.set(u, blob.then(x => x && off + n <= x.size ? x.slice(off, off + n) : null)); blobs.set(p.slice('/game/'.length), u); got += n;
+                }
+                return;
+              }
               try {
                 const r = await mpFetch(b.url);
                 if (!r?.ok) return;
@@ -217,14 +241,33 @@ if (typeof window === 'undefined') {
             const bootPack = async () => {
               const row = tsv.split('\n').map(l => l.split('\t')).find(f => f[0] === 'boot' && f[1] === (hdPack('data/database') ? 'light' : 'hd'));
               if (!row) return;
-              const base = '/packs/' + row[2] + '/', idx = await mpFetch(base + 'index.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
-              const n = +(/^seg (\d+)/m.exec(idx) || [])[1] || 0;
+              const base = '/packs/' + row[2] + '/', known = Object.values(globalThis.RN_LIST?.boot || {}).find(([id]) => id === row[2])?.[1];
+              const idx = known ? '' : await mpFetch(base + 'index.tsv').then(r => r.ok ? r.text() : '').catch(() => '');
+              const n = known || +(/^seg (\d+)/m.exec(idx) || [])[1] || 0;
+              if (n && late) {
+                for (let k = 0; k < n; k++) {
+                  const u = base + k + '.br', b = behind(u, k ? window.MPFirst : Promise.resolve());
+                  held.set(u, b); packs[u] = u;
+                }
+                packs[base + 'index.tsv'] = base + 'index.tsv'; window.MP_BOOTPACK = row[2];
+                return;
+              }
               const segs = await Promise.all(Array.from({ length: n }, (_, k) => mpFetch(base + k + '.br').then(r => r.ok ? r.blob() : null).catch(() => null)));
               if (!n || segs.some(b => !b)) return;      // all or nothing: the engine asks the server for each segment itself
               segs.forEach((b, k) => { const u = URL.createObjectURL(b); nextUrls.push(u); packs[base + k + '.br'] = u; });
               packs[base + 'index.tsv'] = base + 'index.tsv';
               window.MP_BOOTPACK = row[2];
             };
+            // When waking from a stored or seeded world, boot has already happened: skip boot bundles, boot pack, and prefetch requests so
+            // they do not compete with the wake or waste bytes before control.
+            if (window.MPBorn?.on) {
+              await saveWalk();
+              this.lastManifest = { game, save, packs };
+              const manifest = URL.createObjectURL(new Blob([JSON.stringify({ game, save, packs })], { type: 'application/json' }));
+              nextUrls.push(manifest);
+              revokeUrls(activeUrls); activeUrls = nextUrls;
+              return manifest;
+            }
             // The save walk, the boot bundles and the boot pack are independent: one round trip for all three.
             await Promise.all([saveWalk(), bundles(), bootPack()]);
             const whole = all.filter(p => !blobs.has(p.slice('/game/'.length)));
@@ -249,7 +292,7 @@ if (typeof window === 'undefined') {
           if (!game || !await hasFile(game, MARK)) return null;
           const save = await root.getDirectoryHandle('save', { create: true });
           const g = (await walk(game, '', [], nextUrls)).filter(([p, n]) => n >= 0 && p !== MARK && !skipAsset(p));
-          const s = await walk(save, '', [], nextUrls);
+          const s = await walk(save, '', [], nextUrls, true);
           // Files tools/serve.py adds to the game folder (a_cheats.ras, tools/ras.py): the game finds them next to its own.
           const extra = await fetch('/extra-files.json').then(r => r.ok ? r.json() : []).catch(() => []);
           for (const [name, size] of extra) {
@@ -297,8 +340,30 @@ if (typeof window === 'undefined') {
       },
       // host/files.c save_send: method PUT (body: bytes) / PUT of a directory / DELETE, of a path under save/.
       // Ephemeral: the write is done once host/files.c's own table has it (save/load work until the tab closes).
+      // globalThis.MP_STORE (nothing reads it yet; the perf beacon asks navigator.storage itself): {persisted, persist_asked, last_err}; last_err: quota | transient | not_found | other.
+      // persist() is asked once, after the first good save write (Firefox prompts then, with context); it never blocks or fails a save.
       save(method, rel, dir, body) {
         if (MPFiles.mode === 'ephemeral') return Promise.resolve();
+        const st = globalThis.MP_STORE ||= { persisted: null, persist_asked: false, last_err: null };
+        const again = e => { const y = e?.name === 'QuotaExceededError' && globalThis.MPBorn?.yield; if (!y) throw e; return y().then(() => MPFiles.save1(method, rel, dir, body)); };
+        return MPFiles.save1(method, rel, dir, ArrayBuffer.isView(body) ? body.slice() : body).catch(again)      // a copy: save1 gives its bytes away
+          .then(() => {
+          if (method !== 'DELETE' && !dir && !st.persist_asked && navigator.storage?.persist) {
+            st.persist_asked = true;
+            Promise.resolve().then(() => navigator.storage.persist()).then(v => { st.persisted = !!v; }, () => { st.persisted = false; });
+          }
+        }, e => {
+          const n = e?.name || '';
+          st.last_err = n === 'QuotaExceededError' ? 'quota' : n === 'NotFoundError' ? 'not_found'
+            : (n === 'NotReadableError' || n === 'InvalidStateError' || n === 'NoModificationAllowedError') ? 'transient' : 'other';
+          if (st.last_err === 'quota') window.dispatchEvent(new CustomEvent('mp-store-error', { detail: { cls: 'quota' } }));
+          // a new Error: a DOMException's message is read-only in strict code. Do not promise the old file survived: the game deletes a
+          // save before writing it again (rea/map/files.md R_File::save; host/files.c gf_delete), so a failed PUT can leave that slot empty.
+          const e2 = new Error((st.last_err === 'quota' ? '[quota] storage full, this save not written: ' : '[' + st.last_err + '] ') + (e?.message || e));
+          e2.name = n || 'Error'; throw e2;    // host/files.c -> rnSaveFailed -> web/index.html saveFailed
+        });
+      },
+      save1(method, rel, dir, body) {
         const op = method === 'DELETE' ? 'del' : dir ? 'mkdir' : 'put';
         let data = body;
         if (ArrayBuffer.isView(body)) {   // only this view's bytes, never the whole backing buffer (subarray / SharedArrayBuffer)
